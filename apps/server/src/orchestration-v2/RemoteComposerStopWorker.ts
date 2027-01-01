@@ -131,9 +131,8 @@ const make = Effect.gen(function* () {
   const authorize: RemoteComposerStopWorker["Service"]["authorize"] = Effect.fn(
     "RemoteComposerStopWorker.authorize",
   )(function* (authority, threadId) {
-    const team = authority.teamHost;
-    if (team !== undefined && clock.monotonicTimeNanosUnsafe() >= BigInt(team.deadlineNanos))
-      return null;
+    // Old profile-bound requests cannot be replayed as ordinary work.
+    if (authority.teamHost !== undefined) return null;
     const session = yield* authorizeDelayedTarget({
       authSessions,
       enrollments,
@@ -143,16 +142,6 @@ const make = Effect.gen(function* () {
       selectionKind: "all",
       target: { kind: "composer", owner: { threadId, environmentId }, authority },
     });
-    if (
-      session === null ||
-      (team === undefined
-        ? authority.audience !== "ordinary"
-        : team.profile !== "trusted-operator" ||
-          session.teamEnrollmentId !== team.enrollmentId ||
-          session.teamId !== (team.teamId ?? null) ||
-          session.teamApprovalId !== (team.approvalId ?? null))
-    )
-      return null;
     return session;
   });
 

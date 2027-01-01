@@ -381,7 +381,7 @@ function matchesReservedOperation(
 }
 
 function toAuthorizationError(error: Target.SkillMutationTargetError): SkillOperationExecutorError {
-  if (error.reason === "team-host" || error.reason === "route-forbidden") {
+  if (error.reason === "route-forbidden") {
     return executorError(error.reason, error);
   }
   return executorError("scope-required", error);

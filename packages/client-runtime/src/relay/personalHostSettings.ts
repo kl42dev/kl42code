@@ -24,6 +24,7 @@ import { AsyncResult, Atom, AtomRegistry } from "effect/reactivity";
 
 import type { ConnectionCatalogEntry } from "../connection/catalog.ts";
 import { isHostCredentialRefusal } from "../connection/errors.ts";
+import type { PreparedConnection } from "../connection/model.ts";
 import type { EnvironmentRegistry } from "../connection/registry.ts";
 import { environmentTransferRoutes } from "../connection/transfer.ts";
 import type { ClientPresentation } from "../platform/capabilities.ts";
@@ -32,7 +33,6 @@ import {
   createRuntimeCommand,
   environmentConnectionAtom,
   runAtomCommand,
-  type AtomCommandResult,
   type EnvironmentConnection,
 } from "../state/runtime.ts";
 import { createEnvironmentSessionAtoms } from "../state/session.ts";
@@ -148,7 +148,7 @@ export interface PersonalHostDraft {
 }
 
 type AccountSession = Extract<ManagedRelaySession, { readonly kind: "ws-connect" }>;
-interface SignedInAccount {
+export interface SignedInAccount {
   readonly session: AccountSession;
   readonly origin: string;
 }
@@ -169,7 +169,7 @@ function isAllowedRelayOrigin(origin: string) {
   return protocol === "https:" || (protocol === "http:" && isLocalLoopbackHost(hostname));
 }
 
-const accountAtom = Atom.make((get): SignedInAccount | null => {
+export const accountAtom = Atom.make((get): SignedInAccount | null => {
   const session = get(managedRelaySessionAtom);
   const origin = get(wsConnectOriginAtom);
   return session?.kind === "ws-connect" &&
@@ -216,7 +216,7 @@ const pageRequiresHttps = () => {
   return location?.protocol === "https:";
 };
 
-const ADMIN_SCOPES = [AuthAccessWriteScope, AuthRelayWriteScope];
+export const ADMIN_SCOPES = [AuthAccessWriteScope, AuthRelayWriteScope];
 /** Enrolling hands these to the owner's devices. Ending an enrollment needs only the first two. */
 const ENROLL_SCOPES = [...ADMIN_SCOPES, ...AuthStandardClientScopes];
 const removalOf = (
@@ -232,17 +232,57 @@ const removalOf = (
   revision,
   relayIssuer,
 });
-const grants = (session: AuthSessionState | null, scopes: ReadonlyArray<AuthEnvironmentScope>) =>
-  session !== null && scopes.every((scope) => sessionGrantsScope(session, scope));
+export const grants = (
+  session: AuthSessionState | null,
+  scopes: ReadonlyArray<AuthEnvironmentScope>,
+) => session !== null && scopes.every((scope) => sessionGrantsScope(session, scope));
 
-const unexpected = () => new PersonalHostError({ reason: "relay-unavailable" });
-const sessionChanged = () => new PersonalHostError({ reason: "session-changed" });
+export const unexpected = () => new PersonalHostError({ reason: "unexpected" });
+export const sessionChanged = () => new PersonalHostError({ reason: "session-changed" });
 
-function commandFailure(
-  result: Extract<AtomCommandResult<unknown, unknown>, { readonly _tag: "Failure" }>,
-) {
+export function commandFailure(result: { readonly cause: Cause.Cause<unknown> }) {
   const error = Option.getOrNull(Cause.findErrorOption(result.cause));
   return isPersonalHostError(error) ? error : unexpected();
+}
+
+export const accountFor = (
+  registry: AtomRegistry.AtomRegistry,
+  account: SignedInAccount,
+): PersonalHostAccount => ({
+  accountId: account.session.accountId,
+  origin: account.origin,
+  readAccessToken: account.session.readAccessToken,
+  onUnauthorized: account.session.onUnauthorized,
+  assertCurrent: Effect.suspend(() =>
+    registry.get(accountAtom) === account ? Effect.void : Effect.fail(sessionChanged()),
+  ),
+});
+
+/** What this device may do on a saved environment, once its connection says so. */
+export function readEnvironmentAccess<R, E>(
+  get: Atom.AtomContext,
+  runtime: Atom.AtomRuntime<EnvironmentRegistry | R, E>,
+  sessions: ReturnType<typeof createEnvironmentSessionAtoms>,
+  environmentId: EnvironmentId,
+  entry: ConnectionCatalogEntry,
+):
+  | "checking"
+  | "disconnected"
+  | { readonly prepared: PreparedConnection; readonly session: AuthSessionState | null } {
+  if (!entry.enabled || entry.unsupportedReason !== undefined) return "disconnected";
+  const connection = AsyncResult.getOrElse(
+    get(environmentConnectionAtom(runtime, environmentId)),
+    () => null,
+  );
+  if (connection === null || connection[0].phase === "connecting") return "checking";
+  if (connection[0].phase !== "connected") return "disconnected";
+  // Only the descriptor served over HTTP carries the capability. The socket's config does not.
+  const prepared = Option.getOrNull(get(sessions.preparedConnectionValueAtom(environmentId)));
+  const access = get(sessions.sessionStateAtom(environmentId));
+  const session = access._tag === "Success" ? access.value : null;
+  return prepared === null || (session === null && (access._tag === "Initial" || access.waiting))
+    ? "checking"
+    : { prepared, session };
 }
 
 export function createPersonalHostSettings<R, E>(
@@ -258,19 +298,6 @@ export function createPersonalHostSettings<R, E>(
 ) {
   const requiresHttps = options.requiresHttps ?? pageRequiresHttps;
   const sessions = createEnvironmentSessionAtoms(runtime);
-
-  const accountFor = (
-    registry: AtomRegistry.AtomRegistry,
-    account: SignedInAccount,
-  ): PersonalHostAccount => ({
-    accountId: account.session.accountId,
-    origin: account.origin,
-    readAccessToken: account.session.readAccessToken,
-    onUnauthorized: account.session.onUnauthorized,
-    assertCurrent: Effect.suspend(() =>
-      registry.get(accountAtom) === account ? Effect.void : Effect.fail(sessionChanged()),
-    ),
-  });
 
   const listAtom = runtime
     .atom((get) => {
@@ -430,27 +457,9 @@ export function createPersonalHostSettings<R, E>(
       environmentId: EnvironmentId,
       entry: ConnectionCatalogEntry,
     ): { readonly eligibility: PersonalHostEligibility; readonly administers: boolean } => {
-      const without = (eligibility: PersonalHostEligibility) => ({
-        eligibility,
-        administers: false,
-      });
-      if (!entry.enabled || entry.unsupportedReason !== undefined) return without("disconnected");
-      const connection = AsyncResult.getOrElse(
-        get(environmentConnectionAtom(runtime, environmentId)),
-        () => null,
-      );
-      if (connection === null || connection[0].phase === "connecting") return without("checking");
-      if (connection[0].phase !== "connected") return without("disconnected");
-      // Only the descriptor served over HTTP carries the capability. The socket's config does not.
-      const prepared = Option.getOrNull(get(sessions.preparedConnectionValueAtom(environmentId)));
-      const access = get(sessions.sessionStateAtom(environmentId));
-      const session = access._tag === "Success" ? access.value : null;
-      if (
-        prepared === null ||
-        (session === null && (access._tag === "Initial" || access.waiting))
-      ) {
-        return without("checking");
-      }
+      const access = readEnvironmentAccess(get, runtime, sessions, environmentId, entry);
+      if (typeof access === "string") return { eligibility: access, administers: false };
+      const { prepared, session } = access;
       return {
         eligibility:
           prepared.descriptor?.capabilities.personalHostAccess !== PERSONAL_HOST_ACCESS_VERSION

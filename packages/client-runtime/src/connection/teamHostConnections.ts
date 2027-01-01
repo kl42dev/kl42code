@@ -59,6 +59,8 @@ export type TeamHostAccount =
 export interface TeamHostDirectory {
   readonly relayOrigin: string;
   readonly accountId: string;
+  /** Whether the relay just listed these. After a refusal they are what is left of an older list. */
+  readonly confirmed: boolean;
   readonly targets: ReadonlyArray<TeamHostTarget>;
 }
 
@@ -93,6 +95,8 @@ interface Binding {
   readonly owner: Account;
   readonly target: TeamHostConnectionTarget;
   readonly routes: ReadonlyMap<string, LiveTeamHostConnectionTarget>;
+  /** The relay or the host refused this share since the last listing. */
+  refused: boolean;
 }
 
 const isTeamHostTarget = (target: { readonly _tag: string }): target is TeamHostConnectionTarget =>
@@ -164,6 +168,7 @@ const make = Effect.gen(function* () {
   const protocol = yield* TeamHostProtocol;
   const directory = yield* SubscriptionRef.make<{
     readonly owner: Account;
+    readonly confirmed: boolean;
     readonly targets: ReadonlyArray<TeamHostTarget>;
   } | null>(null);
   const scope = yield* Scope.Scope;
@@ -332,7 +337,7 @@ const make = Effect.gen(function* () {
                 if (listed.some((host) => isSameAccess(host, target))) continue;
                 for (const route of routes.values()) yield* route.deny(teamAccessEnded());
               }
-              yield* SubscriptionRef.set(directory, { owner, targets: listed });
+              yield* SubscriptionRef.set(directory, { owner, confirmed: true, targets: listed });
               return listed;
             }),
           );
@@ -353,7 +358,11 @@ const make = Effect.gen(function* () {
     owner.refusedAt.set(teamHostScopeKey(target.teamId, target.enrollmentId), owner.refusals);
     yield* SubscriptionRef.update(directory, (listing) =>
       listing?.owner === owner
-        ? { owner, targets: listing.targets.filter((host) => !isSameAccess(host, target)) }
+        ? {
+            owner,
+            confirmed: false,
+            targets: listing.targets.filter((host) => !isSameAccess(host, target)),
+          }
         : listing,
     );
     const refresh = currentSession(owner)?.relayData?.refreshTeamAccess;
@@ -392,14 +401,14 @@ const make = Effect.gen(function* () {
               Effect.suspend(() => {
                 if (refusal === error || error.httpStatus === undefined) return Effect.void;
                 refusal = error;
-                return error.hop === "relay" && isTeamAccessRefusal(error)
-                  ? forgetGrant(owner, target)
-                  : Effect.void;
+                if (!isTeamAccessRefusal(error)) return Effect.void;
+                next.refused = true;
+                return error.hop === "relay" ? forgetGrant(owner, target) : Effect.void;
               }),
           }).pipe(Effect.provideService(HttpClient.HttpClient, http));
           routes.set(route.target.origin, live);
         }
-        const next: Binding = { owner, target, routes };
+        const next: Binding = { owner, target, routes, refused: false };
         owner.bindings.add(next);
         yield* Scope.addFinalizer(
           routeScope,
@@ -418,8 +427,9 @@ const make = Effect.gen(function* () {
         }),
       );
 
-      /** A host missing from the last listing may be shared again, so ask before refusing it. */
-      const checkListed = Effect.fnUntraced(function* (owner: Account) {
+      /** A host that is missing or was refused may be shared again, so ask before going on. */
+      const checkListed = Effect.fnUntraced(function* (current: Binding) {
+        const { owner } = current;
         const isMissing = SubscriptionRef.get(directory).pipe(
           Effect.map(
             (listing) =>
@@ -427,10 +437,16 @@ const make = Effect.gen(function* () {
               !listing.targets.some((host) => isSameAccess(host, target)),
           ),
         );
-        if (!(yield* isMissing)) return;
+        if (!current.refused && !(yield* isMissing)) return;
         yield* listOwned(owner).pipe(
           Effect.catchTags({ ConnectionTransientError: () => Effect.fail(waitingForConnect()) }),
+          // Ends before the supervisor's 15 s, which would blame the host for a silent relay.
+          Effect.timeoutOrElse({
+            duration: "10 seconds",
+            orElse: () => Effect.fail(waitingForConnect()),
+          }),
         );
+        current.refused = false;
         if (yield* isMissing) return yield* teamAccessEnded();
       });
 
@@ -447,7 +463,7 @@ const make = Effect.gen(function* () {
               Effect.orElseSucceed(() => "answered" as const),
             ),
             prepare: bind.pipe(
-              Effect.tap(({ owner }) => checkListed(owner)),
+              Effect.tap(checkListed),
               Effect.flatMap(({ routes }) => routes.get(origin)!.prepare),
             ),
             deny: (error) => bound?.routes.get(origin)?.deny(error) ?? Effect.void,
@@ -476,6 +492,7 @@ const make = Effect.gen(function* () {
           ? {
               relayOrigin: listing.owner.issuer,
               accountId: listing.owner.accountId,
+              confirmed: listing.confirmed,
               targets: listing.targets,
             }
           : null,

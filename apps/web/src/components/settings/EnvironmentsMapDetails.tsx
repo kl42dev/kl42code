@@ -14,8 +14,10 @@ import { type ReactNode, useRef, useState } from "react";
 
 import { environmentCatalog } from "~/connection/catalog";
 import { cn } from "~/lib/utils";
+import { sharingWaitText } from "@t3tools/client-runtime/relay/team-host-sharing";
 import type { EnvironmentPresentation } from "~/state/environments";
 import { peerLinkEnvironment } from "~/state/peerLinks";
+import { sharesAwaitingOwnerAtom } from "~/state/presentation";
 import { useAtomCommand } from "~/state/use-atom-command";
 import { accessConfig } from "../auth/ConnectAgentSurface";
 import { Button } from "../ui/button";
@@ -357,6 +359,7 @@ function StackDetails({
 }) {
   const gt = useGT();
   const m = useMessages();
+  const awaitingOwner = useAtomValue(sharesAwaitingOwnerAtom);
   const nodeById = new Map(graph.nodes.map((node) => [node.id, node]));
   const [query, setQuery] = useState(found === null ? "" : (nodeById.get(found)?.label ?? ""));
   const memberIds = new Set(stack.memberIds);
@@ -397,7 +400,11 @@ function StackDetails({
         id,
         label: node.label,
         detail:
-          environment === undefined ? gt("Not added") : savedEnvironmentStatusText(environment, m),
+          environment === undefined
+            ? gt("Not added")
+            : awaitingOwner.has(environment.environmentId)
+              ? sharingWaitText(m)
+              : savedEnvironmentStatusText(environment, m),
         address: null,
         worst: null,
       },
@@ -548,8 +555,18 @@ function Reconnect({ environment }: { readonly environment: EnvironmentPresentat
   const gt = useGT();
   const m = useMessages();
   const retryNow = useAtomCommand(environmentCatalog.retryNow);
+  // The row above says what such a share waits for, and offers the retry.
+  const waitsForOwner = useAtomValue(sharesAwaitingOwnerAtom, (ids) =>
+    ids.has(environment.environmentId),
+  );
   const { phase } = environment.connection;
-  if (!environment.entry.enabled || phase === "connected" || phase === "unsupported") return null;
+  if (
+    !environment.entry.enabled ||
+    waitsForOwner ||
+    phase === "connected" ||
+    phase === "unsupported"
+  )
+    return null;
   return (
     <div className="flex flex-wrap items-center gap-2">
       <span className="text-muted-foreground">{savedEnvironmentStatusText(environment, m)}</span>

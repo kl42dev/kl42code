@@ -1,5 +1,8 @@
-import { AuthOrchestrationOperateScope, AuthSessionId } from "@t3tools/contracts";
-import { teamHostProfileForPermissions } from "@t3tools/contracts/teamHostAccess";
+import {
+  AuthOrchestrationOperateScope,
+  AuthSessionId,
+  isTeamHostFullAccess,
+} from "@t3tools/contracts";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
@@ -29,16 +32,15 @@ const make = Effect.gen(function* () {
       )
         return false;
       if (teamEnrollmentId === null) return true;
-      const profile = teamHostProfileForPermissions(scopes);
-      if (profile !== "trusted-operator" || (teamId === null) !== (teamApprovalId === null))
+      if (!isTeamHostFullAccess(scopes) || (teamId === null) !== (teamApprovalId === null))
         return false;
-      if (!(yield* enrollments.isActive(teamEnrollmentId))) return false;
+      if (!(yield* enrollments.isActive(teamEnrollmentId, teamId === null))) return false;
       if (teamId === null || teamApprovalId === null) return true;
       return yield* enrollments.isLinkActive({
         enrollmentId: teamEnrollmentId,
         teamId,
         approvalId: teamApprovalId,
-        profile,
+        profile: "trusted-operator",
       });
     },
     Effect.orElseSucceed(() => false),

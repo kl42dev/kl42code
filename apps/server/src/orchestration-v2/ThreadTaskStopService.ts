@@ -24,7 +24,6 @@ import {
   type ServerAuthPolicy,
   ThreadId,
   type ThreadPullRequestKey,
-  type ThreadTaskAudience,
   type ThreadTaskGeneration,
   ThreadTaskKey,
   type ThreadTaskLocator,
@@ -963,7 +962,6 @@ export const layer: Layer.Layer<
     const resolveSummaryOrConflict = Effect.fn("ThreadTaskStopService.resolveSummaryOrConflict")(
       function* (
         inserted: InsertThreadTaskStopOperationResult,
-        audience: ThreadTaskAudience,
         expectedReplay: {
           readonly requestMethod: string;
           readonly destinationEnvironmentId: EnvironmentId;
@@ -982,14 +980,7 @@ export const layer: Layer.Layer<
         if (inserted.kind === "exists" && !isReplayMatch(inserted.operation, expectedReplay)) {
           return yield* new ThreadTasksError({ reason: "request_conflict" });
         }
-        const summary = summarizeThreadTaskOperation(
-          inserted.operation,
-          inserted.targets,
-          audience,
-        );
-        if (summary === null) {
-          return yield* new ThreadTasksError({ reason: "request_conflict" });
-        }
+        const summary = summarizeThreadTaskOperation(inserted.operation, inserted.targets);
         return {
           summary,
           committedNew: inserted.kind === "inserted",
@@ -1028,7 +1019,6 @@ export const layer: Layer.Layer<
 
     const read: ThreadTaskStopReader["read"] = Effect.fn("ThreadTaskStopService.read")(function* ({
       owner,
-      authority,
       request,
     }) {
       if (request.threadId !== owner.threadId) {
@@ -1036,7 +1026,6 @@ export const layer: Layer.Layer<
       }
       return yield* store.readPage({
         threadId: owner.threadId,
-        audience: authority.audience,
         page: request.page,
         operationKind: "tasks",
         requireLiveThread: true,
@@ -1044,10 +1033,9 @@ export const layer: Layer.Layer<
     });
 
     const recent: ThreadTaskStopReader["recent"] = Effect.fn("ThreadTaskStopService.recent")(
-      function* ({ owner, authority }) {
+      function* ({ owner }) {
         return yield* store.readRecentSummaries({
           threadId: owner.threadId,
-          audience: authority.audience,
           operationKind: "tasks",
           requireLiveThread: true,
         });
@@ -1102,11 +1090,7 @@ export const layer: Layer.Layer<
               const summary = summarizeThreadTaskOperation(
                 existing.value.operation,
                 existing.value.targets,
-                authority.audience,
               );
-              if (summary === null) {
-                return yield* new ThreadTasksError({ reason: "request_conflict" });
-              }
               return { kind: "short_circuit", receipt: summary };
             }
 
@@ -1148,11 +1132,7 @@ export const layer: Layer.Layer<
                 operationRefusalReason: "policy_denied",
                 targets: refusedTargets,
               });
-              const resolved = yield* resolveSummaryOrConflict(
-                inserted,
-                authority.audience,
-                expectedReplay,
-              );
+              const resolved = yield* resolveSummaryOrConflict(inserted, expectedReplay);
               return { kind: "short_circuit", receipt: resolved.summary };
             }
 
@@ -1261,11 +1241,7 @@ export const layer: Layer.Layer<
                 operationRefusalReason: plan.outcome.reason,
                 targets: refusedTargets,
               });
-              const resolved = yield* resolveSummaryOrConflict(
-                inserted,
-                authority.audience,
-                expectedReplay,
-              );
+              const resolved = yield* resolveSummaryOrConflict(inserted, expectedReplay);
               return { kind: "short_circuit", receipt: resolved.summary };
             }
 
@@ -1304,7 +1280,6 @@ export const layer: Layer.Layer<
                         operation: existingInTx.value.operation,
                         targets: existingInTx.value.targets,
                       },
-                      authority.audience,
                       expectedReplay,
                     );
                     const replayedOutcome: ThreadTaskOutcomeV1 = existingInTx.value.targets[0]
@@ -1344,7 +1319,7 @@ export const layer: Layer.Layer<
                       })
                       .pipe(
                         Effect.flatMap((inserted) =>
-                          resolveSummaryOrConflict(inserted, authority.audience, expectedReplay),
+                          resolveSummaryOrConflict(inserted, expectedReplay),
                         ),
                       ),
                   afterCommit: (resolved) =>
@@ -1431,11 +1406,7 @@ export const layer: Layer.Layer<
                 payloadJson: entry.payloadJson,
               })),
             });
-            const resolved = yield* resolveSummaryOrConflict(
-              inserted,
-              authority.audience,
-              expectedReplay,
-            );
+            const resolved = yield* resolveSummaryOrConflict(inserted, expectedReplay);
             pendingNotification = resolved.committedNew
               ? {
                   threadId: owner.threadId,
@@ -1470,11 +1441,7 @@ export const layer: Layer.Layer<
               operationRefusalReason: reason,
               targets: refusedTargets,
             });
-            const resolved = yield* resolveSummaryOrConflict(
-              inserted,
-              authority.audience,
-              expectedReplay,
-            );
+            const resolved = yield* resolveSummaryOrConflict(inserted, expectedReplay);
             pendingNotification = resolved.committedNew
               ? {
                   threadId: owner.threadId,

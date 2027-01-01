@@ -9,7 +9,6 @@ import {
   type SkillOperationTargetIdentity,
   type SkillPlacementSourceWitness,
 } from "@t3tools/contracts/skillOperations";
-import type { TeamHostProfile } from "@t3tools/contracts/teamHostAccess";
 import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
@@ -46,7 +45,7 @@ export type SkillOperationReviewEvidence = {
 export type SkillOperationReviewContext = {
   readonly environmentId: EnvironmentId;
   readonly sessionId: AuthSessionId;
-  readonly authority: "ordinary" | "peer-link" | TeamHostProfile;
+  readonly authority: "ordinary" | "peer-link";
   readonly scopes: ReadonlyArray<AuthEnvironmentScope>;
   readonly operationClass: SkillOperationClass;
 };

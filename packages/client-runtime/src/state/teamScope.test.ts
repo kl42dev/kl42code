@@ -54,6 +54,7 @@ const directoryOf = (listing: ReadonlyArray<TeamHostTarget>) => ({
   relayOrigin: account.relayOrigin,
   accountId: account.accountId,
   targets: listing,
+  confirmed: true,
 });
 
 const scopesOf = (
@@ -106,6 +107,12 @@ describe("team scope", () => {
   it.each([
     ["signed out", "north", { directory, account: { status: "signed-out" as const } }, "north"],
     ["the listing is late or failed", "west", {}, "west"],
+    [
+      "the relay refused its share and has not listed again",
+      "north",
+      { directory: { ...directoryOf([listed("both", "south")]), confirmed: false } },
+      "north",
+    ],
     [
       "another account signs in while the saved shares are still here",
       "north",

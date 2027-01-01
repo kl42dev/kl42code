@@ -89,7 +89,8 @@ export function buildTeamScopes(input: {
       onDevice: [...environmentIds].some((environmentId) => input.entries.has(environmentId)),
     }));
   const confirmed =
-    directory !== null || (account.status === "signed-in" && input.activeTeamIds?.size === 0);
+    directory?.confirmed === true ||
+    (account.status === "signed-in" && input.activeTeamIds?.size === 0);
   return { teams, shares, status: confirmed ? "confirmed" : "provisional" };
 }
 

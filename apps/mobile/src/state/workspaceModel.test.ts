@@ -3,8 +3,12 @@ import {
   type EnvironmentShellSummary,
 } from "@t3tools/client-runtime/state/shell";
 import {
+  AVAILABLE_CONNECTION_STATE,
   BearerConnectionProfile,
   BearerConnectionTarget,
+  connectionStatusText,
+  ConnectionTransientError,
+  presentConnectionState,
 } from "@t3tools/client-runtime/connection";
 import { EnvironmentId } from "@t3tools/contracts";
 import { describe, expect, it } from "@effect/vitest";
@@ -12,6 +16,7 @@ import * as Option from "effect/Option";
 
 import { isEnvironmentShellPending, projectWorkspaceState } from "./workspaceModel";
 import { projectEnvironmentConnectionSummary as projectWorkspaceEnvironment } from "@t3tools/client-runtime/state/presentation";
+import { summaryConnection } from "../features/connection/environmentStatusText";
 import type { EnvironmentPresentation } from "./environments";
 
 const ENVIRONMENT_ID = EnvironmentId.make("environment-1");
@@ -78,6 +83,33 @@ describe("mobile workspace projection", () => {
     expect(state.connectionState).toBe("offline");
     expect(state.networkStatus).toBe("offline");
     expect(state.hasReadyEnvironment).toBe(false);
+  });
+
+  it.each([
+    [
+      "a silent relay",
+      new ConnectionTransientError({ reason: "connect-pending", detail: "Waiting for Connect." }),
+      "Waiting for Connect.",
+      { connectionWaitingForConnect: true },
+    ],
+    [
+      "an unreachable host",
+      new ConnectionTransientError({ reason: "network", detail: "No answer." }),
+      "Failed to connect. Reconnecting... Reason: No answer.",
+      {},
+    ],
+  ])("keeps what a row waits for after %s", (_name, lastFailure, text, waiting) => {
+    const summary = projectWorkspaceEnvironment(ENVIRONMENT_ID, {
+      ...environment("reconnecting"),
+      connection: presentConnectionState({
+        ...AVAILABLE_CONNECTION_STATE,
+        phase: "backoff",
+        lastFailure,
+      }),
+    });
+
+    expect(connectionStatusText(summaryConnection(summary))).toBe(text);
+    expect(summary).toMatchObject(waiting);
   });
 
   it("waits for shell cache initialization and synchronization, but not completed reads", () => {

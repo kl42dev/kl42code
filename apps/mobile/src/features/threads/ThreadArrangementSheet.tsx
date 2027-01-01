@@ -4,6 +4,7 @@ import { appAtomRegistry } from "../../state/atom-registry";
 import { useAtomValue } from "@effect/atom-react";
 import type { EnvironmentThreadShell } from "@t3tools/client-runtime/state/shell";
 import { partitionSidebarGroups } from "@t3tools/client-runtime/state/sidebar-groups";
+import { inTeamScope } from "@t3tools/client-runtime/state/team-scope";
 import { effectiveSnoozed } from "@t3tools/client-runtime/state/thread-settled";
 import { sortInboxThreadsByReturn } from "@t3tools/client-runtime/state/thread-inbox";
 import { msg, T, useGT, useMessages } from "gt-react-native";
@@ -21,6 +22,7 @@ import { deriveThreadArrangementSizing } from "../../lib/layout";
 import { environmentServerConfigsAtom } from "../../state/server";
 import { threadListEnvironmentsAtom } from "../../state/presentation";
 import { mobileSidebarGroupsAtom } from "../../state/sidebar-group-preferences";
+import { useTeamScope } from "../../state/team-scope";
 import { steadyNavigationThreadShellsAtom, steadyShellsHoldingAtom } from "../../state/threads";
 import { sortSettledThreads } from "@t3tools/client-runtime/state/thread-sort";
 import { useOlderSettledShelf, useOlderSettledShelfGrowth } from "../../state/olderSettledShelf";
@@ -185,7 +187,9 @@ function ThreadArrangementSheet(props: { onClose: () => void }) {
     baseFontSize: appearance.baseFontSize,
     fontScale,
   });
-  const threads = useAtomValue(steadyNavigationThreadShellsAtom);
+  const allThreads = useAtomValue(steadyNavigationThreadShellsAtom);
+  const teamScope = useTeamScope();
+  const threads = useMemo(() => inTeamScope(teamScope, allThreads), [allThreads, teamScope]);
   const sidebarGroups = useAtomValue(mobileSidebarGroupsAtom);
   const configs = useAtomValue(environmentServerConfigsAtom);
   const listEnvironments = useAtomValue(threadListEnvironmentsAtom);
@@ -202,7 +206,9 @@ function ThreadArrangementSheet(props: { onClose: () => void }) {
   );
   // Older settled threads load in pages, as in the thread list.
   const olderSettledShelf = useOlderSettledShelf({
-    scopes: [...configs.keys()].map((environmentId) => ({ environmentId, projectIds: null })),
+    scopes: [...configs.keys()]
+      .filter(teamScope.includes)
+      .map((environmentId) => ({ environmentId, projectIds: null })),
     expanded: expanded.settled,
     visibleCount: settledVisibleCount,
   });
@@ -240,7 +246,7 @@ function ThreadArrangementSheet(props: { onClose: () => void }) {
     const planner = (section: "pinned" | "active") =>
       createThreadMovePlanner({
         ordered: sections[section],
-        allThreads: threads,
+        allThreads,
         section,
         reorderableEnvironmentIds:
           section === "pinned"
@@ -250,7 +256,7 @@ function ThreadArrangementSheet(props: { onClose: () => void }) {
               : listEnvironments.activeReorderEnvironmentIds,
       });
     return { pinned: planner("pinned"), active: planner("active") };
-  }, [sections, threads, listEnvironments, workingShelfEnabled]);
+  }, [sections, allThreads, listEnvironments, workingShelfEnabled]);
   const rows = useMemo(() => {
     const result: Row[] = [];
     let offset = 0;

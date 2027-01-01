@@ -109,6 +109,7 @@ import {
   TeamHostDetachLinkRequest,
   TeamHostDetachLinkResult,
   TeamHostEnrollRequest,
+  TeamHostConfirmRequest,
   TeamHostEnrollResult,
   type TeamHostSession,
   TeamHostState,
@@ -152,6 +153,7 @@ export type EnvironmentAuthInvalidReason = typeof EnvironmentAuthInvalidReason.T
 export const EnvironmentOperationForbiddenReason = Schema.Literals([
   "current_session_revoke_not_allowed",
   "team_host_route_not_allowed",
+  "team_host_confirmation_required",
 ]);
 export type EnvironmentOperationForbiddenReason = typeof EnvironmentOperationForbiddenReason.Type;
 
@@ -409,6 +411,7 @@ const EnvironmentSessionCreationErrors = [
   EnvironmentInternalError,
 ] as const;
 const EnvironmentTokenExchangeErrors = [
+  EnvironmentOperationForbiddenError,
   EnvironmentRequestInvalidError,
   EnvironmentAuthInvalidError,
   EnvironmentConnectApprovalPendingError,
@@ -1104,6 +1107,14 @@ class EnvironmentTeamHostHttpApi extends HttpApiGroup.make("teamHost")
       headers: OptionalBearerHeaders,
       payload: TeamHostEnrollRequest,
       success: TeamHostEnrollResult,
+      error: [...EnvironmentHttpCloudErrors, ...EnvironmentScopedOperationErrors],
+    }),
+  )
+  .add(
+    HttpApiEndpoint.post("confirm", "/api/connect/team-host/confirm", {
+      headers: OptionalBearerHeaders,
+      payload: TeamHostConfirmRequest,
+      success: TeamHostState,
       error: [...EnvironmentHttpCloudErrors, ...EnvironmentScopedOperationErrors],
     }),
   )
