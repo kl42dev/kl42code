@@ -37,6 +37,7 @@ import { type ReactNode, type AnimationEvent, type MouseEvent, type ReactElement
 import { cn } from "../lib/utils";
 import { revealThreadTerminal } from "../lib/revealThreadTerminal";
 
+import { useIsTeamShare } from "../state/presentation";
 import { useEnvironmentQuery } from "../state/query";
 import { linkedPullRequestDetailAtom, useSharedPullRequestSummary } from "../state/pullRequests";
 import { useThreadRunningTerminalIds } from "../state/terminalSessions";
@@ -883,8 +884,10 @@ export function ThreadRowLeadingStatus({ thread }: { thread: SidebarThreadSummar
     thread.pullRequests,
     thread.branchPullRequest,
   );
+  const isTeamShare = useIsTeamShare(thread.environmentId);
   const gitStatus = useEnvironmentQuery(
     leaseLiveStatus &&
+      !isTeamShare &&
       thread.linkedPullRequest == null &&
       (thread.branch != null || thread.worktreePath !== null) &&
       gitCwd !== null

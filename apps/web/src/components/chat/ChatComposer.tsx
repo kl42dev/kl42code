@@ -294,6 +294,7 @@ import { Kbd } from "../ui/kbd";
 import { useSoftwareKeyboardOpen } from "../../hooks/useSoftwareKeyboardOpen";
 import { useStableCallback } from "../../hooks/useStableCallback";
 import { usePanelAnimationSettings } from "../../panelAnimations";
+import { useIsTeamShare } from "../../state/presentation";
 import { readEnvironmentScope, readPreparedConnection } from "../../state/session";
 import { useAtomValue } from "@effect/atom-react";
 import {
@@ -989,7 +990,9 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
   });
   const noProviderAvailable =
     selectedProviderEntry === undefined && multipleModelSelections === null;
-  const providerCatalogPending = noProviderAvailable && !providerCatalogKnown;
+  // A shared environment hides its providers from viewers, whose picker shows the thread's model.
+  const isReadOnlyShare = useIsTeamShare(environmentId) && !canOperateThread;
+  const providerCatalogPending = noProviderAvailable && (!providerCatalogKnown || isReadOnlyShare);
   const showProviderUnavailable = noProviderAvailable && !providerCatalogPending;
   const providerSetupInstanceId = noProviderAvailable
     ? (unavailableProviderInstanceId ??
@@ -2914,6 +2917,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
       activePendingIsResponding,
       pendingUserInputs,
       supportsQuestionAttachments,
+      attachmentsRefused: attachmentUploadsCapabilityKnown && !supportsAttachmentUploads,
       isLiteralPendingAnswer,
       projectSelectionRequired,
       questionAttachmentTarget,
@@ -3820,6 +3824,8 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
                       contextRecords={composerContextRecords}
                       theme={resolvedTheme}
                     />
+                  ) : isReadOnlyShare ? (
+                    gt("This connection cannot change threads.")
                   ) : showProviderUnavailable ? (
                     gt("Enable a provider in Settings")
                   ) : (
@@ -3973,23 +3979,25 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
                     onCitationDraftSave={saveCitationDraftToPromptStable}
                     onPaste={onComposerPasteStable}
                     placeholder={
-                      isComposerApprovalState
-                        ? activePendingApproval?.supportsFeedback
-                          ? gt("Send feedback to decline this request")
-                          : gt("Send a message to decline and redirect the agent")
-                        : activePendingProgress
-                          ? isChoiceOnlyPendingQuestion
-                            ? gt("Choose an option above")
-                            : activePendingProgress.activeQuestion?.options.length === 0
-                              ? gt("Type your answer")
-                              : gt(
-                                  "Type your own answer, or leave this blank to use the selected option",
-                                )
-                          : projectSelectionRequired
-                            ? gt("Choose a project above to start a thread")
-                            : showProviderUnavailable
-                              ? gt("Enable a provider in Settings to send a message")
-                              : (offeredPromptSuggestion ?? m(DEFAULT_COMPOSER_PLACEHOLDER))
+                      isReadOnlyShare
+                        ? gt("This connection cannot change threads.")
+                        : isComposerApprovalState
+                          ? activePendingApproval?.supportsFeedback
+                            ? gt("Send feedback to decline this request")
+                            : gt("Send a message to decline and redirect the agent")
+                          : activePendingProgress
+                            ? isChoiceOnlyPendingQuestion
+                              ? gt("Choose an option above")
+                              : activePendingProgress.activeQuestion?.options.length === 0
+                                ? gt("Type your answer")
+                                : gt(
+                                    "Type your own answer, or leave this blank to use the selected option",
+                                  )
+                            : projectSelectionRequired
+                              ? gt("Choose a project above to start a thread")
+                              : showProviderUnavailable
+                                ? gt("Enable a provider in Settings to send a message")
+                                : (offeredPromptSuggestion ?? m(DEFAULT_COMPOSER_PLACEHOLDER))
                     }
                     placeholderSuffix={
                       offeredPromptSuggestion !== null ? (
@@ -4013,6 +4021,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
                       ) : undefined
                     }
                     disabled={
+                      isReadOnlyShare ||
                       projectSelectionRequired ||
                       isChoiceOnlyPendingQuestion ||
                       activePendingIsResponding ||

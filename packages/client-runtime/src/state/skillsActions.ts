@@ -404,9 +404,8 @@ export function createSkillsActions(
     const recall = localToolsRecall;
     const { visible, context, launch } = read();
     if (!recall || !visible) return null;
-    const { authorization, restricted } = auth.value();
+    const { authorization } = auth.value();
     if (
-      restricted ||
       recall.context !== context ||
       !sameSkillsTarget(recall.launch, launch) ||
       authorization?.socket !== recall.socket ||

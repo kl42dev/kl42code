@@ -44,7 +44,11 @@ import type {
   RelayConnectionTarget,
   SshConnectionTarget,
 } from "./model.ts";
-import { ConnectionBlockedError, type ConnectionAttemptError } from "./model.ts";
+import {
+  ConnectionBlockedError,
+  isLiveTeamHostTarget,
+  type ConnectionAttemptError,
+} from "./model.ts";
 import * as ConnectionProfileStore from "./profileStore.ts";
 import {
   appendOrchestrationProtocol,
@@ -311,7 +315,9 @@ export const make = Effect.gen(function* () {
         case "SshConnectionTarget":
           return ssh({ ...entry, target });
         case "TeamHostConnectionTarget":
-          return target.prepare;
+          return isLiveTeamHostTarget(target)
+            ? target.prepare
+            : Effect.die(new Error("A saved team route has no account to connect it."));
       }
     })();
     const { descriptor: authorizedDescriptor, ...prepared } = authorized;

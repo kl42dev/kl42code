@@ -11,7 +11,9 @@ import { shouldHideScratchProjectInCodeView } from "@t3tools/client-runtime/stat
 import type { EnvironmentThreadShell } from "@t3tools/client-runtime/state/shell";
 import { pickableProjectGroups } from "@t3tools/client-runtime/state/project-grouping";
 
+import { inTeamScope } from "@t3tools/client-runtime/state/team-scope";
 import { useProjects } from "../../state/entities";
+import { useTeamScope } from "../../state/team-scope";
 import { steadyNavigationThreadShellsAtom } from "../../state/threads";
 import { useLaunchingThreads, usePendingNewTasks } from "../../state/use-pending-new-tasks";
 import { useWorkspaceState } from "../../state/workspace";
@@ -56,7 +58,8 @@ export function HomeRouteScreen() {
   const { layout, setPrimarySidebarSearchQuery, startNewTask } = useAdaptiveWorkspaceLayout();
   const { primarySidebarSearchQuery } = useWorkspacePaneState();
   const selectDetail = useSelectWorkspaceDetail();
-  const projects = useProjects();
+  const teamScope = useTeamScope();
+  const projects = inTeamScope(teamScope, useProjects());
   // Stop rebuilding the streaming thread list while Thread covers Home.
   const visible = useHomeRouteVisible();
   const threads = useLaunchingThreads(
@@ -119,7 +122,7 @@ export function HomeRouteScreen() {
   const { openPendingTask, confirmDeletePendingTask } =
     usePendingTaskListActions(selectThreadRoute);
   const [sidebarMode, setSidebarMode] = useMobileSidebarMode();
-  const chatEnvironments = useMobileChatEnvironments();
+  const chatEnvironments = useMobileChatEnvironments(teamScope);
   const isChatMode = sidebarMode === "chat";
   const codeProjects = useMemo(
     () =>
@@ -134,7 +137,7 @@ export function HomeRouteScreen() {
   };
   const primaryStartAction = isChatMode ? startNewChat : startNewTask;
 
-  const environments = homeListFilterEnvironments(workspaceEnvironments);
+  const environments = homeListFilterEnvironments(inTeamScope(teamScope, workspaceEnvironments));
   const availableEnvironmentIds = useMemo(
     () => new Set(environments.map((environment) => environment.environmentId)),
     [environments],
@@ -260,7 +263,6 @@ export function HomeRouteScreen() {
             });
           }}
           onStartNewTask={startNewTask}
-          onOpenTeamHost={(hostKey) => selectDetail({ name: "TeamHost", params: { hostKey } })}
           pendingTasks={pendingTasks}
           projectGroupingMode={listOptions.projectGroupingMode}
           projects={projects}
@@ -269,6 +271,7 @@ export function HomeRouteScreen() {
           searchQuery={searchQuery}
           selectedEnvironmentId={selectedEnvironmentId}
           selectedProjectKey={selectedProjectKey}
+          teamScope={teamScope}
           threads={threads}
           visible={visible}
         />

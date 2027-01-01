@@ -53,7 +53,6 @@ import {
 } from "@t3tools/client-runtime/state/projects";
 import { resolvePastedPath } from "@t3tools/shared/path";
 import {
-  AuthOrchestrationOperateScope,
   AuthSourceControlWriteScope,
   AuthFilesystemReadScope,
   CommandId,
@@ -80,11 +79,13 @@ import * as Order from "effect/Order";
 import { AsyncResult } from "effect/reactivity";
 import { cn } from "../../lib/cn";
 import { m } from "../../i18n/messages";
+import { useTeamScope } from "../../state/team-scope";
 import { useProjects, useServerConfigs, waitForProject } from "../../state/entities";
 import { filesystemEnvironment } from "../../state/filesystem";
 import { projectEnvironment } from "../../state/projects";
 import { useEnvironmentQuery } from "../../state/query";
 import { environmentSession, useEnvironmentScope, readEnvironmentScope } from "../../state/session";
+import { HostOperateScope } from "@t3tools/client-runtime/state/session";
 import { useEnvironmentPresentation } from "../../state/presentation";
 import { sourceControlEnvironment } from "../../state/sourceControl";
 import { AppText as Text, AppTextInput as TextInput } from "../../components/ui/AppText";
@@ -445,6 +446,7 @@ function useEnvironmentOptions(
   const serverConfigByEnvironmentId = useServerConfigs();
   const { savedConnectionsById } = useSavedRemoteConnections();
   const { connectedEnvironments } = useRemoteConnectionStatus();
+  const teamScope = useTeamScope();
 
   return ((): ReadonlyArray<EnvironmentOption> => {
     const runtimeByEnvironmentId = new Map(
@@ -473,7 +475,8 @@ function useEnvironmentOptions(
     return Arr.sort(
       options.filter(
         (environment) =>
-          canCreateProjectInEnvironment(environment.connectionState) ||
+          (teamScope.includes(environment.environmentId) &&
+            canCreateProjectInEnvironment(environment.connectionState)) ||
           environment.environmentId === selectedEnvironmentId,
       ),
       environmentOptionOrder,
@@ -601,7 +604,7 @@ export function AddProjectSourceScreen(props: { readonly environmentId?: string 
   );
   const canCreateProject = useEnvironmentScope(
     selectedEnvironment?.environmentId ?? null,
-    AuthOrchestrationOperateScope,
+    HostOperateScope,
   );
   const isConnected = canCreateProjectInEnvironment(selectedEnvironment?.connectionState);
   const canCloneProject = isConnected && canWriteSourceControl && canCreateProject;
@@ -865,7 +868,7 @@ function useCreateProject(environment: EnvironmentOption | null) {
     if (
       !environment ||
       !canCreateProjectInEnvironment(environment.connectionState) ||
-      !readEnvironmentScope(environment.environmentId, AuthOrchestrationOperateScope)
+      !readEnvironmentScope(environment.environmentId, HostOperateScope)
     ) {
       Dialog.alert(
         m(msg("Project not added")),
@@ -928,8 +931,8 @@ function useCreateProject(environment: EnvironmentOption | null) {
 function useEnvironmentFromParam(
   environmentIdParam: string | string[] | undefined,
 ): EnvironmentOption | null {
-  const environmentOptions = useEnvironmentOptions();
   const environmentId = stringParam(environmentIdParam) as EnvironmentId | null;
+  const environmentOptions = useEnvironmentOptions(environmentId);
   return resolveAddProjectEnvironment(environmentOptions, environmentId);
 }
 
@@ -1161,11 +1164,11 @@ function FolderBrowser(props: {
 export function AddProjectNewScreen(props: { readonly environmentId?: string | string[] }) {
   const openNewTaskDraft = useOpenNewTaskDraft();
   const navigation = useNavigation();
-  const environmentOptions = useEnvironmentOptions().filter(
-    (option) => option.newProjectsRoot !== null,
-  );
   const [selectedEnvironmentId, setSelectedEnvironmentId] = useState(
     () => stringParam(props.environmentId) as EnvironmentId | null,
+  );
+  const environmentOptions = useEnvironmentOptions(selectedEnvironmentId).filter(
+    (option) => option.newProjectsRoot !== null,
   );
   const environment = resolveAddProjectEnvironment(environmentOptions, selectedEnvironmentId);
   const createNew = useAtomCommand(projectEnvironment.createNew, { reportFailure: false });
@@ -1453,7 +1456,7 @@ export function AddProjectLocalFolderScreen(props: { readonly environmentId?: st
   const environment = useEnvironmentFromParam(props.environmentId);
   const canCreateProject = useEnvironmentScope(
     environment?.environmentId ?? null,
-    AuthOrchestrationOperateScope,
+    HostOperateScope,
   );
   const navigation = useNavigation();
   const createProject = useCreateProject(environment);
@@ -1543,7 +1546,7 @@ export function AddProjectDestinationScreen(props: {
   );
   const canCreateProject = useEnvironmentScope(
     environment?.environmentId ?? null,
-    AuthOrchestrationOperateScope,
+    HostOperateScope,
   );
   const canCloneProject = canWriteSourceControl && canCreateProject;
   const remoteUrl = stringParam(props.remoteUrl);
@@ -1566,7 +1569,7 @@ export function AddProjectDestinationScreen(props: {
     if (
       !environment ||
       !readEnvironmentScope(environment.environmentId, AuthSourceControlWriteScope) ||
-      !readEnvironmentScope(environment.environmentId, AuthOrchestrationOperateScope) ||
+      !readEnvironmentScope(environment.environmentId, HostOperateScope) ||
       !remoteUrl ||
       isBrowseNavigating ||
       isSubmitting

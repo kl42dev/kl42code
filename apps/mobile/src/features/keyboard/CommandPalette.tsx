@@ -62,6 +62,9 @@ import { threadEnvironment } from "../../state/threads";
 import { useAtomCommand } from "../../state/use-atom-command";
 import { serverEnvironment } from "../../state/server";
 import { useWorkspaceEnvironments } from "../../state/workspace";
+import { inTeamScope } from "@t3tools/client-runtime/state/team-scope";
+import { useTeamScope } from "../../state/team-scope";
+import { requestThreadListReveal } from "../../state/thread-list-reveal";
 import { useSavedRemoteConnections } from "../../state/use-remote-environment-registry";
 import { isWsConnectAvailable } from "../cloud/publicConfig";
 import { useAppearancePreferences } from "../settings/appearance/AppearancePreferencesProvider";
@@ -291,6 +294,7 @@ export function CommandPalette(props: {
   );
   const serverConfigs = useServerConfigs();
   const startTriage = useStartTriage();
+  const teamScope = useTeamScope();
   const newTaskFlow = useNewTaskFlow();
   const activeNewTask = useActiveNewTask();
   const draftEnvironmentId =
@@ -299,6 +303,7 @@ export function CommandPalette(props: {
     // The route names the machine even before the thread shell loads.
     onScreen: activeThreadRef?.environmentId ?? draftEnvironmentId,
     connected: searchEnvironmentIds,
+    inScope: teamScope.includes,
     supportsTriage: (environmentId) =>
       serverConfigs.get(environmentId)?.environment.capabilities.triage === true,
   });
@@ -545,7 +550,9 @@ export function CommandPalette(props: {
         });
       }
     }
-    const openProjects = projects.filter((project) => project.archivedAt == null);
+    const openProjects = inTeamScope(teamScope, projects).filter(
+      (project) => project.archivedAt == null,
+    );
     const projectItems: CommandPaletteItem[] = [
       ...openProjects.filter((project) => project.pinnedAt != null),
       ...openProjects.filter((project) => project.pinnedAt == null),
@@ -600,11 +607,13 @@ export function CommandPalette(props: {
           ...(thread.environmentId === activeThread?.environmentId && thread.id === activeThread.id
             ? { secondary: true }
             : {}),
-          run: () =>
+          run: () => {
+            requestThreadListReveal(scopedThreadKey(thread.environmentId, thread.id));
             selectDetail({
               name: "Thread",
               params: { environmentId: String(thread.environmentId), threadId: String(thread.id) },
-            }),
+            });
+          },
         };
       });
     // Recent means used recently: written in or opened, whichever is later.
@@ -629,6 +638,7 @@ export function CommandPalette(props: {
     newTaskFlow.selectedModel?.instanceId,
     newTaskFlow.selectedProject,
     projects,
+    teamScope,
     runCommand,
     savedConnectionsById,
     selectDetail,

@@ -62,8 +62,7 @@ import {
   type PreparedConnection,
   type SupervisorConnectionState,
 } from "../../../../../packages/client-runtime/src/connection/model.ts";
-import { EnvironmentRegistry } from "../../../../../packages/client-runtime/src/connection/registry.ts";
-import { EnvironmentSupervisor } from "../../../../../packages/client-runtime/src/connection/supervisor.ts";
+import { EnvironmentRegistry, EnvironmentSupervisor } from "@t3tools/client-runtime/connection";
 import { EnvironmentCacheStore } from "../../../../../packages/client-runtime/src/platform/persistence.ts";
 import type { WsRpcProtocolClient } from "../../../../../packages/client-runtime/src/rpc/protocol.ts";
 import type { RpcSession } from "../../../../../packages/client-runtime/src/rpc/session.ts";
@@ -109,6 +108,8 @@ const { Slot, mocks } = vi.hoisted(() => ({
   Slot: ({ children }: { children?: ReactNode }) => children,
   mocks: {
     navigate: vi.fn(),
+    transition: {} as Record<string, (event: { data: { closing: boolean } }) => void>,
+    draftRouteAppeared: false,
     alert: vi.fn(),
     confirm: vi.fn(),
     openDirectThread: vi.fn(),
@@ -335,7 +336,15 @@ vi.mock("@react-navigation/native", () => ({
   StackActions: {
     replace: (name: string, params?: unknown) => ({ type: "REPLACE", name, params }),
   },
-  useNavigation: () => ({ navigate: mocks.navigate, setParams: vi.fn(), dispatch: vi.fn() }),
+  useNavigation: () => ({
+    navigate: mocks.navigate,
+    setParams: vi.fn(),
+    dispatch: vi.fn(),
+    addListener: (type: string, listener: (typeof mocks.transition)["transitionEnd"]) => {
+      mocks.transition[type] = listener;
+      return () => {};
+    },
+  }),
   useNavigationState: (selector: (state: typeof mocks.navState) => unknown) =>
     selector(mocks.navState),
   useFocusEffect: () => {},
@@ -530,9 +539,13 @@ vi.mock("../../state/query", () => ({ useEnvironmentQuery: () => ({ data: null }
 vi.mock("../../state/recover-failed-thread-draft", () => ({
   recoverFailedThreadDraft: () => {},
 }));
+vi.mock("../../state/presentation", () => ({ useIsTeamShare: () => false }));
 vi.mock("../../state/session", () => ({
   readEnvironmentScope: () => mocks.canOperateThread,
   useEnvironmentScope: () => mocks.canOperateThread,
+}));
+vi.mock("../../state/team-scope", () => ({
+  useTeamScope: () => ({ team: null, includes: () => true, settled: true }),
 }));
 vi.mock("../../state/shell", () => ({
   useEnvironmentShellReadiness: () => ({ cacheRead: true, status: "ready", hasError: false }),
@@ -767,7 +780,12 @@ vi.mock("./ComposerUsageLimits", () => ({ ComposerUsageLimits: () => null }));
 vi.mock("./FreshSessionNotice", () => ({ FreshSessionNotice: () => null }));
 vi.mock("./GitActionProgressOverlay", () => ({ GitActionProgressOverlay: () => null }));
 vi.mock("./ManagedRuntimeModeNotice", () => ({ ManagedRuntimeModeNotice: () => null }));
-vi.mock("./NewTaskDraftRouteScreen", () => ({ NewTaskDraftRouteScreen: () => null }));
+vi.mock("./NewTaskDraftRouteScreen", () => ({
+  NewTaskDraftRouteScreen: ({ routeAppeared }: { routeAppeared: boolean }) => {
+    mocks.draftRouteAppeared = routeAppeared;
+    return null;
+  },
+}));
 vi.mock("./PendingApprovalCard", () => ({ PendingApprovalCard: () => null }));
 vi.mock("../../components/ui/AppSymbol", () => ({ SymbolView: () => null }));
 vi.mock("../../components/ui/Button", () => ({ Button: () => null }));
@@ -1205,6 +1223,32 @@ it("Work locally assigns the replacement thread to the group focused before canc
       [environmentId, input.bootstrap.createThread.projectId, input.threadId].join("/"),
     ),
   ).toBe("ops");
+});
+
+it("tells a draft when its page is on screen, also when no transition shows it", () => {
+  vi.useFakeTimers();
+  using _timers = { [Symbol.dispose]: () => vi.useRealTimers() };
+  const open = (requestId: string) =>
+    act(() => root.render(<ThreadRouteScreen route={{ params: { draft: { requestId } } }} />));
+  const transition = (type: "transitionStart" | "transitionEnd", closing: boolean) =>
+    act(() => mocks.transition[type]!({ data: { closing } }));
+  open("first");
+  transition("transitionStart", false);
+  act(() => vi.advanceTimersByTime(5_000));
+  transition("transitionEnd", true);
+  expect(mocks.draftRouteAppeared).toBe(false);
+  transition("transitionEnd", false);
+  expect(mocks.draftRouteAppeared).toBe(true);
+  // A new draft in the same route changes the page in place.
+  open("second");
+  expect(mocks.draftRouteAppeared).toBe(true);
+
+  act(() => root.unmount());
+  root = createRoot(container);
+  open("third");
+  expect(mocks.draftRouteAppeared).toBe(false);
+  act(() => vi.advanceTimersByTime(1_000));
+  expect(mocks.draftRouteAppeared).toBe(true);
 });
 
 describe("ThreadRouteScreen guarded remote Stop and handlesPress routing", () => {
@@ -2703,7 +2747,7 @@ describe("mobile remote Stop zero cost when unused and burst render count", () =
           httpAuthorization: null,
           target,
         };
-        const supervisor = EnvironmentSupervisor.of({
+        const supervisor = EnvironmentSupervisor.EnvironmentSupervisor.of({
           target,
           state: yield* SubscriptionRef.make<SupervisorConnectionState>({
             ...AVAILABLE_CONNECTION_STATE,
@@ -2727,14 +2771,26 @@ describe("mobile remote Stop zero cost when unused and burst render count", () =
         };
         const runtime = Atom.runtime(
           Layer.mergeAll(
-            Layer.succeed(EnvironmentRegistry, {
+            Layer.succeed(EnvironmentRegistry.EnvironmentRegistry, {
               followStream: (_id, stream) =>
-                Stream.provideService(stream, EnvironmentSupervisor, supervisor),
+                Stream.provideService(
+                  stream,
+                  EnvironmentSupervisor.EnvironmentSupervisor,
+                  supervisor,
+                ),
               run: (_id, effect) =>
-                Effect.provideService(effect, EnvironmentSupervisor, supervisor),
+                Effect.provideService(
+                  effect,
+                  EnvironmentSupervisor.EnvironmentSupervisor,
+                  supervisor,
+                ),
               runStream: (_id, stream) =>
-                Stream.provideService(stream, EnvironmentSupervisor, supervisor),
-            } as EnvironmentRegistry["Service"]),
+                Stream.provideService(
+                  stream,
+                  EnvironmentSupervisor.EnvironmentSupervisor,
+                  supervisor,
+                ),
+            } as EnvironmentRegistry.EnvironmentRegistry["Service"]),
             Layer.succeed(
               HttpClient.HttpClient,
               HttpClient.make((request) =>
@@ -2914,7 +2970,7 @@ describe("mobile remote Stop zero cost when unused and burst render count", () =
         httpAuthorization: null,
         target,
       };
-      const supervisor = EnvironmentSupervisor.of({
+      const supervisor = EnvironmentSupervisor.EnvironmentSupervisor.of({
         target,
         state: yield* SubscriptionRef.make<SupervisorConnectionState>({
           ...AVAILABLE_CONNECTION_STATE,
@@ -2938,13 +2994,26 @@ describe("mobile remote Stop zero cost when unused and burst render count", () =
       };
       const runtime = Atom.runtime(
         Layer.mergeAll(
-          Layer.succeed(EnvironmentRegistry, {
+          Layer.succeed(EnvironmentRegistry.EnvironmentRegistry, {
             followStream: (_id, stream) =>
-              Stream.provideService(stream, EnvironmentSupervisor, supervisor),
-            run: (_id, effect) => Effect.provideService(effect, EnvironmentSupervisor, supervisor),
+              Stream.provideService(
+                stream,
+                EnvironmentSupervisor.EnvironmentSupervisor,
+                supervisor,
+              ),
+            run: (_id, effect) =>
+              Effect.provideService(
+                effect,
+                EnvironmentSupervisor.EnvironmentSupervisor,
+                supervisor,
+              ),
             runStream: (_id, stream) =>
-              Stream.provideService(stream, EnvironmentSupervisor, supervisor),
-          } as EnvironmentRegistry["Service"]),
+              Stream.provideService(
+                stream,
+                EnvironmentSupervisor.EnvironmentSupervisor,
+                supervisor,
+              ),
+          } as EnvironmentRegistry.EnvironmentRegistry["Service"]),
           Layer.succeed(
             HttpClient.HttpClient,
             HttpClient.make((request) =>
@@ -3255,7 +3324,7 @@ describe("mobile remote Stop zero cost when unused and burst render count", () =
           inboundFrames: Effect.succeed(0),
           closed: Effect.never,
         };
-        const supervisor = EnvironmentSupervisor.of({
+        const supervisor = EnvironmentSupervisor.EnvironmentSupervisor.of({
           target: currentTarget,
           state: yield* SubscriptionRef.make<SupervisorConnectionState>({
             ...AVAILABLE_CONNECTION_STATE,
@@ -3269,10 +3338,14 @@ describe("mobile remote Stop zero cost when unused and burst render count", () =
         });
         const runtime = Atom.runtime(
           Layer.mergeAll(
-            Layer.succeed(EnvironmentRegistry, {
+            Layer.succeed(EnvironmentRegistry.EnvironmentRegistry, {
               followStream: (_id, stream) =>
-                Stream.provideService(stream, EnvironmentSupervisor, supervisor),
-            } as EnvironmentRegistry["Service"]),
+                Stream.provideService(
+                  stream,
+                  EnvironmentSupervisor.EnvironmentSupervisor,
+                  supervisor,
+                ),
+            } as EnvironmentRegistry.EnvironmentRegistry["Service"]),
             Layer.succeed(
               EnvironmentCacheStore,
               EnvironmentCacheStore.of({

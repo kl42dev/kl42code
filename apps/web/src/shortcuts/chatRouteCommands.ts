@@ -35,7 +35,9 @@ import {
   selectProjectGroupingSettings,
 } from "@t3tools/client-runtime/state/project-grouping";
 import { selectActiveRightPanel, useRightPanelStore } from "../rightPanelStore";
+import { inTeamScope } from "@t3tools/client-runtime/state/team-scope";
 import { appAtomRegistry } from "../rpc/atomRegistry";
+import { readTeamScope } from "../state/teamScope";
 import {
   buildSidebarProjectSnapshots,
   resolveSidebarProjectScopeKeys,
@@ -68,6 +70,7 @@ export function installChatRouteCommands(router: AnyRouter): () => void {
         ([environmentId, presentation]) => ({ ...presentation, environmentId }),
       ),
     primaryEnvironmentId: () => appAtomRegistry.get(primaryEnvironmentIdAtom),
+    scope: readTeamScope,
     registry: appAtomRegistry,
   });
 
@@ -105,7 +108,7 @@ export function installChatRouteCommands(router: AnyRouter): () => void {
       activeDraftThread,
       activeThread: activeThread ?? undefined,
       defaultProjectRef: resolveDefaultProjectRef(
-        readProjects(),
+        inTeamScope(readTeamScope(), readProjects()),
         useUiStateStore.getState().projectOrder,
         lastUsedProjectKey,
         appAtomRegistry.get(defaultProjectFallbackReadyAtom(lastUsedProjectKey)),
@@ -117,6 +120,7 @@ export function installChatRouteCommands(router: AnyRouter): () => void {
   const readNewThreadProjectRef = () => {
     const clientSettings = getClientSettings();
     const settings = selectProjectGroupingSettings(clientSettings);
+    const scope = readTeamScope();
     const { sidebarEnvironmentId, sidebarProjectScopeKeys } = useUiStateStore.getState();
     const context = {
       serverConfigByEnvironmentId: appAtomRegistry.get(environmentServerConfigsAtom),
@@ -126,7 +130,7 @@ export function installChatRouteCommands(router: AnyRouter): () => void {
     };
     const groups = codeProjectGroups(
       buildSidebarProjectSnapshots({
-        projects: readProjects(),
+        projects: inTeamScope(scope, readProjects()),
         groupScratchProjects: true,
         settings,
         primaryEnvironmentId: appAtomRegistry.get(primaryEnvironmentIdAtom),
@@ -136,7 +140,7 @@ export function installChatRouteCommands(router: AnyRouter): () => void {
     );
     const environmentId = resolveSidebarEnvironmentId(
       sidebarEnvironmentId,
-      sidebarEnvironmentChoices(readEnvironments()),
+      sidebarEnvironmentChoices(inTeamScope(scope, readEnvironments())),
     );
     const openGroups = projectGroupsOnEnvironment(
       pickableProjectGroups(groups),
@@ -150,6 +154,7 @@ export function installChatRouteCommands(router: AnyRouter): () => void {
     });
     return resolveSidebarNewThreadProjectRef({
       shiftKey: false,
+      scope,
       environmentId,
       openGroups,
       scopedGroups: openGroups.filter((group) => scopeKeys.includes(group.projectKey)),

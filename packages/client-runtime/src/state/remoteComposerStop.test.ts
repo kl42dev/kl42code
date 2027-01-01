@@ -10,8 +10,8 @@ import {
   ThreadId,
   ThreadTasksError,
   type AuthSessionState,
+  type ServerConfig,
 } from "@t3tools/contracts";
-import { TEAM_HOST_PERMISSIONS } from "@t3tools/contracts/teamHostAccess";
 import { expect, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
@@ -34,9 +34,8 @@ import {
   PrimaryConnectionTarget,
   type PreparedConnection,
   type SupervisorConnectionState,
-  type TeamHostConnectionTarget,
-  type TeamHostHttpAuthorization,
 } from "../connection/model.ts";
+import { teamHostLease, teamHostTarget } from "../connection/teamHostTestFixtures.ts";
 import { EnvironmentRegistry } from "../connection/registry.ts";
 import { EnvironmentSupervisor } from "../connection/supervisor.ts";
 import type { ComposerStopDispatchOutcome } from "../operations/commands.ts";
@@ -57,6 +56,13 @@ const secondSocket = { generation: 2 };
 const ordinaryFailure = { _tag: "Failure" } as const;
 type LegacyReply = void | typeof ordinaryFailure;
 
+const auth: AuthSessionState["auth"] = {
+  policy: "remote-reachable",
+  bootstrapMethods: [],
+  sessionMethods: [],
+  sessionCookieName: "test",
+};
+
 const bindController = Effect.fn("TestComposerStop.bindController")(function* (
   access: "ordinary" | "trusted-operator" | "expired" | "viewer",
   reply: ReturnType<WsRpcProtocolClient[typeof guardedRpc]> = Effect.succeed({ sequence: 1 }),
@@ -65,15 +71,7 @@ const bindController = Effect.fn("TestComposerStop.bindController")(function* (
   const ordinary = access === "ordinary";
   const viewer = access === "viewer";
   const origin = "https://environment.example.test";
-  const team: TeamHostConnectionTarget = {
-    _tag: "TeamHostConnectionTarget",
-    environmentId,
-    label: "Team Host",
-    origin,
-    probe: Effect.succeed("answered"),
-    prepare: Effect.die("unused"),
-    deny: () => Effect.void,
-  };
+  const team = teamHostTarget({ environmentId, origin });
   const target = ordinary
     ? new PrimaryConnectionTarget({
         environmentId,
@@ -83,20 +81,13 @@ const bindController = Effect.fn("TestComposerStop.bindController")(function* (
       })
     : team;
   let leaseExpired = access === "expired";
-  const lease: TeamHostHttpAuthorization = {
-    _tag: "TeamHost",
-    permissions: TEAM_HOST_PERMISSIONS[viewer ? "viewer" : "trusted-operator"],
-    expiresAtEpochMs: 1,
+  const lease = teamHostLease(viewer ? "viewer" : "trusted-operator", {
     valid: Effect.suspend(() =>
       leaseExpired
         ? Effect.fail(new ConnectionBlockedError({ reason: "authentication", detail: "Expired" }))
         : Effect.void,
     ),
-    ended: Effect.never,
-    release: Effect.void,
-    deny: () => Effect.void,
-    request: () => Effect.die("unused"),
-  };
+  });
   const prepared: PreparedConnection = {
     environmentId,
     label: target.label,
@@ -127,7 +118,9 @@ const bindController = Effect.fn("TestComposerStop.bindController")(function* (
       | typeof ORCHESTRATION_V2_WS_METHODS.dispatchGuardedRemoteComposerStop
       | typeof ORCHESTRATION_V2_WS_METHODS.subscribeRemoteComposerStop
     > as WsRpcProtocolClient,
-    initialConfig: Effect.die("capabilities come from the live config atom"),
+    initialConfig: ordinary
+      ? Effect.die("capabilities come from the live config atom")
+      : Effect.succeed({ auth } as ServerConfig),
     subscribeServerConfig: () => Stream.empty,
     ready: Effect.void,
     probe: Effect.void,
@@ -148,12 +141,7 @@ const bindController = Effect.fn("TestComposerStop.bindController")(function* (
   });
   const authSession: AuthSessionState = {
     authenticated: true,
-    auth: {
-      policy: "remote-reachable",
-      bootstrapMethods: [],
-      sessionMethods: [],
-      sessionCookieName: "test",
-    },
+    auth,
     permissions: [AuthOrchestrationOperateScope],
   };
   const http = HttpClient.make((request, url) => {

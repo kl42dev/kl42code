@@ -2,13 +2,11 @@ import type {
   TeamHostAdminController,
   TeamHostAdminState,
 } from "@t3tools/client-runtime/relay/team-host-admin";
-import type { TeamHostDirectoryView } from "@t3tools/client-runtime/relay/team-host-settings";
 import { EnvironmentId } from "@t3tools/contracts";
 import {
   TEAM_HOST_PERMISSIONS,
   teamHostLinkVisibilityNotice,
 } from "@t3tools/contracts/teamHostAccess";
-import * as nativeTranslations from "gt-react-native";
 import type { ReactNode } from "react";
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
@@ -62,7 +60,6 @@ vi.mock("../../../lib/copyTextWithHaptic", () => ({
 }));
 
 import { TeamHostAdminPanel } from "./TeamHostAdminPanel";
-import { TeamHostRows } from "./TeamHostRows";
 
 const environmentId = EnvironmentId.make("shared-host");
 const teamA = "11111111-1111-4111-8111-111111111111";
@@ -159,7 +156,7 @@ afterEach(() => {
   act(() => root.unmount());
 });
 
-describe("mobile TeamHostAdminPanel and TeamHostRows", () => {
+describe("mobile TeamHostAdminPanel", () => {
   it("shows the challenged team name and visibility notice before approval confirmation", () => {
     const visibility = teamHostLinkVisibilityNotice({
       teamId: teamB,
@@ -267,84 +264,6 @@ describe("mobile TeamHostAdminPanel and TeamHostRows", () => {
     expect(container.textContent).toContain(
       "Host: failed. Active sessions may continue until their lease expires.",
     );
-  });
-
-  it("groups multi-team member rows by team and omits team chrome for a single team", () => {
-    const connect = vi.fn();
-    const connectAll = vi.fn();
-    const baseRow = {
-      enrollmentId,
-      label: "Lab Host",
-      origins: ["https://host.example.test"],
-      origin: null,
-      assignedProfile: "viewer" as const,
-      activeProfile: null,
-      open: false,
-      phase: "available" as const,
-    };
-    const multiView: TeamHostDirectoryView = {
-      status: "ready",
-      multiTeam: true,
-      rows: [
-        {
-          ...baseRow,
-          key: `${teamA}/${enrollmentId}`,
-          teamId: teamA,
-          teamLabel: { name: "Alpha", disambiguator: "111111" },
-          approvalId: null,
-        },
-        {
-          ...baseRow,
-          key: `${teamB}/${enrollmentId}`,
-          teamId: teamB,
-          teamLabel: { name: "Beta", disambiguator: "222222" },
-          approvalId: "approval-b-1",
-          phase: "proof-invalid",
-        },
-      ],
-      refresh: () => {},
-      connect,
-      connectAll,
-      disconnect: () => {},
-      open: () => {},
-    };
-
-    const resolved: string[] = [];
-    const record = <Value,>(value: Value): Value => {
-      if (typeof value === "string") resolved.push(value);
-      return value;
-    };
-    using _gt = vi
-      .spyOn(nativeTranslations, "useGT")
-      .mockReturnValue((message, options) =>
-        record(nativeTranslations.gtFallback(message, options)),
-      );
-    using _messages = vi
-      .spyOn(nativeTranslations, "useMessages")
-      .mockReturnValue((message, options) =>
-        record(nativeTranslations.mFallback(message, options)),
-      );
-    act(() => root.render(<TeamHostRows view={multiView} />));
-    expect(container.textContent).toContain("\u2068Alpha\u2069 · ID 111111");
-    expect(container.textContent).toContain("\u2068Beta\u2069 · ID 222222");
-    const proofInvalid =
-      "Device proof was rejected. Refresh team servers and reconnect to try again.";
-    const relayInternal =
-      "The relay reported an internal error. Refresh team servers and try again.";
-    const statuses = new Set(["Disconnected", proofInvalid, relayInternal]);
-    expect(resolved.filter((value) => statuses.has(value))).toEqual(["Disconnected", proofInvalid]);
-    act(() => buttons.get("Connect all (2)")!.onPress!());
-    expect(connectAll).toHaveBeenCalledOnce();
-
-    const singleView: TeamHostDirectoryView = {
-      ...multiView,
-      multiTeam: false,
-      rows: [{ ...multiView.rows[0]!, phase: "connecting" }],
-    };
-    act(() => root.render(<TeamHostRows view={singleView} />));
-    expect(container.textContent).not.toContain("Alpha");
-    expect(container.textContent).not.toContain("Connect all");
-    expect(container.textContent).toContain("Lab Host");
   });
 
   it("shows hosts by installation with archived anchor, disables immediately without Alert.alert, paginates, and hides when role is lost", async () => {

@@ -138,6 +138,7 @@ it.each([
     act(() =>
       root.render(
         <NewTaskDraftRouteScreen
+          routeAppeared
           route={{ key: routeKey, name: "Thread", params: draft } as never}
         />,
       ),
@@ -185,6 +186,7 @@ it("hands the draft screen the same project ref across re-renders", async () => 
   act(() =>
     root.render(
       <NewTaskDraftRouteScreen
+        routeAppeared
         route={{ key: "stable-route", name: "Thread", params: draft } as never}
       />,
     ),
@@ -218,6 +220,7 @@ it("forwards a one-time composer focus request only when focusComposer is set", 
   act(() =>
     root.render(
       <NewTaskDraftRouteScreen
+        routeAppeared
         route={{ key: "chat-focus-route", name: "Thread", params: chatDraft } as never}
       />,
     ),
@@ -236,6 +239,7 @@ it("forwards a one-time composer focus request only when focusComposer is set", 
   act(() =>
     root.render(
       <NewTaskDraftRouteScreen
+        routeAppeared
         route={{ key: "code-route", name: "Thread", params: regularDraft } as never}
       />,
     ),

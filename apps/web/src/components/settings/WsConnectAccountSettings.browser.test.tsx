@@ -6,6 +6,7 @@ import "~/index.css";
 import { render } from "../../../test/render";
 import { wsConnectController } from "../../cloud/wsConnect";
 import { AppAtomRegistryProvider } from "../../rpc/atomRegistry";
+import { ConnectEnvironmentList } from "./ConnectEnvironmentList";
 import { WsConnectAccountSettings } from "./WsConnectAccountSettings";
 
 vi.mock("../../cloud/publicConfig", async (importOriginal) => ({
@@ -71,9 +72,7 @@ it.each([
         <WsConnectAccountSettings />
       </AppAtomRegistryProvider>,
     );
-    await expect
-      .element(screen.getByText("No team servers are assigned to this account."))
-      .toBeVisible();
+    await vi.waitFor(() => expect(counts.teams).toBe(1));
     if (role.management) {
       await expect
         .element(screen.getByRole("heading", { name: "Manage team servers" }))
@@ -109,7 +108,7 @@ it.each([
   }
 });
 
-it("checks the account's own environments without credentials and connects them all", async () => {
+it("checks the account's own environments without credentials and offers those that answer", async () => {
   const lan = "http://192.168.1.20:3773";
   const personalHost = (name: string, hostOrigin: string) => ({
     environmentId: name,
@@ -171,21 +170,23 @@ it("checks the account's own environments without credentials and connects them 
   try {
     await using screen = await render(
       <AppAtomRegistryProvider>
-        <WsConnectAccountSettings />
+        <ConnectEnvironmentList />
       </AppAtomRegistryProvider>,
     );
-    await expect.element(screen.getByText("Reachable from this device")).toBeVisible();
     await expect
       .element(screen.getByText("Cannot reach the environment from this device."))
       .toBeVisible();
+    await expect.element(screen.getByRole("checkbox", { name: /^studio/u })).toBeChecked();
+    await expect.element(screen.getByRole("checkbox", { name: /^asleep/u })).not.toBeChecked();
     expect(hostRequests.map(({ headers }) => headers.has("authorization"))).toEqual([false]);
 
-    await screen.getByRole("button", { name: "Connect all (1)" }).click();
-    await expect
-      .element(screen.getByText("Last time you connected all: Not reachable: 1 · Failed: 1"))
-      .toBeVisible();
-    expect(hostRequests.map(({ url }) => new URL(url).pathname)).toContain("/oauth/token");
-    await expect.element(screen.getByRole("button", { name: "Connect to studio" })).toBeEnabled();
+    await screen.getByRole("button", { name: "Add (1)" }).click();
+    await vi.waitFor(() =>
+      expect(hostRequests.map(({ url }) => new URL(url).pathname)).toContain("/oauth/token"),
+    );
+    // Trying again adds the same environment, not whatever else is offered.
+    await expect.element(screen.getByRole("button", { name: "Add (1)" })).toBeEnabled();
+    await expect.element(screen.getByRole("checkbox", { name: /^studio/u })).toBeChecked();
   } finally {
     await wsConnectController.signOut();
     await wsConnectController.setOrigin(null);

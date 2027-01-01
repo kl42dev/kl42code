@@ -187,6 +187,7 @@ export function useSystemComposerBanners(input: SystemComposerBannersInput) {
       (unavailableConnection.phase === "connecting" ||
         unavailableConnection.phase === "reconnecting");
     const awaitingApproval = unavailableConnection?.awaitingApproval === true;
+    const waitingForConnect = unavailableConnection?.waitingForConnect === true;
     const suppressUnavailableBanner =
       environmentReconnecting &&
       !awaitingApproval &&
@@ -205,13 +206,17 @@ export function useSystemComposerBanners(input: SystemComposerBannersInput) {
           ? gt("{environment} is waiting to approve this device", {
               environment: activeEnvironmentUnavailableState.label,
             })
-          : environmentReconnecting
-            ? gt("{environment} is reconnecting", {
+          : waitingForConnect
+            ? gt("{environment} is waiting for Connect", {
                 environment: activeEnvironmentUnavailableState.label,
               })
-            : gt("{environment} is offline", {
-                environment: activeEnvironmentUnavailableState.label,
-              }),
+            : environmentReconnecting
+              ? gt("{environment} is reconnecting", {
+                  environment: activeEnvironmentUnavailableState.label,
+                })
+              : gt("{environment} is offline", {
+                  environment: activeEnvironmentUnavailableState.label,
+                }),
         description: awaitingApproval ? (
           (unavailableConnection.error ?? undefined)
         ) : activeEnvironment ? (

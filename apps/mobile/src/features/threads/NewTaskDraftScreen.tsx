@@ -72,6 +72,7 @@ import {
 import { useEnvironmentServerConfig, useProjects } from "../../state/entities";
 import { useProjectClone } from "../../state/projectClones";
 import { projectEnvironment } from "../../state/projects";
+import { useTeamScope } from "../../state/team-scope";
 import { sourceControlEnvironment } from "../../state/sourceControl";
 import { useAtomCommand } from "../../state/use-atom-command";
 import { ProjectCloneBanner } from "./ProjectCloneBanner";
@@ -172,6 +173,7 @@ export function NewTaskDraftScreen(props: {
   };
   readonly draftId?: string;
   readonly incomingShareId?: string;
+  readonly routeAppeared: boolean;
   readonly focusComposerRequestId?: string;
 }) {
   const gt = useGT();
@@ -179,6 +181,8 @@ export function NewTaskDraftScreen(props: {
   const [creationMetadata] = useState(makeTurnCommandMetadata);
   const projects = useProjects();
   const flow = useNewTaskFlow();
+  const { settled } = useTeamScope();
+  const preferencesRead = useAtomValue(mobilePreferencesAtom, AsyncResult.isSuccess);
   const navigation = useNavigation();
   const isFocused = useIsFocused();
   const goBack = useWorkspaceBackNavigation();
@@ -405,10 +409,11 @@ export function NewTaskDraftScreen(props: {
     incomingShare && shareImportPhase !== "cancelled" && !isIncomingShareAwaitingServerConfig,
   );
   // A failed import waits in a modal alert, and a cancel finishes its undo even
-  // after the route leaves, so neither holds the route: the cancel can leave as
-  // soon as it is done.
+  // after the route leaves, so neither holds the route. Without a project there is
+  // no import yet, and the share stays in the inbox.
   const isIncomingShareHoldingRoute =
     isIncomingShareTransferPending &&
+    (shareImportTarget !== null || isImportingShare) &&
     shareImportPhase !== "failed" &&
     shareImportPhase !== "cancelling";
   const contextImports = useAtomValue(composerContextImportsAtom);
@@ -523,12 +528,14 @@ export function NewTaskDraftScreen(props: {
       return;
     }
 
+    // The saved scope and last project decide below, so an unread choice must not open the picker.
+    if (!preferencesRead) return;
     const preferences = appAtomRegistry.get(mobilePreferencesAtom);
     const saved = AsyncResult.isSuccess(preferences) ? preferences.value : undefined;
     const selection = resolveDraftProjectSelection(
       selectedProjectKey,
       projects,
-      pickableProjectGroups(projectScopes),
+      settled ? pickableProjectGroups(projectScopes) : [],
       {
         incomingShareId: props.incomingShareId,
         pickerClosed: initialPickerRef.current === "open" && isFocused,
@@ -540,7 +547,8 @@ export function NewTaskDraftScreen(props: {
       initialPickerRef.current = null;
       return;
     }
-    if (selection.kind === "select") {
+    // Once the picker was open only the user chooses; a team can arrive behind it.
+    if (selection.kind === "select" && initialPickerRef.current === null) {
       setProject(selection.project);
       return;
     }
@@ -553,6 +561,9 @@ export function NewTaskDraftScreen(props: {
     if (initialPickerRef.current !== null) {
       return;
     }
+    // A share opens its draft at launch. A page pushed before that draft has appeared can end up
+    // with the draft's content under its own header, and a page already in front would be covered.
+    if (props.incomingShareId && !(props.routeAppeared && isFocused)) return;
     initialPickerRef.current = "open";
     navigation.dispatch(CommonActions.navigate("NewTaskProject"));
   }, [
@@ -560,10 +571,13 @@ export function NewTaskDraftScreen(props: {
     hasExplicitProject,
     isFocused,
     projectScopes,
+    preferencesRead,
+    settled,
     projects,
     flow.draftKey,
     props.initialProjectRef,
     props.incomingShareId,
+    props.routeAppeared,
     props.draftId,
     navigation,
     selectedProject,
@@ -627,6 +641,7 @@ export function NewTaskDraftScreen(props: {
     onNativePasteText: handleNativePasteText,
   } = useComposerAttachmentActions({
     draftKey: flow.draftKey,
+    environmentId: flow.selectedProject?.environmentId,
     serverConfig: selectedEnvironmentServerConfig,
     locked: isComposerInteractionLocked,
   });
@@ -1174,11 +1189,7 @@ export function NewTaskDraftScreen(props: {
         selectedThread={thread}
         selectedThreadDetailRef={null}
         contentPresentation={{ kind: "ready" }}
-        screenTone={connectionTone(
-          connectionState,
-          environmentRuntime?.connectionAwaitingApproval === true,
-          m,
-        )}
+        screenTone={connectionTone(connectionState, environmentRuntime, m)}
         connectionError={
           environmentRuntime ? runtimeConnectionErrorText(environmentRuntime, m) : null
         }

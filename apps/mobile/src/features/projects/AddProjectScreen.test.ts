@@ -19,6 +19,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test"
 
 const state = vi.hoisted(() => ({
   scopes: new Set<string>(),
+  inTeamScope: true,
   baseDirectory: "",
   projects: [] as string[],
   existingProjects: [] as {
@@ -112,9 +113,14 @@ vi.mock("../../components/EnvironmentMachineSymbol", () => ({
 vi.mock("../../components/ui/ErrorBanner", () => ({ ErrorBanner: "ErrorBanner" }));
 vi.mock("./SourceControlIcon", () => ({ SourceControlIcon: "SourceControlIcon" }));
 vi.mock("../../lib/uuid", () => ({ uuidv4: () => "project" }));
+vi.mock("../../state/team-scope", () => ({
+  useTeamScope: () => ({ team: null, includes: () => state.inTeamScope, settled: true }),
+}));
 vi.mock("../../state/session", () => ({
-  useEnvironmentScope: (_environmentId: string, scope: string) => state.scopes.has(scope),
-  readEnvironmentScope: (_environmentId: string, scope: string) => state.scopes.has(scope),
+  useEnvironmentScope: (_environmentId: string, scope: string) =>
+    state.scopes.has(scope.replace(/:host$/, "")),
+  readEnvironmentScope: (_environmentId: string, scope: string) =>
+    state.scopes.has(scope.replace(/:host$/, "")),
 }));
 vi.mock("../../state/entities", () => ({
   useProjects: () => state.existingProjects,
@@ -158,6 +164,7 @@ vi.mock("../../state/use-atom-query-runner", () => ({
 vi.mock("../../state/query", () => ({ useEnvironmentQuery: () => ({ data: null }) }));
 vi.mock("../../state/presentation", () => ({
   useEnvironmentPresentation: () => ({ isReady: true, presentation: null }),
+  useIsTeamShare: () => false,
 }));
 vi.mock("../../state/filesystem", () => ({ filesystemEnvironment: {} }));
 vi.mock("../../state/sourceControl", () => ({
@@ -281,6 +288,15 @@ describe("clone project permissions", () => {
 
     expect(NodeFS.existsSync(NodePath.join(state.baseDirectory, "repo"))).toBe(false);
     expect(state.projects).toEqual([]);
+  });
+
+  it("clones to the machine the user picked, also outside the chosen team", () => {
+    state.inTeamScope = false;
+    try {
+      expect(cloneAction()).toBeTypeOf("function");
+    } finally {
+      state.inTeamScope = true;
+    }
   });
 
   it.each([AuthSourceControlWriteScope, AuthOrchestrationOperateScope])(

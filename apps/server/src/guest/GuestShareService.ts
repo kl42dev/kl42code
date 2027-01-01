@@ -277,6 +277,10 @@ const sanitizeGuestDomainEvent = (
       return { ...event, payload: withoutGuestRescueProviderThreadMetadata(event.payload) };
     case "turn-item.updated":
       return visibleToGuest(event.payload) ? event : null;
+    case "thread.note.updated":
+    case "thread-link.updated":
+    case "thread-link.removed":
+      return null;
     case "run.created":
     case "run.updated":
       return { ...event, payload: withoutGuestRescueRunMetadata(event.payload) };
@@ -729,11 +733,12 @@ const make = Effect.gen(function* () {
     const untilExpiry = Effect.sleep(
       Math.max(0, Date.parse(share.expiresAt) - DateTime.toEpochMillis(yield* DateTime.now)),
     );
+    const { threadLinks: _threadLinks, ...guestProjection } = snapshot.projection;
     const openingSnapshot = buildBoundedThreadStreamSnapshot({
       snapshotSequence: snapshot.snapshotSequence,
       compactTurnItems: options?.compactTurnItems === true,
       projection: {
-        ...snapshot.projection,
+        ...guestProjection,
         thread: withoutGuestRescueMetadata(projectGuestThreadForWire(snapshot.projection.thread)),
         runs: snapshot.projection.runs.map(withoutGuestRescueRunMetadata),
         providerThreads: snapshot.projection.providerThreads.map(

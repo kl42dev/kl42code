@@ -43,6 +43,9 @@ vi.mock("../home/useChatMode", () => ({
   },
 }));
 
+vi.mock("../../state/team-scope", () => ({
+  useTeamScope: () => ({ team: null, includes: () => true, settled: true }),
+}));
 vi.mock("../../state/atom-registry", () => ({
   appAtomRegistry: {
     get: (atom: Atom.Atom<unknown>) => mocks.registry().get(atom),
@@ -68,6 +71,7 @@ vi.mock("../../state/session", () => ({
 }));
 vi.mock("../../state/presentation", () => ({
   useEnvironmentPresentation: mocks.presentation,
+  useIsTeamShare: () => false,
 }));
 vi.mock("../../state/orchestration", () => ({ orchestrationEnvironment: {} }));
 vi.mock("../../state/threads", () => ({ olderSettledThreads: {}, threadFamilies: {} }));

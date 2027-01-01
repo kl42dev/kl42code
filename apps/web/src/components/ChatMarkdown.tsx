@@ -18,7 +18,6 @@ import { isHostPath, resolveWorkspaceFilePath } from "@t3tools/shared/path";
 import { usePullRequestLinking } from "~/hooks/usePullRequestLinking";
 import {
   AuthFilesystemReadScope,
-  AuthOrchestrationOperateScope,
   SOURCE_CONTROL_MEDIA_ASSET,
   type ContextMenuSource,
 } from "@t3tools/contracts";
@@ -183,6 +182,7 @@ import {
   readPreparedConnection,
   useEnvironmentScope,
 } from "../state/session";
+import { HostOperateScope } from "@t3tools/client-runtime/state/session";
 import { previewEnvironment } from "../state/preview";
 import { useAtomCommand } from "../state/use-atom-command";
 import { useAtomQueryRunner } from "../state/use-atom-query-runner";
@@ -603,7 +603,7 @@ function useChatMarkdownState({
   });
   const pullRequestLinking = usePullRequestLinking(threadRef?.environmentId);
   const environmentId = threadRef?.environmentId ?? explicitEnvironmentId ?? null;
-  const canOperateHost = useEnvironmentScope(environmentId, AuthOrchestrationOperateScope);
+  const canOperateHost = useEnvironmentScope(environmentId, HostOperateScope);
   const canOperatePreview = useEnvironmentScope(environmentId, AuthPreviewOperateScope);
   const isClientHost = useAtomValue(clientHostEnvironmentAtom(environmentId));
   const remoteOpen = useRemoteOpenResolution(environmentId);
@@ -711,7 +711,7 @@ function useChatMarkdownState({
         ),
       );
     }
-    if (!readEnvironmentScope(environmentId, AuthOrchestrationOperateScope)) {
+    if (!readEnvironmentScope(environmentId, HostOperateScope)) {
       return Promise.resolve(
         AsyncResult.failure<void, Error>(
           Cause.fail(new Error(gt("This connection cannot reveal files on this environment."))),
@@ -771,7 +771,7 @@ function useChatMarkdownState({
   };
   const updateThreadPullRequestLink = async (href: string, linked: boolean) => {
     if (threadRef === undefined || (!linked && linkedThreadPullRequestFor(href) === null)) return;
-    if (!readEnvironmentScope(threadRef.environmentId, AuthOrchestrationOperateScope)) return;
+    if (!readEnvironmentScope(threadRef.environmentId, HostOperateScope)) return;
     await pullRequestLinking.changeLink(threadRef, href, linked);
   };
   const openExternalLinkInPreview = (url: string) => {

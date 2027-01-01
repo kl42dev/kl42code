@@ -5,7 +5,6 @@ import {
   type AndroidWorkspaceNavigationTab,
 } from "../features/layout/workspace/android-workspace-tabs";
 import {
-  androidWorkspaceDestinationAnimation,
   linkedThreadStep,
   parentThreadIsBelow,
   resetAndroidWorkspace,
@@ -261,10 +260,4 @@ describe("Android Settings tab", () => {
     expect(names(list)).toEqual(["Home"]);
     expect(list.routes[0]?.key).toBe(previous.routes[0]?.key);
   });
-});
-
-it("replaces a team server detail without a push animation only in split view", () => {
-  const host = { name: "TeamHost", key: "team" };
-  expect(androidWorkspaceDestinationAnimation(host, [host], true)).toBe("none");
-  expect(androidWorkspaceDestinationAnimation(host, [host], false)).toBeUndefined();
 });

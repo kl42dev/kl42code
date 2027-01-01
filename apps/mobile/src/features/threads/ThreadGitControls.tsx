@@ -22,6 +22,7 @@ import { sourceControlClients } from "@t3tools/client-runtime/source-control-cli
 import { changeRequestTermKind } from "../../lib/changeRequestTerm";
 
 import { m, type MessageResolver } from "../../i18n/messages";
+import { useIsTeamShare } from "../../state/presentation";
 import { useEnvironmentScope } from "../../state/session";
 import { PullRequestGlyph } from "../pull-requests/pullRequestGlyphs";
 import {
@@ -358,8 +359,26 @@ export function useThreadGitMenuDefinition(props: ThreadGitMenuProps): AppBarMen
   const model = useThreadGitControlModel(props);
   const gt = useGT();
   const messages = useMessages();
+  const isTeamShare = useIsTeamShare(EnvironmentId.make(String(props.environmentId)));
   // A plain folder that tracks repositories has no branch of its own; its turns still have diffs.
   const repositoriesOnly = !model.isRepo && props.tracksRepositories === true;
+  // A host answers a team with the diffs of a thread's turns and nothing else about its checkout.
+  if (isTeamShare)
+    return {
+      title: gt("Review changes"),
+      icon: "text.bubble",
+      separateBackground: false,
+      items: [
+        {
+          id: "git-review",
+          title: gt("Review changes"),
+          icon: "text.bubble",
+          disabled: props.hasThread === false,
+          subtitle: gt("Turn diffs"),
+          onPress: model.openReview,
+        },
+      ],
+    };
   return {
     title: gt("Git controls"),
     icon: "point.topleft.down.curvedto.point.bottomright.up",

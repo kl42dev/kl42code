@@ -14,6 +14,7 @@ import type {
 } from "@t3tools/client-runtime/state/shell";
 import { useEnvironmentServerConfig } from "../../state/entities";
 import { useEnvironmentQuery } from "../../state/query";
+import { useIsTeamShare } from "../../state/presentation";
 import { useEnvironmentScope } from "../../state/session";
 import { useAtomCommand } from "../../state/use-atom-command";
 import { vcsActionManager, vcsEnvironment } from "../../state/vcs";
@@ -38,8 +39,11 @@ export function DraftThreadHeader(props: {
   )?.driver;
   const canReadFiles = useEnvironmentScope(environmentId, AuthFilesystemReadScope);
   const canWriteGit = useEnvironmentScope(environmentId, AuthSourceControlWriteScope);
+  const isTeamShare = useIsTeamShare(environmentId);
   const status = useEnvironmentQuery(
-    props.cwd ? vcsEnvironment.status({ environmentId, input: { cwd: props.cwd } }) : null,
+    props.cwd && !isTeamShare
+      ? vcsEnvironment.status({ environmentId, input: { cwd: props.cwd } })
+      : null,
   );
   const target = { environmentId, cwd: props.cwd };
   const progress = useVcsActionState(target);

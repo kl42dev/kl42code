@@ -12,6 +12,7 @@ import { Button, InlineButton } from "../ui/button";
 import { m, type MessageResolver } from "../../i18n/messages";
 import { formatProviderDriverKindLabel } from "../../providerModels";
 import { Tooltip, TooltipPopup, TooltipTrigger } from "../ui/tooltip";
+import { useIsTeamShare } from "../../state/presentation";
 import { serverEnvironment } from "../../state/server";
 import { useAtomCommand } from "../../state/use-atom-command";
 import { RefreshIcon } from "../ui/refresh-icon";
@@ -149,6 +150,7 @@ export const ProviderStatusBanner = memo(function ProviderStatusBanner({
 }) {
   const gt = useGT();
   const messages = useMessages();
+  const isTeamShare = useIsTeamShare(environmentId);
   const canRefresh = useAtomValue(serverEnvironment.refreshProviders.permissionAtom(environmentId));
   const refreshProviders = useAtomCommand(serverEnvironment.refreshProviders, {
     label: "Refresh provider status",
@@ -216,16 +218,18 @@ export const ProviderStatusBanner = memo(function ProviderStatusBanner({
                   <T>Open provider setup</T>
                 </InlineButton>
               ) : null}
-              <Button
-                aria-label={gt("Refresh {provider} provider status", { provider: providerName })}
-                disabled={!canRefresh || isRefreshing}
-                onClick={() => void refresh()}
-                size="xs"
-                variant="outline"
-              >
-                <RefreshIcon />
-                {isRefreshing ? gt("Refreshing...") : gt("Refresh")}
-              </Button>
+              {isTeamShare ? null : (
+                <Button
+                  aria-label={gt("Refresh {provider} provider status", { provider: providerName })}
+                  disabled={!canRefresh || isRefreshing}
+                  onClick={() => void refresh()}
+                  size="xs"
+                  variant="outline"
+                >
+                  <RefreshIcon />
+                  {isRefreshing ? gt("Refreshing...") : gt("Refresh")}
+                </Button>
+              )}
             </div>
           </div>
         </AlertDescription>

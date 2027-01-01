@@ -56,6 +56,9 @@ import {
 } from "../../lib/layout";
 import type { ThreadListFilters } from "../../persistence/mobile-preferences";
 import { appAtomRegistry } from "../../state/atom-registry";
+import { inTeamScope } from "@t3tools/client-runtime/state/team-scope";
+import { readTeamScope } from "../../state/team-scope";
+import { useDropRevealOnLayoutChange } from "../../state/thread-list-reveal";
 import { useProjects } from "../../state/entities";
 import { environmentThreadShells } from "../../state/threads";
 import { startMobileThread } from "../threads/startMobileThread";
@@ -338,6 +341,7 @@ function AdaptiveWorkspaceLayoutContent(
     (nativeWorkspace || (!primarySidebarPinned && !workspacePage));
   const shouldRenderNavigationRail =
     Platform.OS === "android" && baseLayout.usesSplitView && !floatingTabsEnabled;
+  useDropRevealOnLayoutChange(baseLayout.usesSplitView);
   const enabledTabs = useEnabledNavigationTabs();
   const { scale, fabSize } = useAndroidControlSizing();
   const floatingTabs = floatingTabsMetrics(enabledTabs.length + 1, scale, fabSize);
@@ -600,7 +604,7 @@ function AdaptiveWorkspaceLayoutContent(
   const handleSelectThreadRoute = (params: ReactNavigation.RootParamList["Thread"]) =>
     handleSelectDetail({ name: "Thread", params });
 
-  const projects = useProjects();
+  const allProjects = useProjects();
   const compactAndroidSettings =
     Platform.OS === "android" && androidSettingsOpen && !layout.usesSplitView;
   // Reads the open page when pressed, so the layout context doesn't change on every navigation.
@@ -628,10 +632,13 @@ function AdaptiveWorkspaceLayoutContent(
         : undefined;
     const preferences = appAtomRegistry.get(mobilePreferencesAtom);
     const saved = AsyncResult.isSuccess(preferences) ? preferences.value : undefined;
+    const teamScope = readTeamScope();
+    const projects = teamScope.settled ? inTeamScope(teamScope, allProjects) : [];
     // Resolve the thread list's filter as useHomeListOptions does: a removed connection's filter reads as all.
     const listFilters = saved?.threadListFilters;
     const listEnvironmentId =
       listFilters?.environmentId != null &&
+      teamScope.includes(listFilters.environmentId) &&
       appAtomRegistry.get(savedConnectionsByIdAtom)[listFilters.environmentId] !== undefined
         ? listFilters.environmentId
         : null;

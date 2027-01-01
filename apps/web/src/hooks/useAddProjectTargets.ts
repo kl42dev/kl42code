@@ -5,11 +5,12 @@ import { AuthSourceControlWriteScope, resolveEnvironmentMachineKind } from "@t3t
 import type { EnvironmentOption } from "../components/BranchToolbar.logic";
 import { useEnvironments } from "../state/environments";
 import { useEnvironmentsWithScope } from "../state/session";
+import { useTeamScope } from "../state/teamScope";
 
 export type AddProjectTarget = Pick<EnvironmentOption, "environmentId" | "label" | "machine">;
 
 /**
- * Connected machines that do not have the project yet and can clone it.
+ * Connected machines in the team scope that do not have the project yet and can clone it.
  * `projectEnvironments` is the project's current machine list, from
  * `useLogicalProjectEnvironments`. Projects without a git remote get none.
  */
@@ -18,6 +19,7 @@ export function useAddProjectTargets(
   projectEnvironments: readonly Pick<EnvironmentOption, "environmentId">[] | undefined,
 ): readonly AddProjectTarget[] {
   const { environments } = useEnvironments();
+  const scope = useTeamScope();
   const canClone = useEnvironmentsWithScope(environments, AuthSourceControlWriteScope);
   if (!project?.repositoryIdentity?.locator.remoteUrl) return [];
   const hasProject = new Set([
@@ -27,6 +29,7 @@ export function useAddProjectTargets(
   return environments
     .filter(
       (environment) =>
+        scope.includes(environment.environmentId) &&
         !hasProject.has(environment.environmentId) &&
         canClone.has(environment.environmentId) &&
         canCreateProjectInEnvironment(environment.connection.phase) &&

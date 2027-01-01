@@ -57,6 +57,7 @@ import {
 import { useNowAfter } from "../../lib/clock";
 import { cn } from "../../lib/cn";
 import { useUniwindTheme } from "../../lib/useUniwindTheme";
+import { useIsTeamShare } from "../../state/presentation";
 import { useEnvironmentScope } from "../../state/session";
 import type { PendingNewTask } from "../../state/use-pending-new-tasks";
 import type { HomeProjectScope } from "../home/homeThreadList";
@@ -1091,6 +1092,7 @@ export const ThreadListV2Row = memo(function ThreadListV2Row(props: {
   const handleDelete = useCallback(() => onDeleteThread(thread), [onDeleteThread, thread]);
   const handleRename = useCallback(() => onRenameThread(thread), [onRenameThread, thread]);
   const canOperateThread = useEnvironmentScope(thread.environmentId, AuthOrchestrationOperateScope);
+  const isTeamShare = useIsTeamShare(thread.environmentId);
   const canShareWithGuest = useCanShareWithGuest(thread.environmentId);
   const navigation = useNavigation();
   const handleRegenerateTitle = useCallback(
@@ -1161,6 +1163,8 @@ export const ThreadListV2Row = memo(function ThreadListV2Row(props: {
       ...buildThreadRowMenuActions(
         {
           nested: Platform.OS === "ios",
+          isTeamShare,
+          canOperate: canOperateThread,
           canStartThreadOnBranch,
           thread,
           variant,
@@ -1199,6 +1203,8 @@ export const ThreadListV2Row = memo(function ThreadListV2Row(props: {
       gt,
       m,
       canShareWithGuest,
+      isTeamShare,
+      canOperateThread,
       canStartThreadOnBranch,
       sidebarProjectScope,
       canTurnIntoProject,
@@ -1352,11 +1358,12 @@ export const ThreadListV2Row = memo(function ThreadListV2Row(props: {
         : null,
     [gt, handleMenuAction, snoozePresetActions, swipeActions.secondary, thread.title],
   );
-  const swipeAccessibilityHint = !canOperateThread
-    ? gt("Opens the thread")
-    : secondaryAction === null
-      ? primaryAction.swipeHint
-      : primaryAction.swipeSnoozeHint;
+  const swipeAccessibilityHint =
+    !canOperateThread || isTeamShare
+      ? gt("Opens the thread")
+      : secondaryAction === null
+        ? primaryAction.swipeHint
+        : primaryAction.swipeSnoozeHint;
 
   const titleTextInset = props.project ? projectIconSize + 8 : 0;
   const cardContent = (
@@ -1748,8 +1755,20 @@ export const ThreadListV2Row = memo(function ThreadListV2Row(props: {
       </RowPressable>
     );
 
-  if (!canOperateThread)
+  if (!canOperateThread && !isTeamShare)
     return <View style={rowAppearance.swipeContainerStyle}>{rowContent(() => {})}</View>;
+  const rowMenu = (close: () => void) => (
+    <Menu
+      accessibilityLabel={rowAccessibilityLabel}
+      actions={menuActions}
+      onPressAction={handleMenuAction}
+      shouldOpenOnLongPress
+    >
+      {rowContent(close)}
+    </Menu>
+  );
+  if (isTeamShare)
+    return <View style={rowAppearance.swipeContainerStyle}>{rowMenu(() => {})}</View>;
 
   return (
     <View collapsable={false}>
@@ -1775,16 +1794,7 @@ export const ThreadListV2Row = memo(function ThreadListV2Row(props: {
         simultaneousWith={props.simultaneousSwipeGesture}
         threadTitle={thread.title}
       >
-        {(close) => (
-          <Menu
-            accessibilityLabel={rowAccessibilityLabel}
-            actions={menuActions}
-            onPressAction={handleMenuAction}
-            shouldOpenOnLongPress
-          >
-            {rowContent(close)}
-          </Menu>
-        )}
+        {rowMenu}
       </ThreadSwipeable>
     </View>
   );

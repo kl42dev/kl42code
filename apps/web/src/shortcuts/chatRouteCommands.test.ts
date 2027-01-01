@@ -16,6 +16,7 @@ import * as scratchProject from "../hooks/useScratchProject";
 import * as threadStarter from "../hooks/useHandleNewThread";
 import * as entities from "../state/entities";
 import * as environmentsState from "../state/environments";
+import * as teamScope from "../state/teamScope";
 import * as projectsState from "../state/projects";
 import * as session from "../state/session";
 import { Atom } from "effect/reactivity";
@@ -145,9 +146,19 @@ describe("new thread commands", () => {
     register.mock.calls[0]![0]["chat.new"]!(event);
     register.mock.calls[0]![0]["chat.newLocal"]!(event);
 
+    // A team that shares only the studio leaves the laptop out in the same way.
+    useUiStateStore.setState({ sidebarEnvironmentId: null });
+    using _scope = vi.spyOn(teamScope, "readTeamScope").mockReturnValue({
+      team: null,
+      includes: (environmentId) => environmentId === studio,
+      settled: true,
+    });
+    register.mock.calls[0]![0]["chat.new"]!(event);
+
     expect(destinations).toEqual([
       { projectRef: { environmentId: studio, projectId: "api-studio" } },
       { projectRef: { environmentId: laptop, projectId: "api-laptop" } },
+      { projectRef: { environmentId: studio, projectId: "api-studio" } },
     ]);
   });
 

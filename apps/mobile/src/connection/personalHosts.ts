@@ -1,3 +1,4 @@
+import { createConnectEnvironments } from "@t3tools/client-runtime/relay/connect-environments";
 import { createPersonalHostSettings } from "@t3tools/client-runtime/relay/personal-host-settings";
 
 import { serverEnvironment } from "../state/server";
@@ -8,4 +9,9 @@ import { connectionAtomRuntime } from "./runtime";
 export const personalHosts = createPersonalHostSettings(connectionAtomRuntime, {
   catalogAtom: environmentCatalog.catalogValueAtom,
   configAtom: serverEnvironment.configValueAtom,
+});
+
+export const connectEnvironments = createConnectEnvironments(connectionAtomRuntime, {
+  personalHosts,
+  catalogAtom: environmentCatalog.catalogValueAtom,
 });

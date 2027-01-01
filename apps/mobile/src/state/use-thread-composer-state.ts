@@ -1181,6 +1181,7 @@ export function useThreadComposerState(input: {
   const { onPickDraftMedia, onPickDraftFiles, onNativePasteImages, onNativePasteText } =
     useComposerAttachmentActions({
       draftKey: selectedThreadShell ? activeComposerDraftKey(selectedThreadShell) : null,
+      environmentId: selectedThreadShell?.environmentId,
       serverConfig: selectedEnvironmentRuntime?.serverConfig,
     });
 

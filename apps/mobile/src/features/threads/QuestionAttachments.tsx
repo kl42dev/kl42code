@@ -13,6 +13,7 @@ import {
 import { useAtomValue } from "@effect/atom-react";
 import { View, type TextInputInstance } from "react-native";
 import { useEffect, useEffectEvent, useRef, useState } from "react";
+import { useIsTeamShare } from "../../state/presentation";
 import { ComposerAttachmentButton } from "./ComposerAttachmentButton";
 import { ComposerAttachmentStrip } from "../../components/ComposerAttachmentStrip";
 import { useThreadSelection } from "../../state/use-thread-selection";
@@ -138,10 +139,12 @@ export function QuestionAttachments(props: {
       )
       .finally(preparation.finish);
   });
+  const isTeamShare = useIsTeamShare(selectedThread?.environmentId ?? null);
   if (!selectedThread || props.question.allowCustomAnswer === false) return null;
   const { environmentId, id: threadId } = selectedThread;
   const capabilities = configs.get(environmentId)?.environment.capabilities;
-  const canAttach = capabilities !== undefined && props.question.formField === undefined;
+  const canAttach =
+    !isTeamShare && capabilities !== undefined && props.question.formField === undefined;
   const key = questionAttachmentDraftKey(
     environmentId,
     threadId,

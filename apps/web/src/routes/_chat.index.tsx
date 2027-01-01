@@ -22,6 +22,8 @@ import {
   useVisibleThreadShells,
 } from "../state/entities";
 import { useEnvironments } from "../state/environments";
+import { inTeamScope } from "@t3tools/client-runtime/state/team-scope";
+import { useTeamScope } from "../state/teamScope";
 
 function ChatIndexRouteView() {
   const { authGateState } = Route.useRouteContext();
@@ -43,7 +45,7 @@ function ChatIndexRouteView() {
 }
 
 function IndexDraftLanding() {
-  const projects = useProjects();
+  const projects = inTeamScope(useTeamScope(), useProjects());
   const threads = useVisibleThreadShells();
   const bootstrapped = useAllEnvironmentShellsBootstrapped();
   const startThread = useStartThread();

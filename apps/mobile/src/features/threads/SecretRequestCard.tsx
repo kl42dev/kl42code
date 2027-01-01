@@ -16,6 +16,7 @@ import {
   isAtomCommandInterrupted,
   squashAtomCommandFailure,
 } from "@t3tools/client-runtime/state/runtime";
+import { HostOperateScope } from "@t3tools/client-runtime/state/session";
 import {
   AuthProvidersManageScope,
   type EnvironmentId,
@@ -90,6 +91,8 @@ function PendingSecretRequestForm(props: {
     reportFailure: false,
     reportDefect: false,
   });
+  // A host refuses this answer to a team's share, which can operate threads but not the host.
+  const canAnswer = useEnvironmentScope(props.environmentId, HostOperateScope);
   const inputs = secretRequestInputs(item, m);
   const multiple = item.fields !== undefined;
   const config = useAtomValue(serverEnvironment.configValueAtom(props.environmentId));
@@ -147,6 +150,25 @@ function PendingSecretRequestForm(props: {
       ? secretRequestAnswerInput(item, { type: "save", values }) !== null
       : reference.trim().length > 0;
   const link = secretRequestLink(item);
+
+  // Not decided in the card: this component keeps a typed value while the session is checked again.
+  if (!canAnswer) {
+    return (
+      <View className="mb-3 gap-3 rounded-[20px] border border-border bg-card-alt p-4">
+        <View className="gap-1">
+          <Text className="font-t3-bold text-base text-foreground">{item.label}</Text>
+          {item.reason.trim() ? (
+            <Text className="font-sans text-sm leading-5 text-foreground-muted" selectable>
+              {item.reason}
+            </Text>
+          ) : null}
+        </View>
+        <Text className="font-sans text-xs text-foreground-muted">
+          {gt("This connection cannot answer this request.")}
+        </Text>
+      </View>
+    );
+  }
 
   return (
     <View className="mb-3 gap-3 rounded-[20px] border border-border bg-card-alt p-4">

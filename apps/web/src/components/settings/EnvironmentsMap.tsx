@@ -132,9 +132,9 @@ import {
   healthLabel,
   healthTone,
 } from "./EnvironmentsMapDetails";
+import { savedEnvironmentStatusText } from "./EnvironmentRow";
 import { LinkEnvironmentDialog, type LinkEnvironmentPrefill } from "./LinkedEnvironmentsSettings";
 import { LinkSeveralEnvironmentsDialog } from "./LinkSeveralEnvironments";
-import { savedBackendStatus } from "./SavedEnvironmentRows";
 import { SettingsSearchTarget } from "./settingsLayout";
 
 type GT = ReturnType<typeof useGT>;
@@ -1144,9 +1144,9 @@ function connectionStateText(
     case "connecting":
       return gt("Connecting…");
     case "reconnecting":
-      return environment?.connection.awaitingApproval
-        ? gt("Waiting for approval")
-        : gt("Reconnecting…");
+      if (environment?.connection.awaitingApproval) return gt("Waiting for approval");
+      if (environment?.connection.waitingForConnect) return gt("Waiting for Connect");
+      return gt("Reconnecting…");
     case "unsupported":
       return gt("Client not supported");
     case "error":
@@ -2151,7 +2151,7 @@ const FleetScene = memo(function FleetScene({
           node.phase === "connected"
             ? status
             : gt("{status}. Links unknown", {
-                status: environment ? savedBackendStatus(environment, m).text : status,
+                status: environment ? savedEnvironmentStatusText(environment, m) : status,
               });
         const dimmed = !node.enabled || node.phase === "unsupported";
         const handle = layout.handles.get(node.id);
