@@ -29,6 +29,7 @@ const previousHeads = [
   134,
   135,
   136,
+  137,
 ];
 
 const history = Effect.gen(function* () {
@@ -49,18 +50,18 @@ const v2TableCount = Effect.gen(function* () {
 
 describe("runMigrations", () => {
   it.effect(
-    "builds live-window read indexes on a populated 136 database across an interrupted run and restart",
+    "builds live-window read indexes on a populated 137 database across an interrupted run and restart",
     () =>
       Effect.gen(function* () {
         const sql = yield* SqlClient.SqlClient;
-        yield* runMigrations({ toMigrationInclusive: 136 });
+        yield* runMigrations({ toMigrationInclusive: 137 });
         yield* sql`
           INSERT INTO orchestration_v2_projection_run_attempts (
             attempt_id, thread_id, run_id, attempt_ordinal, root_node_id, provider,
             provider_thread_id, provider_turn_id, status, payload_json
           ) VALUES (
-            'attempt:136', 'thread:136', 'run:136', 1, 'node:136', 'codex',
-            'pthread:136', 'pturn:136', 'running', '{}'
+            'attempt:137', 'thread:137', 'run:137', 1, 'node:137', 'codex',
+            'pthread:137', 'pturn:137', 'running', '{}'
           )
         `;
         yield* sql`
@@ -68,7 +69,7 @@ describe("runMigrations", () => {
             provider_turn_id, thread_id, provider_thread_id, node_id, run_attempt_id,
             ordinal, status, started_at, completed_at, payload_json
           ) VALUES (
-            'pturn:136', 'thread:136', 'pthread:136', 'node:136', 'attempt:136',
+            'pturn:137', 'thread:137', 'pthread:137', 'node:137', 'attempt:137',
             1, 'running', '2026-01-01', NULL, '{}'
           )
         `;
@@ -77,7 +78,7 @@ describe("runMigrations", () => {
             checkpoint_id, thread_id, scope_id, run_id, node_id, parent_checkpoint_id,
             ordinal_within_scope, app_run_ordinal, status, captured_at, payload_json
           ) VALUES (
-            'cp:136', 'thread:136', 'scope:136', 'run:136', 'node:136', NULL,
+            'cp:137', 'thread:137', 'scope:137', 'run:137', 'node:137', NULL,
             1, 1, 'ready', '2026-01-01', '{}'
           )
         `;
@@ -119,7 +120,7 @@ describe("runMigrations", () => {
         assert.deepStrictEqual(yield* existingIndexes, []);
         assert.deepStrictEqual(
           yield* history,
-          migrationManifest.filter(([id]) => id <= 136),
+          migrationManifest.filter(([id]) => id <= 137),
         );
 
         // Retry also tolerates a pre-existing index without a ledger entry (IF NOT EXISTS).
@@ -128,22 +129,22 @@ describe("runMigrations", () => {
           ON orchestration_v2_projection_run_attempts(thread_id, root_node_id)
           WHERE status IN ('pending','starting','running','waiting')
         `;
-        assert.deepStrictEqual(yield* runMigrations(), [[137, "LiveWindowReadIndexes"]]);
+        assert.deepStrictEqual(yield* runMigrations(), [[138, "LiveWindowReadIndexes"]]);
         assert.deepStrictEqual(
           yield* existingIndexes,
           expectedIndexes.map((name) => ({ name })),
         );
         assert.deepStrictEqual(
           yield* sql`SELECT attempt_id FROM orchestration_v2_projection_run_attempts`,
-          [{ attempt_id: "attempt:136" }],
+          [{ attempt_id: "attempt:137" }],
         );
         assert.deepStrictEqual(
           yield* sql`SELECT provider_turn_id FROM orchestration_v2_projection_provider_turns`,
-          [{ provider_turn_id: "pturn:136" }],
+          [{ provider_turn_id: "pturn:137" }],
         );
         assert.deepStrictEqual(
           yield* sql`SELECT checkpoint_id FROM orchestration_v2_projection_checkpoints`,
-          [{ checkpoint_id: "cp:136" }],
+          [{ checkpoint_id: "cp:137" }],
         );
 
         // Second start is a read-only no-op.
@@ -293,7 +294,8 @@ describe("runMigrations", () => {
               [134, "AuthPersonalHostAccess"],
               [135, "IssueTrackerAccounts"],
               [136, "OrchestrationRosterAndLaunchNotices"],
-              [137, "LiveWindowReadIndexes"],
+              [137, "TeamHostFullAccess"],
+              [138, "LiveWindowReadIndexes"],
             ],
           );
           if (from === 128 || from === 129 || from === 130) {
@@ -373,7 +375,7 @@ describe("runMigrations", () => {
           );
           assert.deepStrictEqual(
             yield* sql`
-              SELECT session_id, scopes, enrollment_id
+              SELECT session_id, scopes, enrollment_id, full_access, revoked_at IS NOT NULL AS revoked
               FROM auth_sessions JOIN auth_team_host_enrollments
                 ON team_enrollment_id = enrollment_id
             `,
@@ -383,6 +385,8 @@ describe("runMigrations", () => {
                     session_id: "grant",
                     scopes: '["orchestration:read"]',
                     enrollment_id: "enrollment",
+                    full_access: 0,
+                    revoked: 1,
                   },
                 ]
               : [],

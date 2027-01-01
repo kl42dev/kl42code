@@ -5,6 +5,7 @@ import {
   ChevronsLeftRightEllipsisIcon,
   EllipsisIcon,
   RouteIcon,
+  UsersIcon,
 } from "lucide-react";
 import { RegistryContext, useAtomValue } from "@effect/atom-react";
 import { useContext, useEffect, useEffectEvent, useState } from "react";
@@ -27,6 +28,11 @@ import {
   environmentTeams,
 } from "@t3tools/client-runtime/relay/connect-environments";
 import { personalHostErrorText } from "@t3tools/client-runtime/relay/personal-host-settings";
+import {
+  sharedWithText,
+  sharingWaitText,
+  sharingWaitsForOwner,
+} from "@t3tools/client-runtime/relay/team-host-sharing";
 import { summarizeProviderSignIn } from "@t3tools/client-runtime/state/provider-instance-display";
 import { Link } from "@tanstack/react-router";
 import * as Option from "effect/Option";
@@ -38,6 +44,7 @@ import { SettingsRow } from "./settingsLayout";
 import { useSearchableSetting } from "./settingsSearch";
 import { EnvironmentIconMenu } from "./EnvironmentIconPicker";
 import { EnvironmentRoutesList } from "./EnvironmentRoutesList";
+import { EnvironmentSharing, InactiveShares, ShareEnvironmentDialog } from "./EnvironmentSharing";
 import {
   ConnectionDiagnosisPanel,
   ConnectionDiagnosisSummary,
@@ -69,7 +76,7 @@ import { useManagedTunnelUsage } from "~/cloud/managedRelayState";
 import { useT3ConnectAccountPage } from "../clerk/T3ConnectAccountPages";
 import { TunnelLimitAlert, TunnelUsageMeter } from "../cloud/TunnelUsage";
 import { environmentCatalog } from "~/connection/catalog";
-import { personalHosts } from "~/connection/personalHosts";
+import { personalHosts, teamHostSharing } from "~/connection/personalHosts";
 import { readEnvironmentScope } from "~/state/session";
 import {
   type EnvironmentPresentation,
@@ -114,7 +121,11 @@ export function SavedBackendListRow({
   const [diagnosisOpen, setDiagnosisOpen] = useState(false);
   const environmentId = environment.environmentId;
   const isTeamShare = useIsTeamShare(environmentId);
+  // Also with full access, the entry is the grant itself, so there is nothing to edit on it.
+  const isTeamHost = environment.entry.target._tag === "TeamHostConnectionTarget";
   const teams = environmentTeams(environment.entry);
+  const sharing = useAtomValue(teamHostSharing.environment(environmentId));
+  const [shareOpen, setShareOpen] = useState(false);
   const unsupported = environment.connection.phase === "unsupported";
   const blocked = unsupported && !hasSavedBearerRoute(environment.entry);
   const enabled = environment.entry.enabled && !unsupported;
@@ -202,6 +213,10 @@ export function SavedBackendListRow({
     relayOnly,
   } = useConnectionDiagnosis(environment);
   const diagnosis = resumingServerUpdate ? null : currentDiagnosis;
+  const waitText =
+    diagnosis === null && sharingWaitsForOwner(environment.entry.target, connectionState)
+      ? sharingWaitText(messages)
+      : null;
   const prepared = usePreparedConnection(environmentId);
   const connectedTarget = isConnected && prepared._tag === "Some" ? prepared.value.target : null;
   const mcpUrl = environmentMcpUrl({
@@ -217,8 +232,9 @@ export function SavedBackendListRow({
   const subtitleText = [
     environmentTransportLabel(environment, connectedTarget, messages),
     environmentAccessLabel(teams, messages),
-    // The headline below names the failure in full.
-    diagnosis
+    sharing && sharedWithText(sharing.shares, messages),
+    // The line below names the failure, or what the share waits for, in full.
+    diagnosis || waitText
       ? null
       : resumingServerUpdate
         ? gt("Restarting")
@@ -230,7 +246,7 @@ export function SavedBackendListRow({
 
   const showUpdateAction =
     enabled &&
-    !isTeamShare &&
+    !isTeamHost &&
     isConnected &&
     versionMismatch !== null &&
     (serverUpdateState.status === "idle" || serverUpdateState.status === "failed");
@@ -240,7 +256,7 @@ export function SavedBackendListRow({
       ? (connectionErrorText(environment.connection, messages) ??
         connectionStatusText(environment.connection, messages))
       : enabled
-        ? connectionStatusText(environment.connection, messages)
+        ? (waitText ?? connectionStatusText(environment.connection, messages))
         : gt("Switched off")
   }${
     versionMismatch
@@ -272,6 +288,7 @@ export function SavedBackendListRow({
                       isFailing &&
                       !resumingServerUpdate &&
                       !diagnosis &&
+                      !waitText &&
                       "text-destructive",
                   )}
                 />
@@ -284,7 +301,7 @@ export function SavedBackendListRow({
             </TooltipPopup>
           </Tooltip>
           <span className="flex shrink-0 items-center gap-1">
-            {isTeamShare ? null : (
+            {isTeamHost ? null : (
               <>
                 <button
                   type="button"
@@ -341,7 +358,9 @@ export function SavedBackendListRow({
               onToggle={() => setDiagnosisOpen((open) => !open)}
             />
           ) : null}
+          {waitText ? <p className="text-xs text-muted-foreground">{waitText}</p> : null}
           {isConnected ? <ProviderSignInLine environmentId={environmentId} /> : null}
+          {sharing ? <InactiveShares sharing={sharing} /> : null}
           {serverUpdateState.status !== "idle" ? (
             <div className="mt-1 max-w-md">
               <ServerUpdateProgress state={serverUpdateState} />
@@ -359,13 +378,14 @@ export function SavedBackendListRow({
               onAddRoute={relayOnly ? () => onAddRoute(environment) : null}
             />
           ) : null}
-          {routesOpen && !isTeamShare && (
+          {routesOpen && !isTeamHost && (
             <>
               <EnvironmentRoutesList
                 environment={environment}
                 onAddRoute={() => onAddRoute(environment)}
               />
               <ConnectAccountSwitch environment={environment} />
+              <EnvironmentSharing environmentId={environmentId} />
             </>
           )}
           {permissionsOpen && (
@@ -385,11 +405,29 @@ export function SavedBackendListRow({
               />
             </div>
           )}
+          {shareOpen ? (
+            <ShareEnvironmentDialog
+              environmentId={environmentId}
+              share={null}
+              onClose={() => setShareOpen(false)}
+            />
+          ) : null}
         </>
       }
     >
       {enabled && !isConnected && teams.length === 0 && isWsConnectAvailable() ? (
         <SignInAgain environmentId={environmentId} />
+      ) : null}
+      {waitText ? (
+        <Button
+          size="xs"
+          variant="outline"
+          disabled={connectionState.phase === "connecting"}
+          aria-label={gt("Retry {name}", { name: environment.label })}
+          onClick={() => void retryNow(environmentId)}
+        >
+          {gt("Retry")}
+        </Button>
       ) : null}
       {unsupported &&
       environment.entry.serverUpdateRequired === true &&
@@ -461,12 +499,18 @@ export function SavedBackendListRow({
               serverConfig={environment.serverConfig}
             />
           )}
-          {isTeamShare ? null : (
+          {isTeamHost ? null : (
             <MenuItem onClick={() => setRoutesOpen((open) => !open)}>
               <RouteIcon />
               {routesOpen ? gt("Hide routes") : gt("Routes")}
             </MenuItem>
           )}
+          {sharing ? (
+            <MenuItem onClick={() => setShareOpen(true)}>
+              <UsersIcon />
+              {gt("Share with a team…")}
+            </MenuItem>
+          ) : null}
           {mcpUrl && !isTeamShare ? (
             <MenuItem onClick={() => copyMcpUrl(mcpUrl, { url: mcpUrl })}>
               <T>Copy MCP URL</T>

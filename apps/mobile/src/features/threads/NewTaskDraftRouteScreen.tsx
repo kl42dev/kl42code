@@ -93,7 +93,10 @@ const idleBranchCheckoutAtom = Atom.make(AsyncResult.initial<BranchCheckoutResul
   Atom.withLabel("mobile:new-task-branch-checkout:idle"),
 );
 
-export function NewTaskDraftRouteScreen({ route }: StaticScreenProps<NewTaskDraftRouteParams>) {
+export function NewTaskDraftRouteScreen({
+  route,
+  routeAppeared,
+}: StaticScreenProps<NewTaskDraftRouteParams> & { readonly routeAppeared: boolean }) {
   const gt = useGT();
   const currentRoute = useRoute();
   const goBack = useWorkspaceBackNavigation();
@@ -221,6 +224,7 @@ export function NewTaskDraftRouteScreen({ route }: StaticScreenProps<NewTaskDraf
               : params.incomingShareId
           }
           draftId={draftId}
+          routeAppeared={routeAppeared}
           focusComposerRequestId={
             params.focusComposer ? (params.requestId ?? draftRouteIdentity(params)) : undefined
           }

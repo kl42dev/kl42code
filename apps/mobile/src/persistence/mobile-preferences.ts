@@ -213,6 +213,8 @@ export interface Preferences {
   readonly threadListSnoozedShelfExpanded?: boolean;
   readonly threadListWorkingShelfExpanded?: boolean;
   readonly threadListFilters?: ThreadListFilters;
+  /** The team the thread list is scoped to; null is Personal. */
+  readonly sidebarTeamId?: string | null;
   readonly sidebarMode?: SidebarMode;
   readonly primaryChatEnvironmentId?: EnvironmentId | null;
   readonly chatDefaultModelSelection?: ModelSelection | null;
@@ -319,6 +321,7 @@ function sanitizePreferences(parsed: StoredPreferences): Preferences {
     threadListSnoozedShelfExpanded?: boolean;
     threadListWorkingShelfExpanded?: boolean;
     threadListFilters?: ThreadListFilters;
+    sidebarTeamId?: string | null;
     sidebarMode?: SidebarMode;
     primaryChatEnvironmentId?: EnvironmentId | null;
     chatDefaultModelSelection?: ModelSelection | null;
@@ -504,6 +507,9 @@ function sanitizePreferences(parsed: StoredPreferences): Preferences {
   }
   if (isThreadListFilters(parsed.threadListFilters)) {
     preferences.threadListFilters = parsed.threadListFilters;
+  }
+  if (parsed.sidebarTeamId === null || typeof parsed.sidebarTeamId === "string") {
+    preferences.sidebarTeamId = parsed.sidebarTeamId;
   }
   if (parsed.sidebarMode === "code" || parsed.sidebarMode === "chat") {
     preferences.sidebarMode = parsed.sidebarMode;

@@ -5,8 +5,7 @@ import * as EffectNodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeHttpServer from "@effect/platform-node/NodeHttpServer";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { it } from "@effect/vitest";
-import { AuthStandardClientScopes } from "@t3tools/contracts";
-import { TEAM_HOST_PERMISSIONS } from "@t3tools/contracts/teamHostAccess";
+import { AuthTeamHostClientScopes, AuthStandardClientScopes } from "@t3tools/contracts";
 import {
   TEAM_HOST_RELAY_PATH,
   TeamHostRelayApi,
@@ -201,7 +200,7 @@ it.layer(Layer.mergeAll(NodeServices.layer, EffectNodeCrypto.layer, TestClock.la
         yield* api.putGrant({
           headers: admin.headers,
           params: { enrollmentId, accountId: memberId },
-          payload: { enabled: true, expectedVersion: 0 },
+          payload: { enabled: true, expectedVersion: 0, profile: "trusted-operator" },
         });
         const key = makeDpopKey();
         const proof = Effect.fn("TeamHostFixture.sharedProof")(function* (
@@ -249,13 +248,14 @@ it.layer(Layer.mergeAll(NodeServices.layer, EffectNodeCrypto.layer, TestClock.la
           params: start,
           payload: { environmentId },
         });
+        yield* host.confirm({ enrollmentId, teamId: accepted.enrollment.teamId }, authority);
         const anchorSession = yield* exchange(anchorLease.assertion);
         const anchorPrincipal = (yield* inspect(anchorSession.access_token)).teamHost;
         expect(anchorPrincipal).not.toHaveProperty("approvalId");
         expect(anchorPrincipal).not.toHaveProperty("teamId");
         expect(anchorPrincipal).toMatchObject({
           enrollmentId,
-          profile: "viewer",
+          profile: "trusted-operator",
         });
 
         const params = { teamId, enrollmentId };
@@ -284,6 +284,7 @@ it.layer(Layer.mergeAll(NodeServices.layer, EffectNodeCrypto.layer, TestClock.la
           params,
           payload: { proof: approved.proof },
         });
+        yield* host.confirm({ ...params, approvalId: completed.approvalId }, authority);
         expect(completed.approvalId).toBe(approved.link.approvalId);
         yield* scopedApi.putGrant({
           headers: admin.headers,
@@ -307,7 +308,7 @@ it.layer(Layer.mergeAll(NodeServices.layer, EffectNodeCrypto.layer, TestClock.la
         const lease = yield* issue();
         const session = yield* exchange(lease.assertion);
         expect(session.expires_at?.epochMilliseconds).toBe(Date.parse(lease.leaseExpiresAt));
-        expect(session.scope).toBe(TEAM_HOST_PERMISSIONS["trusted-operator"].join(" "));
+        expect(session.scope).toBe(AuthTeamHostClientScopes.join(" "));
         expect((yield* inspect(session.access_token)).teamHost).toMatchObject({
           ...params,
           approvalId: completed.approvalId,
@@ -333,7 +334,7 @@ it.layer(Layer.mergeAll(NodeServices.layer, EffectNodeCrypto.layer, TestClock.la
         expect((yield* Effect.result(inspect(outstanding.access_token)))._tag).toBe("Failure");
         expect((yield* inspect(anchorSession.access_token)).teamHost).toMatchObject({
           enrollmentId,
-          profile: "viewer",
+          profile: "trusted-operator",
         });
       }),
     );

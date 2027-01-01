@@ -3,6 +3,7 @@ import {
   selectGroupDefaultProject,
 } from "@t3tools/client-runtime/state/project-grouping";
 import { shouldHideScratchProjectInCodeView } from "@t3tools/client-runtime/state/chat-mode";
+import type { TeamScope } from "@t3tools/client-runtime/state/team-scope";
 import type { EnvironmentId, ScopedProjectRef } from "@t3tools/contracts";
 
 import {
@@ -111,6 +112,7 @@ export function sidebarProjectOnEnvironment(
 /** Where New thread and its shortcut start under the sidebar's filters; null asks for a project. */
 export function resolveSidebarNewThreadProjectRef(input: {
   readonly shiftKey: boolean;
+  readonly scope: TeamScope;
   readonly environmentId: EnvironmentId | null;
   /** The open projects on that environment, and those of them the user filtered to. */
   readonly openGroups: ReadonlyArray<SidebarProjectSnapshot>;
@@ -119,7 +121,15 @@ export function resolveSidebarNewThreadProjectRef(input: {
   readonly boringSidebarEnabled: boolean;
   readonly threadContext: ChatThreadActionContext;
 }): ScopedProjectRef | null {
-  const { shiftKey, environmentId, openGroups, projectGroupCount, threadContext } = input;
+  const { shiftKey, scope, environmentId, openGroups, projectGroupCount } = input;
+  // Shift asks for the open thread's project, wherever that is.
+  const inScope = (thread: ChatThreadActionContext["activeDraftThread"] | undefined) =>
+    thread && (shiftKey || scope.includes(thread.environmentId)) ? thread : null;
+  const threadContext = {
+    ...input.threadContext,
+    activeThread: inScope(input.threadContext.activeThread),
+    activeDraftThread: inScope(input.threadContext.activeDraftThread),
+  };
   const onlyProjectOnEnvironment = environmentId !== null && openGroups.length === 1;
   // The folder sidebar otherwise always asks.
   const scopedGroups = input.boringSidebarEnabled ? [] : input.scopedGroups;

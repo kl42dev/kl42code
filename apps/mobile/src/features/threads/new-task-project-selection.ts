@@ -160,6 +160,10 @@ export function isSameRepository(
   );
 }
 
+/**
+ * Selecting binds the draft, and a bound share draft uploads its files before Send, so the
+ * selection comes only from `projectScopes`, which the thread list covers.
+ */
 export function resolveDraftProjectSelection(
   selectedProjectKey: string | null,
   projects: ReadonlyArray<EnvironmentProject>,
@@ -180,22 +184,24 @@ export function resolveDraftProjectSelection(
   if (hasExplicitProjectSelection) {
     return { kind: "preserve" };
   }
-  // A share draft holds content the user sent here, so cancelling the picker must not drop it.
-  if (draft.pickerClosed && selectedProjectKey === null && draft.incomingShareId === undefined) {
+  // Nothing is lost: a share without a project is still in the inbox.
+  if (draft.pickerClosed && selectedProjectKey === null) {
     return { kind: "dismiss" };
   }
 
   if (draft.incomingShareId === undefined) {
     return { kind: "pick" };
   }
+  const isLastProject = (project: ProjectRef) =>
+    project.environmentId === draft.lastProject?.environmentId &&
+    project.projectId === draft.lastProject.projectId;
   const last =
-    draft.useLastProject === false
+    draft.useLastProject === false ||
+    !projectScopes.some(({ projectRefs }) => projectRefs.some(isLastProject))
       ? undefined
       : projects.find(
-          (project) =>
-            project.environmentId === draft.lastProject?.environmentId &&
-            project.id === draft.lastProject.projectId &&
-            project.archivedAt == null,
+          ({ environmentId, id, archivedAt }) =>
+            isLastProject({ environmentId, projectId: id }) && archivedAt == null,
         );
   if (last) {
     return { kind: "select", project: last };

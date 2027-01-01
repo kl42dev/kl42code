@@ -1,15 +1,12 @@
 import {
   AuthOrchestrationOperateScope,
+  isTeamHostFullAccess,
   DEFAULT_THREAD_TASKS_POLICY,
   resolveThreadTaskPermission,
   ThreadTasksError,
   type ServerAuthPolicy,
   type ThreadTasksPolicy,
 } from "@t3tools/contracts";
-import {
-  teamHostAllowsProfile,
-  teamHostProfileForPermissions,
-} from "@t3tools/contracts/teamHostAccess";
 import type { OfferResult } from "@t3tools/provider-core/server/ProviderAdapter";
 import * as Cause from "effect/Cause";
 import * as Clock from "effect/Clock";
@@ -88,7 +85,7 @@ export const authorizeDelayedTarget = Effect.fn("ThreadTaskStopService.authorize
       ) {
         return null;
       }
-    } else if (authority.audience !== "ordinary" && authority.audience !== "trusted-operator") {
+    } else if (authority.audience !== "ordinary") {
       return null;
     }
 
@@ -122,46 +119,36 @@ export const authorizeDelayedTarget = Effect.fn("ThreadTaskStopService.authorize
       return null;
     }
 
-    if (authority.audience === "ordinary") {
-      return session.teamEnrollmentId === null ? session : null;
+    if (authority.audience !== "ordinary") return null;
+    if (session.teamEnrollmentId === null) return session;
+    if (!isTeamHostFullAccess(session.scopes)) return null;
+    const enrollment = yield* enrollments.current.pipe(Effect.mapError(mapUnavailable));
+    if (
+      Option.isNone(enrollment) ||
+      enrollment.value.environmentId !== target.owner.environmentId ||
+      enrollment.value.enrollmentId !== session.teamEnrollmentId ||
+      enrollment.value.profile !== "trusted-operator" ||
+      (session.teamId === null && !enrollment.value.fullAccess)
+    ) {
+      return null;
     }
-
-    if (authority.audience === "trusted-operator" || authority.audience === "viewer") {
-      if (session.teamEnrollmentId === null) {
-        return null;
-      }
-      if (teamHostProfileForPermissions(session.scopes) !== authority.audience) {
-        return null;
-      }
-      const enrollment = yield* enrollments.current.pipe(Effect.mapError(mapUnavailable));
-      if (
-        Option.isNone(enrollment) ||
-        enrollment.value.environmentId !== target.owner.environmentId ||
-        enrollment.value.enrollmentId !== session.teamEnrollmentId ||
-        !teamHostAllowsProfile(enrollment.value.profile, authority.audience)
-      ) {
-        return null;
-      }
-      if ((session.teamId === null) !== (session.teamApprovalId === null)) {
-        return null;
-      }
-      if (session.teamId !== null && session.teamApprovalId !== null) {
-        const linkActive = yield* enrollments
-          .isLinkActive({
-            enrollmentId: session.teamEnrollmentId,
-            teamId: session.teamId,
-            approvalId: session.teamApprovalId,
-            profile: authority.audience,
-          })
-          .pipe(Effect.mapError(mapUnavailable));
-        if (!linkActive) {
-          return null;
-        }
-      }
-      return session;
+    if ((session.teamId === null) !== (session.teamApprovalId === null)) {
+      return null;
     }
-
-    return null;
+    if (session.teamId !== null && session.teamApprovalId !== null) {
+      const linkActive = yield* enrollments
+        .isLinkActive({
+          enrollmentId: session.teamEnrollmentId,
+          teamId: session.teamId,
+          approvalId: session.teamApprovalId,
+          profile: "trusted-operator",
+        })
+        .pipe(Effect.mapError(mapUnavailable));
+      if (!linkActive) {
+        return null;
+      }
+    }
+    return session;
   },
 );
 

@@ -151,6 +151,7 @@ import {
   SavedBackendListRow,
 } from "./SavedEnvironmentRows";
 import { ConnectAccountSwitch } from "./ConnectAccountSwitch";
+import { EnvironmentSharing, PausedShares } from "./EnvironmentSharing";
 import { ConnectEnvironmentsEmptyState } from "./ConnectEnvironmentList";
 import { AddEnvironmentDialog } from "./AddEnvironmentDialog";
 import {
@@ -760,10 +761,15 @@ function ConnectionsSettingsContent({
       return;
     }
     const confirmed = await requestConfirmDialog(
-      gt(
-        "Remove {environment} from this device?\nThis forgets its pairing, credentials, and cached threads here. Switch it off instead to keep it saved.",
-        { environment: environment.label },
-      ),
+      environment.entry.target._tag === "TeamHostConnectionTarget"
+        ? gt(
+            "Remove {environment} from this device?\nThis forgets its cached threads here. While it is shared with you, you can add it again from Connect.",
+            { environment: environment.label },
+          )
+        : gt(
+            "Remove {environment} from this device?\nThis forgets its pairing, credentials, and cached threads here. Switch it off instead to keep it saved.",
+            { environment: environment.label },
+          ),
       { variant: "destructive" },
     );
     if (confirmed === true) await removeSavedBackend(environment);
@@ -1415,6 +1421,7 @@ function ConnectionsSettingsContent({
             {accessEnvironment ? (
               <div className="px-3 empty:hidden sm:px-4">
                 <ConnectAccountSwitch environment={accessEnvironment} />
+                <EnvironmentSharing environmentId={accessEnvironment.environmentId} />
               </div>
             ) : null}
             {accessEnvironment ? (
@@ -1858,6 +1865,10 @@ function ConnectionsSettingsContent({
           </div>
         }
       >
+        <PausedShares
+          listed={listedEnvironments.map(({ environmentId }) => environmentId)}
+          onShowList={() => setPickedEnvironmentsView("list")}
+        />
         {environmentsView === "map" ? (
           <EnvironmentsMap
             footerId={searchableSetting("linked-environments").id}

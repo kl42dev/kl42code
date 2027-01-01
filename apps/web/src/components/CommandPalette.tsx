@@ -128,7 +128,9 @@ import { readLocalApi } from "../localApi";
 import { configuredHostedAppUrl } from "../hostedPairing";
 import { desktopLocalBackendId } from "../connection/desktopLocal";
 import { filesystemEnvironment, useFilesystemReadAccess } from "../state/filesystem";
+import { inTeamScope } from "@t3tools/client-runtime/state/team-scope";
 import { projectEnvironment } from "../state/projects";
+import { useTeamScope } from "../state/teamScope";
 import { useEnvironmentQuery } from "../state/query";
 import { serverEnvironment } from "../state/server";
 import { threadEnvironment } from "../state/threads";
@@ -499,11 +501,12 @@ function OpenCommandPaletteDialog(props: {
   const updateProject = useOrchestrationCommand(projectEnvironment.update, {
     label: "project unarchive",
   });
+  const teamScope = useTeamScope();
   const { scratchEnvironmentId, scratchWorkspaceRootFor } = useScratchProject();
   const [sidebarMode] = useSidebarMode();
   const startThread = useStartThread();
   const chatPrimary = props.openIntent?.kind === "new-chat" ? props.openIntent.primary : null;
-  const { primaryResolution: chatPrimaryResolution } = useChatEnvironments(chatPrimary);
+  const { primaryResolution: chatPrimaryResolution } = useChatEnvironments(chatPrimary, teamScope);
   const startTriage = useStartTriage();
   const lookupRepository = useAtomQueryRunner(sourceControlEnvironment.repository, {
     reportFailure: false,
@@ -649,7 +652,7 @@ function OpenCommandPaletteDialog(props: {
   };
 
   const addProjectEnvironmentOptions = (() => {
-    const options = environments
+    const options = inTeamScope(teamScope, environments)
       .filter((environment) => canCreateProjectInEnvironment(environment.connection.phase))
       .map((environment): AddProjectEnvironmentOption => {
         const isPrimary = environment.entry.target._tag === "PrimaryConnectionTarget";
@@ -780,6 +783,7 @@ function OpenCommandPaletteDialog(props: {
     connected: environments
       .filter((environment) => environment.connection.phase === "connected")
       .map((environment) => environment.environmentId),
+    inScope: teamScope.includes,
     supportsTriage,
   });
   const canTriage =

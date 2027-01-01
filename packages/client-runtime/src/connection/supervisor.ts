@@ -630,6 +630,7 @@ export const make = Effect.fn("EnvironmentSupervisor.make")(function* (
     );
   });
 
+  let activatedDuringSetup = false;
   const waitForEstablishmentInterrupt = Effect.fnUntraced(function* (ignoreOffline: boolean) {
     // A primary attempt keeps running through an offline report, so the
     // network returning restarts it in case it stalled meanwhile.
@@ -664,6 +665,13 @@ export const make = Effect.fn("EnvironmentSupervisor.make")(function* (
           // An attempt that ran into a long suspension is likely stuck.
           if (next.reason === "application-active-long") {
             return true;
+          }
+          if (
+            target._tag === "TeamHostConnectionTarget" &&
+            (next.reason === "application-focused" ||
+              ConnectionWakeups.shouldResubscribeAfterWakeup(next.reason))
+          ) {
+            activatedDuringSetup = true;
           }
           if (next.reason === "credentials-changed" && usesRelay) {
             yield* logManagedRelayAccountChange;
@@ -1230,6 +1238,7 @@ export const make = Effect.fn("EnvironmentSupervisor.make")(function* (
 
       const attempt = failureCount + 1;
       const nextGeneration = generation + 1;
+      activatedDuringSetup = false;
       const outcome: AttemptOutcome = yield* Effect.acquireUseRelease(
         Scope.make(),
         (scope) =>
@@ -1272,6 +1281,13 @@ export const make = Effect.fn("EnvironmentSupervisor.make")(function* (
         latestFailure = error;
       }
       if (error._tag === "ConnectionBlockedError") {
+        // The owner may have confirmed while an earlier refusal was still on its way.
+        if (
+          activatedDuringSetup &&
+          !outcome.established &&
+          error.failureCause === "approval_pending"
+        )
+          continue;
         const blockedIntent = yield* Ref.get(intent);
         yield* setState({
           desired: blockedIntent.desired,

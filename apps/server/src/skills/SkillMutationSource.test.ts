@@ -243,17 +243,12 @@ it.layer(Layer.merge(NodeServices.layer, NodeCrypto.layer))("SkillMutationSource
             copyId: "0".repeat(32),
             aliasId: "0".repeat(32),
           };
-          for (const [authority, reason] of [
-            ["viewer", "team-host"],
-            ["trusted-operator", "team-host"],
-            ["peer-link", "route-forbidden"],
-          ] as const) {
-            assert.strictEqual(
-              (yield* Effect.flip(source.proveSource({ ...SESSION, authority }, ref, ENVIRONMENT)))
-                .reason,
-              reason,
-            );
-          }
+          assert.strictEqual(
+            (yield* Effect.flip(
+              source.proveSource({ ...SESSION, authority: "peer-link" }, ref, ENVIRONMENT),
+            )).reason,
+            "route-forbidden",
+          );
           assert.strictEqual(
             (yield* Effect.flip(
               source.proveSource(

@@ -65,7 +65,7 @@ export class TeamHostConnectionTarget extends Schema.TaggedClass<TeamHostConnect
     approvalId: Schema.NullOr(Schema.String),
     grantId: Schema.String,
     /** The access of the last lease, or of the grant before the first one. */
-    profile: TeamHostProfile,
+    profile: Schema.Union([TeamHostProfile, Schema.Literal("full-access")]),
   },
 ) {}
 
@@ -96,7 +96,7 @@ export const isLiveTeamHostTarget = (
  * asks here, so an access level without them takes the ordinary path by changing this one answer.
  */
 export const isLimitedTeamHost = (target: RuntimeConnectionTarget): boolean =>
-  target._tag === "TeamHostConnectionTarget";
+  target._tag === "TeamHostConnectionTarget" && target.profile !== "full-access";
 
 export const PersistedConnectionTarget = Schema.Union([
   BearerConnectionTarget,
@@ -195,6 +195,12 @@ export class ConnectionBlockedError extends Schema.TaggedError<ConnectionBlocked
 export type ConnectionAttemptError = ConnectionTransientError | ConnectionBlockedError;
 
 export const DPOP_ACCESS_TOKEN_REFRESH_SKEW_MS = 60_000;
+
+export const dpopRenewalDelay = (remainingMs: number) =>
+  Math.max(
+    remainingMs > 0 ? 5_000 : DPOP_ACCESS_TOKEN_REFRESH_SKEW_MS,
+    remainingMs - DPOP_ACCESS_TOKEN_REFRESH_SKEW_MS,
+  );
 
 export interface TeamHostHttpAuthorization {
   readonly _tag: "TeamHost";

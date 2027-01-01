@@ -25,11 +25,11 @@ const errorMessages = {
   "wrong-host": msg("A different environment answered at the saved address."),
   incompatible: msg("This app and the environment run incompatible versions."),
   "host-refused": msg(
-    "The environment refused the sign-in. Enroll it again from a trusted device.",
+    "The environment refused the sign-in. Add it to your account again from a trusted device.",
   ),
   "host-permission": msg("This device does not have permission to change the environment."),
   "host-conflict": msg(
-    "The environment is already enrolled with a different account or relay. Remove it there first.",
+    "The environment is already in another Connect account or relay. Remove it there first.",
   ),
   "invalid-details": msg(
     "Check the name and addresses. Use HTTPS, or HTTP on a private network, with at most 8 addresses.",
@@ -42,6 +42,12 @@ const errorMessages = {
   "cleanup-failed": msg(
     "The sign-in was not saved, but the access this device received could not be deleted. It is not used, and the app tries to delete it again the next time it starts.",
   ),
+  "team-admin-required": msg("You need to be an administrator of this team."),
+  "installation-admin-required": msg("An installation administrator is required."),
+  "https-address-required": msg(
+    "Check the addresses. Sharing with a team needs HTTPS addresses, at most 8.",
+  ),
+  unexpected: msg("Could not complete the request. Try again."),
 } satisfies Record<PersonalHostErrorReason, string>;
 
 export function personalHostErrorText(error: PersonalHostError, m: MFunctionType): string {
@@ -70,14 +76,14 @@ export function personalHostStatusText(
 
 const eligibilityMessages = {
   checking: msg("Checking…"),
-  eligible: msg("Ready to enroll"),
+  eligible: msg("Ready to add"),
   disconnected: msg("Connect to this environment to manage it."),
   "no-access": msg("Needs a device with full access to this environment."),
-  "update-required": msg("Update T3 Code on this environment to enroll it."),
+  "update-required": msg("Update this environment to add it to your account."),
   "enrolled-elsewhere": msg(
-    "Enrolled with another Connect account or relay. Remove it from there, or revoke its devices under Sharing & access on that environment.",
+    "In another Connect account or relay. Remove it there, or revoke its devices under Sharing & access on that environment.",
   ),
-  "check-failed": msg("Could not check whether this environment is already enrolled."),
+  "check-failed": msg("Could not check account membership."),
 } satisfies Record<PersonalHostEligibility, string>;
 
 export function personalHostEligibilityText(
@@ -110,7 +116,7 @@ export function personalHostRemovalText(
 
 /** Explains why an environment outside the account can still be removed. */
 export function personalHostLeftoverNote(m: MFunctionType) {
-  return m(msg("Not in your account, but still enrolled on the environment."));
+  return m(msg("Removed from your account. Existing devices still have access."));
 }
 
 export function personalHostAccessNote(m: MFunctionType) {

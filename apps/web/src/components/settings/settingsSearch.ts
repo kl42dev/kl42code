@@ -1539,7 +1539,7 @@ export const SETTINGS_SEARCH_ITEMS = [
     to: "/settings/connections",
     searchTerms: [
       msg("add pair backend host code ssh config agent tunnel saved t3 connect"),
-      msg("team server share personal environment"),
+      msg("team server share personal environment stop sharing members full access"),
       "team servers team hosts connect all",
     ],
   },
@@ -1551,6 +1551,7 @@ export const SETTINGS_SEARCH_ITEMS = [
       "ws connect",
       "relay address url account username password sign in sign out users admin team roles members",
       "display name",
+      msg("administration shared environments disable sharing"),
     ],
     wsConnectOnly: true,
   },

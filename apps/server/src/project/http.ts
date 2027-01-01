@@ -2,7 +2,6 @@ import {
   AuthOrchestrationReadScope,
   AuthOrchestrationOperateScope,
   EnvironmentHttpApi,
-  EnvironmentAuthenticatedPrincipal,
   requiredScopesForProjectMutation,
 } from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
@@ -17,7 +16,6 @@ import {
   requireEnvironmentScope,
 } from "../auth/http.ts";
 import { traceLocalHandlerWork } from "../cloud/traceRelayRequest.ts";
-import { teamHostProject } from "../cloud/TeamHostView.ts";
 import * as ServerRuntimeStartup from "../serverRuntimeStartup.ts";
 import * as ProjectCloneTracker from "./ProjectCloneTracker.ts";
 import * as ProjectService from "./ProjectService.ts";
@@ -52,17 +50,9 @@ export const layer = HttpApiBuilder.group(
         "snapshot",
         Effect.fn("environment.projects.snapshot")(function* (args) {
           yield* annotateEnvironmentRequest(args.endpoint.name);
-          const session = yield* requireEnvironmentScope(AuthOrchestrationReadScope);
+          yield* requireEnvironmentScope(AuthOrchestrationReadScope);
           return yield* projects.snapshot.pipe(
             traceLocalHandlerWork,
-            Effect.map((snapshot) =>
-              session.teamHost === undefined
-                ? snapshot
-                : {
-                    ...snapshot,
-                    projects: snapshot.projects.map(teamHostProject),
-                  },
-            ),
             Effect.catch((cause) => failEnvironmentInternal("project_snapshot_failed", cause)),
           );
         }),
@@ -74,7 +64,6 @@ export const layer = HttpApiBuilder.group(
           for (const scope of requiredScopesForProjectMutation(args.payload)) {
             yield* requireEnvironmentScope(scope);
           }
-          const principal = yield* EnvironmentAuthenticatedPrincipal;
           const mutation = args.payload;
           const request = yield* HttpServerRequest.HttpServerRequest;
           const operation =
@@ -93,7 +82,6 @@ export const layer = HttpApiBuilder.group(
                       projectClones,
                       mutation,
                       session.subject === "t3-project-add" &&
-                        !session.teamHost &&
                         session.method === "bearer-access-token" &&
                         session.scopes.includes(AuthOrchestrationOperateScope)
                         ? "operator"
@@ -101,12 +89,7 @@ export const layer = HttpApiBuilder.group(
                     ),
                   ),
                 )
-              : mutateProjectWithClone(
-                  projects,
-                  projectClones,
-                  mutation,
-                  principal.teamHost ? undefined : "client",
-                );
+              : mutateProjectWithClone(projects, projectClones, mutation, "client");
           return yield* startup
             .enqueueCommand(operation)
             .pipe(traceLocalHandlerWork, Effect.catch(failProjectMutation));

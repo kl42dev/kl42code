@@ -135,7 +135,8 @@ import Migration0133 from "./Migrations/133_GitCheckoutBindings.ts";
 import Migration0134 from "./Migrations/134_AuthPersonalHostAccess.ts";
 import Migration0135 from "./Migrations/135_IssueTrackerAccounts.ts";
 import Migration0136 from "./Migrations/136_OrchestrationRosterAndLaunchNotices.ts";
-import Migration0137 from "./Migrations/137_LiveWindowReadIndexes.ts";
+import Migration0137 from "./Migrations/137_TeamHostFullAccess.ts";
+import Migration0138 from "./Migrations/138_LiveWindowReadIndexes.ts";
 
 const migrationEntries = [
   [1, "OrchestrationEvents", Migration0001],
@@ -264,7 +265,8 @@ const migrationEntries = [
   [134, "AuthPersonalHostAccess", Migration0134],
   [135, "IssueTrackerAccounts", Migration0135],
   [136, "OrchestrationRosterAndLaunchNotices", Migration0136],
-  [137, "LiveWindowReadIndexes", Migration0137],
+  [137, "TeamHostFullAccess", Migration0137],
+  [138, "LiveWindowReadIndexes", Migration0138],
 ] as const;
 
 export const migrationManifest = migrationEntries.map(([id, name]) => [id, name] as const);

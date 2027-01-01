@@ -1,7 +1,6 @@
 import { msg } from "gt-i18n";
 import { translatableDetail } from "../errors/translatable.ts";
 import { EnvironmentId } from "@t3tools/contracts";
-import { teamHostProfileForPermissions } from "@t3tools/contracts/teamHostAccess";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Equal from "effect/Equal";
@@ -190,10 +189,12 @@ export class EnvironmentRegistry extends Context.Service<
     ) => Effect.Effect<void>;
     /**
      * Saves a host that a team shares with the signed-in account, one target per address. Succeeds
-     * with `false` and changes nothing when the user has their own access to that environment.
+     * with `false` and changes nothing when the user has their own access to that environment, or
+     * when it is no longer saved with the share that this one `replaces`.
      */
     readonly registerTeamHost: (
       routes: ReadonlyArray<TeamHostConnectionTarget>,
+      options?: { readonly replaces?: TeamHostConnectionTarget },
     ) => Effect.Effect<boolean, Persistence.ConnectionPersistenceError>;
     /** Clears what a shared environment left on this device. The environment itself stays saved. */
     readonly clearTeamHostData: (environmentId: EnvironmentId) => Effect.Effect<void>;
@@ -474,16 +475,23 @@ export const make = Effect.gen(function* () {
         Effect.gen(function* () {
           const entry = (yield* SubscriptionRef.get(entries)).get(prepared.environmentId);
           const target = entry === undefined ? null : teamHostEntryTarget(entry);
-          const authorization = prepared.httpAuthorization;
-          if (entry === undefined || target === null || authorization?._tag !== "TeamHost") return;
-          const profile =
-            teamHostProfileForPermissions(authorization.permissions) ?? target.profile;
+          if (
+            entry === undefined ||
+            target === null ||
+            prepared.target._tag !== "TeamHostConnectionTarget" ||
+            prepared.httpAuthorization?._tag !== "TeamHost"
+          )
+            return;
+          const { profile } = prepared.target;
           if (target.profile === profile && target.label === prepared.label) return;
           const targets = teamHostTargets(entry).map(
             (route) => new TeamHostConnectionTarget({ ...route, label: prepared.label, profile }),
           );
+          if (target.profile !== profile) {
+            yield* clearCacheLocked(prepared.environmentId);
+            yield* pullRequestRoutingPermissions.forget(prepared.environmentId);
+          }
           yield* registrations.registerTeamHost(targets);
-          if (target.profile !== profile) yield* clearCacheLocked(prepared.environmentId);
           yield* publishEntryLocked(teamHostEntry(targets, entry));
         }),
       ).pipe(
@@ -861,6 +869,7 @@ export const make = Effect.gen(function* () {
 
   const registerTeamHost = Effect.fn("EnvironmentRegistry.registerTeamHost")(function* (
     routes: ReadonlyArray<TeamHostConnectionTarget>,
+    options?: { readonly replaces?: TeamHostConnectionTarget },
   ) {
     const next = routes[0];
     if (next === undefined) return false;
@@ -872,6 +881,9 @@ export const make = Effect.gen(function* () {
         const previous = (yield* SubscriptionRef.get(entries)).get(environmentId);
         const known = previous === undefined ? null : teamHostEntryTarget(previous);
         if (previous !== undefined && known === null) return false;
+        const replaces = options?.replaces;
+        if (replaces !== undefined && (known === null || !isSameTeamAccess(known, replaces)))
+          return false;
         const sameAccess = known !== null && isSameTeamAccess(known, next);
         const targets = routes.map(
           (route) =>
@@ -883,12 +895,18 @@ export const make = Effect.gen(function* () {
             }),
         );
         if (previous !== undefined && Equal.equals(teamHostTargets(previous), targets)) return true;
+        const entry = teamHostEntry(targets, previous);
+        if (
+          previous !== undefined &&
+          pullRequestRoutingConnectionKey(previous) !== pullRequestRoutingConnectionKey(entry)
+        )
+          yield* forgetRoutingTrust(environmentId, "register-connection");
         yield* registrations.registerTeamHost(targets);
         yield* Ref.update(persistedEnvironmentIds, (current) =>
           new Set(current).add(environmentId),
         );
         if (!sameAccess) yield* clearCacheLocked(environmentId);
-        yield* installEntryLocked(teamHostEntry(targets, previous));
+        yield* installEntryLocked(entry);
         return true;
       }),
     );
