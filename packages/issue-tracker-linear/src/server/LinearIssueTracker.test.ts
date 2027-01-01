@@ -38,6 +38,7 @@ const issue = (
   title: `Issue ${identifier}`,
   url: `https://linear.app/acme/issue/${identifier}`,
   description: "body",
+  branchName: `theo/${identifier.toLowerCase()}`,
   createdAt: "2026-07-01T00:00:00.000Z",
   updatedAt: "2026-07-02T00:00:00.000Z",
   completedAt: null,
@@ -387,6 +388,7 @@ describe("LinearIssueTracker", () => {
         const saved = { ...target, key: "ENG-7", url: "https://linear.app/othercorp/issue/ENG-7" };
         const own = yield* api.getIssue({ ...saved, url: "https://linear.app/Acme/issue/ENG-7" });
         expect(own.url).toBe("https://linear.app/acme/issue/ENG-7");
+        expect(own.branchName).toBe("theo/eng-7");
         const read = yield* api.getIssue(saved).pipe(Effect.result);
         const write = yield* api.comment({ ...saved, body: "Follow-up" }).pipe(Effect.result);
         expect(requests.some((request) => request.operation === "T3CommentCreate")).toBe(false);

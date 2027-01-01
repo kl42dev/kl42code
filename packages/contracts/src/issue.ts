@@ -239,6 +239,8 @@ export const IssueDetail = Schema.Struct({
   /** The signed-in account, so a comment edit is offered only on the viewer's own remarks. */
   viewer: Schema.NullOr(TrimmedNonEmptyString),
   body: Schema.String,
+  /** The tracker's own branch name for the issue: it links a branch or pull request that uses it. */
+  branchName: Schema.optional(TrimmedNonEmptyString),
   reactions: Schema.optional(Schema.Array(IssueReaction)),
   comments: Schema.Array(IssueComment),
   /** Where older comments carry on; null once the conversation is whole. */
@@ -541,6 +543,17 @@ export const ThreadIssueLink = Schema.Struct({
   title: TrimmedNonEmptyString,
 });
 export type ThreadIssueLink = typeof ThreadIssueLink.Type;
+
+/** An issue a thread starts from. It is read through the thread's own project. */
+export const ThreadLaunchIssue = Schema.Struct({
+  ...ThreadIssueKey.fields,
+  url: TrimmedNonEmptyString,
+  displayKey: TrimmedNonEmptyString,
+  title: TrimmedNonEmptyString,
+  /** Names the new worktree's branch, where the tracker recognizes its own name for it. */
+  branchName: Schema.optional(TrimmedNonEmptyString),
+});
+export type ThreadLaunchIssue = typeof ThreadLaunchIssue.Type;
 
 export function linearIssueWorkspace(url: string | undefined): string | undefined {
   if (!url) return undefined;

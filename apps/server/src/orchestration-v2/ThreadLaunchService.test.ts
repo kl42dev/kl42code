@@ -21,6 +21,7 @@ import {
   EnvironmentId,
   EventId,
   GitCommandError,
+  IssueTrackerKind,
   MessageId,
   ORCHESTRATION_V2_WORKSPACE_PREPARATION_FAILURE_CODE,
   RunId,
@@ -37,6 +38,7 @@ import {
   VcsProcessExitError,
 } from "@t3tools/contracts";
 import * as Cause from "effect/Cause";
+import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as Deferred from "effect/Deferred";
 import * as DateTime from "effect/DateTime";
 import * as Duration from "effect/Duration";
@@ -79,6 +81,7 @@ import {
   layerTaskFoldersWithGit,
   type TaskFoldersTestState,
 } from "../workspace/TaskFolders.testkit.ts";
+import * as ThreadIssueService from "./ThreadIssueService.ts";
 import * as ThreadLaunch from "./ThreadLaunchService.ts";
 import * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
 import * as ThreadManagement from "./ThreadManagementService.ts";
@@ -165,6 +168,7 @@ interface HarnessOptions {
     dispatch: ThreadManagement.ThreadManagementService["Service"]["dispatch"],
   ) => ReturnType<ThreadManagement.ThreadManagementService["Service"]["dispatch"]>;
   readonly isGitRepository?: CheckpointStore.CheckpointStore["Service"]["isGitRepository"];
+  readonly threadIssues?: Layer.Layer<ThreadIssueService.ThreadIssueService>;
 }
 
 function makeHarness(options: HarnessOptions = {}) {
@@ -305,6 +309,12 @@ function makeHarness(options: HarnessOptions = {}) {
         layerLaunchThreads,
         layerReceipts,
         layerOrchestrator,
+        options.threadIssues ??
+          ThreadIssueService.layer.pipe(
+            Layer.provide(
+              Layer.mergeAll(layerOrchestrator, layerDatabase, SecureRandom.layerWebCrypto),
+            ),
+          ),
         IdAllocator.layer,
         options.getLaunchSettings === undefined
           ? Layer.empty
@@ -1401,6 +1411,60 @@ it.effect("renames a temporary branch with a configured prefix when generation s
       harness.renameBranch.mock.calls[0]?.[0]?.oldBranch ?? "",
       /^my-prefix\/[0-9a-f]{8}$/,
     );
+  }).pipe(Effect.provide(harness.layer));
+});
+
+const launchIssue = {
+  tracker: IssueTrackerKind.make("linear"),
+  host: "linear.app",
+  scope: "ENG",
+  key: "ENG-7",
+  url: "https://linear.app/acme/issue/ENG-7/fix-the-parser",
+  displayKey: "ENG-7",
+  title: "Fix the parser",
+  branchName: "dev/eng-7-fix-the-parser",
+};
+
+it.effect("links the launch's issue and names the worktree branch after it", () => {
+  const harness = makeHarness();
+  return Effect.gen(function* () {
+    const launches = yield* ThreadLaunch.ThreadLaunchService;
+    const launched = yield* launches.launch({
+      ...launchInput({
+        command: "issue-launch",
+        thread: "issue-thread",
+        message: "Work on ENG-7",
+        workspace: { type: "worktree", baseRef: "main" },
+      }),
+      initialIssues: [launchIssue],
+    });
+    assert.deepInclude(launched.projection.thread.issues?.[0], {
+      key: "ENG-7",
+      url: launchIssue.url,
+      projectId,
+      source: "manual",
+    });
+    const projection = yield* preparationSettled(launched.threadId);
+    assert.equal(projection.thread.branch, launchIssue.branchName);
+    assert.equal(harness.generateBranchName.mock.calls.length, 0);
+  }).pipe(Effect.provide(harness.layer));
+});
+
+it.effect("keeps the thread and its message when the issue cannot be linked", () => {
+  const harness = makeHarness({
+    threadIssues: Layer.mock(ThreadIssueService.ThreadIssueService)({
+      link: ({ threadId }) =>
+        Effect.fail(new Orchestrator.OrchestratorProjectionError({ threadId })),
+    }),
+  });
+  return Effect.gen(function* () {
+    const launches = yield* ThreadLaunch.ThreadLaunchService;
+    const launched = yield* launches.launch({
+      ...launchInput({ command: "unlinked", thread: "unlinked-thread", message: "Work on ENG-7" }),
+      initialIssues: [launchIssue],
+    });
+    assert.equal(launched.projection.messages[0]?.text, "Work on ENG-7");
+    assert.equal(launched.projection.runs.length, 1);
   }).pipe(Effect.provide(harness.layer));
 });
 

@@ -330,6 +330,7 @@ export const make = Effect.gen(function* () {
       issues: true,
       linkedThreadRefreshes: true,
       issueLinkedThreads: true,
+      threadLaunchIssues: true,
       issueTrackerAccounts: true,
       sideChats: true,
       messageInteractionMode: true,

@@ -1,4 +1,5 @@
 import {
+  IssueTrackerKind,
   ChatAttachmentId,
   CheckpointId,
   CheckpointRef,
@@ -92,6 +93,7 @@ const makeSupervisor = Effect.fn("TestEnvironmentCommands.makeSupervisor")(funct
   readonly projection?: OrchestrationV2ThreadProjection;
   readonly projectionRequests?: ThreadId[];
   readonly advertiseThreadStop?: boolean;
+  readonly advertiseThreadLaunchIssues?: boolean;
   readonly advertiseMessageInteractionMode?: boolean;
   readonly guardedStops?: DispatchGuardedRemoteComposerStopInput[];
 }) {
@@ -150,6 +152,7 @@ const makeSupervisor = Effect.fn("TestEnvironmentCommands.makeSupervisor")(funct
         capabilities: {
           repositoryIdentity: true,
           ...(input.advertiseThreadStop === true ? { threadStop: true } : {}),
+          ...(input.advertiseThreadLaunchIssues === true ? { threadLaunchIssues: true } : {}),
           ...(input.advertiseMessageInteractionMode === false
             ? {}
             : { messageInteractionMode: true }),
@@ -405,6 +408,71 @@ describe("V2 environment commands", () => {
           branch: "feature",
         },
       });
+    }).pipe(Effect.provide(layerTestRandom)),
+  );
+
+  it.effect("links the launch's issues itself only where the server does not", () =>
+    Effect.gen(function* () {
+      const issue = {
+        tracker: IssueTrackerKind.make("linear"),
+        host: "linear.app",
+        scope: "ENG",
+        key: "ENG-7",
+        url: "https://linear.app/acme/issue/ENG-7",
+        displayKey: "ENG-7",
+        title: "Fix the parser",
+      };
+      for (const advertiseThreadLaunchIssues of [true, false]) {
+        const commands: OrchestrationV2Command[] = [];
+        const launches: OrchestrationV2ThreadLaunchInput[] = [];
+        const supervisor = yield* makeSupervisor({
+          commands,
+          projects: [],
+          launches,
+          advertiseThreadLaunchIssues,
+        });
+        yield* startThreadTurn({
+          commandId: CommandId.make("launch-from-issue"),
+          threadId: v2ThreadId,
+          message: {
+            messageId: MessageId.make("message-from-issue"),
+            role: "user",
+            text: "Work on ENG-7",
+            attachments: [],
+          },
+          runtimeMode: "full-access",
+          interactionMode: "default",
+          bootstrap: {
+            createThread: {
+              projectId: ProjectId.make("project-1"),
+              title: "Thread",
+              modelSelection: v2Projection.thread.modelSelection,
+              runtimeMode: "full-access",
+              interactionMode: "default",
+              branch: null,
+              worktreePath: null,
+              createdAt: "2026-06-20T00:00:00.000Z",
+              initialIssues: [{ ...issue, branchName: "theo/eng-7" }],
+            },
+          },
+        }).pipe(Effect.provideService(EnvironmentSupervisor.EnvironmentSupervisor, supervisor));
+
+        expect(launches[0]?.initialIssues).toEqual([{ ...issue, branchName: "theo/eng-7" }]);
+        expect(commands).toEqual(
+          advertiseThreadLaunchIssues
+            ? []
+            : [
+                {
+                  ...issue,
+                  type: "thread.issue.link",
+                  commandId: expect.any(String),
+                  threadId: v2ThreadId,
+                  projectId: "project-1",
+                  source: "manual",
+                },
+              ],
+        );
+      }
     }).pipe(Effect.provide(layerTestRandom)),
   );
 

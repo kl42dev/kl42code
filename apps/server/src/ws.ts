@@ -2471,6 +2471,9 @@ export const layerWsRpc = (
                           runtimeMode: input.runtimeMode,
                           interactionMode: input.interactionMode,
                           workspaceStrategy: input.workspaceStrategy,
+                          ...(input.initialIssues === undefined
+                            ? {}
+                            : { initialIssues: input.initialIssues }),
                           ...(input.initialMessage === undefined
                             ? {}
                             : {

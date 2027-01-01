@@ -28,6 +28,7 @@ import {
   type RuntimeMode,
   type RuntimeRequestId,
   type ThreadId,
+  type ThreadLaunchIssue,
   type EnvironmentId,
   type ScopedThreadRef,
   type DispatchGuardedRemoteComposerStopInput,
@@ -213,6 +214,7 @@ interface StartThreadBootstrap {
     readonly branch: string | null;
     readonly worktreePath: string | null;
     readonly createdAt: string;
+    readonly initialIssues?: ReadonlyArray<ThreadLaunchIssue>;
   };
   readonly prepareWorktree?: {
     readonly requireWorktree?: boolean;
@@ -889,6 +891,19 @@ export const setThreadActivePrompts = Effect.fn("EnvironmentCommands.setThreadAc
 // it when manualContinuationOfRunId is set.
 const MANUAL_CONTINUATION_FALLBACK_TEXT = "Continue where you left off.";
 
+/** Servers without `threadLaunchIssues` drop a launch's issues, so each is linked by a command. */
+const linkIssuesOnOlderServer = Effect.fn("EnvironmentCommands.linkIssuesOnOlderServer")(function* (
+  threadId: ThreadId,
+  projectId: ProjectId,
+  issues: ReadonlyArray<ThreadLaunchIssue>,
+) {
+  const config = yield* getInitialServerConfig();
+  if (config.environment.capabilities.threadLaunchIssues === true) return;
+  for (const { branchName: _, ...issue } of issues) {
+    yield* linkThreadIssue({ ...issue, threadId, projectId, source: "manual" });
+  }
+});
+
 export const startThreadTurn = Effect.fn("EnvironmentCommands.startThreadTurn")(function* (
   input: StartThreadTurnInput,
 ) {
@@ -961,6 +976,7 @@ export const startThreadTurn = Effect.fn("EnvironmentCommands.startThreadTurn")(
       runtimeMode: input.runtimeMode,
       interactionMode: input.interactionMode,
       workspaceStrategy,
+      ...(bootstrap?.initialIssues === undefined ? {} : { initialIssues: bootstrap.initialIssues }),
       initialMessage: {
         messageId: input.message.messageId,
         text: input.message.text,
@@ -968,7 +984,16 @@ export const startThreadTurn = Effect.fn("EnvironmentCommands.startThreadTurn")(
         attachments,
       },
     });
-    return yield* resend ? resendAfterSocketLoss(launch) : launch;
+    const launched = yield* resend ? resendAfterSocketLoss(launch) : launch;
+    if (bootstrap?.initialIssues?.length) {
+      // The thread has started either way; its prompt still carries the issue's URL.
+      yield* linkIssuesOnOlderServer(
+        input.threadId,
+        bootstrap.projectId,
+        bootstrap.initialIssues,
+      ).pipe(Effect.ignore);
+    }
+    return launched;
   }
 
   const requestedMode = input.dispatchMode ?? "auto";
