@@ -45,10 +45,10 @@ const refuse = (reason: FactoryIntakeFileRefusal["reason"]) =>
 export const APPLICATION_ID = 0x54334649; // T3FI
 export const CONTROL_VERSION = 2;
 
-// Receipts, Stops, owner adoptions, resolutions and releases share one per-instance sequence.
-// A Stop is immutable intent; whether it is resolved or released is read from the later rows.
-// The instance holds while last_generation > released_generation. Claims, readiness,
-// accounting and the interrupted runs a resolution commits to consume no sequence.
+// Receipts, Stops, owner adoptions, resolutions, open observations and releases share one
+// per-instance sequence. A Stop is immutable, with a later resolution or release.
+// The instance holds while last_generation > released_generation. Claims, readiness and
+// accounting consume no sequence. Each interrupted run names the sequence of its pass.
 export const V2_SCHEMA = `
 CREATE TABLE factory_intake_meta (
   singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
@@ -115,6 +115,16 @@ CREATE TABLE factory_intake_resolution (
   FOREIGN KEY (instance_id, stop_id) REFERENCES factory_intake_stop(instance_id, stop_id),
   FOREIGN KEY (instance_id, owner_ordinal) REFERENCES factory_intake_owner(instance_id, ordinal)
 ) STRICT;
+CREATE TABLE factory_intake_observation (
+  instance_id TEXT NOT NULL,
+  owner_ordinal INTEGER NOT NULL,
+  observation_id TEXT NOT NULL CHECK (length(observation_id) > 0),
+  runs_digest TEXT NOT NULL CHECK (length(runs_digest) = 64),
+  sequence INTEGER NOT NULL CHECK (sequence > 0),
+  PRIMARY KEY (instance_id, owner_ordinal, observation_id),
+  UNIQUE (instance_id, sequence),
+  FOREIGN KEY (instance_id, owner_ordinal) REFERENCES factory_intake_owner(instance_id, ordinal)
+) STRICT;
 CREATE TABLE factory_intake_release (
   instance_id TEXT NOT NULL,
   release_id TEXT NOT NULL,
@@ -151,8 +161,7 @@ CREATE TABLE factory_intake_run_store (
   instance_id TEXT NOT NULL,
   storage_id TEXT NOT NULL CHECK (length(storage_id) > 0),
   sequence INTEGER NOT NULL,
-  PRIMARY KEY (instance_id, storage_id),
-  FOREIGN KEY (instance_id, sequence) REFERENCES factory_intake_resolution(instance_id, sequence)
+  PRIMARY KEY (instance_id, storage_id)
 ) STRICT;
 CREATE TABLE factory_intake_run (
   instance_id TEXT NOT NULL,
@@ -182,7 +191,6 @@ CREATE TABLE factory_intake_run_sighting (
   task_id INTEGER NOT NULL,
   first_entry INTEGER NOT NULL,
   PRIMARY KEY (instance_id, sequence, storage_id, conversation_id, task_id, first_entry),
-  FOREIGN KEY (instance_id, sequence) REFERENCES factory_intake_resolution(instance_id, sequence),
   FOREIGN KEY (instance_id, storage_id, conversation_id, task_id, first_entry)
     REFERENCES factory_intake_run(instance_id, storage_id, conversation_id, task_id, first_entry)
 ) STRICT;
@@ -446,14 +454,15 @@ export type ControlContinuity =
   | { readonly outcome: "exhausted"; readonly checked: ControlMark | null };
 
 // Each table's sequenced facts, without receipt bodies or envelopes, padded to one width. The
-// merge walks the five (instance_id, sequence) indexes in order; a claim is probed per receipt.
-// A resolution contributes its interrupted-run digest, never the run rows behind it.
+// merge walks the six (instance_id, sequence) indexes in order; a claim is probed per receipt.
+// A resolution or an open observation contributes its interrupted-run digest, never the run rows.
 const HISTORY_SQL = `${Object.entries({
   receipt:
     "receipt_id environment_id source_namespace request_id fingerprint release_eligible held_by_generation",
   stop: "stop_id generation actor_kind actor_id",
   owner: "ordinal epoch",
   resolution: "stop_id owner_ordinal evidence_json runs_digest",
+  observation: "observation_id owner_ordinal runs_digest",
   release: "release_id stop_id generation owner_ordinal release_key authority_json",
 })
   .map(([kind, facts]) => {
@@ -560,7 +569,15 @@ export function controlProof(db: NodeSqlite.DatabaseSync, storeIncarnation: stri
     if (row === undefined) {
       // A missing summary is a fresh instance only while nothing else names it.
       const named = get(
-        `SELECT 1 WHERE ${["receipt", "stop", "owner", "resolution", "release", "readiness"]
+        `SELECT 1 WHERE ${[
+          "receipt",
+          "stop",
+          "owner",
+          "resolution",
+          "observation",
+          "release",
+          "readiness",
+        ]
           .map((table) => `EXISTS (SELECT 1 FROM factory_intake_${table} WHERE instance_id = ?1)`)
           .join(" OR ")}`,
         instanceId,
@@ -1337,7 +1354,8 @@ const alone = (table: string) =>
   `NOT EXISTS (SELECT 1 FROM factory_intake_${table} WHERE instance_id = ?1 AND sequence = ?2)`;
 const SAVED_POSITION = `SELECT last_sequence, ${latestBefore("stop")} AS stop, ${latestBefore("release")} AS released
   FROM factory_intake_instance WHERE instance_id = ?1
-    AND ${alone("stop")} AND ${alone("owner")} AND ${alone("resolution")} AND ${alone("release")}`;
+    AND ${alone("stop")} AND ${alone("owner")} AND ${alone("resolution")} AND ${alone("observation")}
+    AND ${alone("release")}`;
 export const identityOf = (row: Row, saved: string) =>
   sha256([saved, ...IDENTIFIED.map((c) => row[c])]);
 export const sealOf = (row: Row) =>

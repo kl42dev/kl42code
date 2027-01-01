@@ -64,6 +64,7 @@ import {
   insertInterruptedRuns,
   interruptedHistory,
   interruptedReportOf,
+  isObservationId,
 } from "./FactoryInterruptedRuns.ts";
 import type { FactoryRunIdentities } from "./FactoryRunIdentity.ts";
 
@@ -142,9 +143,28 @@ export type FactoryResolveResult =
   | { readonly outcome: "conflict" }
   | FactoryInterruptedRefusal;
 
+/** One open observation of interrupted runs: the owner's own ID for it and its history position. */
+export interface FactoryObservation {
+  readonly instanceId: string;
+  readonly ownerOrdinal: number;
+  readonly observationId: string;
+  readonly sequence: number;
+}
+
 /**
- * Every interrupted run the instance's resolutions recorded, and each store they covered. Evidence
- * only: an absent run was not released, and a recorded one authorizes nothing.
+ * `replayed` answers with the original observation: it verifies nothing anew and grants nothing.
+ * No outcome grants execution, readiness, settlement or release.
+ */
+export type FactoryObserveResult =
+  | { readonly outcome: "recorded" | "replayed"; readonly observation: FactoryObservation }
+  | { readonly outcome: "held"; readonly holdGeneration: number }
+  | { readonly outcome: "stale"; readonly reason: "owner" }
+  | { readonly outcome: "conflict" }
+  | FactoryInterruptedRefusal;
+
+/**
+ * Every interrupted run the instance's resolutions and open observations recorded, and each store
+ * they covered. Evidence only: an absent run was not released, and a recorded one authorizes nothing.
  */
 export type FactoryInterruptedRecord =
   | {
@@ -919,6 +939,7 @@ export const open = Effect.fn("FactoryIntakeStore.open")(function* (dbPath: stri
         owner,
         control,
         groups,
+        replay: recorded !== undefined,
       });
       if (checked.outcome !== "checked") return checked;
       const { plan } = checked;
@@ -939,6 +960,65 @@ export const open = Effect.fn("FactoryIntakeStore.open")(function* (dbPath: stri
         ) as Row;
       insertInterruptedRuns(db, instanceId, sequence, plan);
       return { outcome: "resolved", resolution: resolutionOf(row, evidence.generation) };
+    });
+
+  /**
+   * Records the exact current owner's complete observation of interrupted runs while no Stop holds
+   * the instance, under the owner's own ID for it. A stale owner, then a held instance, answers
+   * before the report is read. The same ID replays only its verified membership; the report is
+   * checked against the current history first, so a store known since then refuses the replay.
+   */
+  const recordInterrupted = (
+    instanceId: string,
+    input: FactoryOwnerProof,
+    observationId: string,
+    report: FactoryInterruptedReport,
+  ) =>
+    transaction("recordInterrupted", (): FactoryObserveResult => {
+      const owner = decodeOwner(input);
+      requireIdentity(instanceId, owner.storeIncarnation, owner.instanceId, owner.epoch);
+      if (!isObservationId(observationId)) throw new Error("Invalid Factory observation ID");
+      const control = controlOf(instanceId);
+      if (!isOwner(owner, instanceId, control)) return { outcome: "stale", reason: "owner" };
+      const hold = holdOf(control);
+      if (hold !== null) return { outcome: "held", holdGeneration: hold };
+      const groups = interruptedReportOf(report);
+      if (!Array.isArray(groups)) return groups as FactoryInterruptedRefusal;
+      const recorded = db
+        .prepare(
+          "SELECT * FROM factory_intake_observation WHERE instance_id = ? AND owner_ordinal = ? AND observation_id = ?",
+        )
+        .get(instanceId, owner.ordinal, observationId);
+      const checked = checkInterruptedReport({
+        db,
+        path,
+        file,
+        instanceId,
+        owner,
+        control,
+        groups,
+        replay: recorded !== undefined,
+      });
+      if (checked.outcome !== "checked") return checked;
+      const { plan } = checked;
+      const observation = (sequence: number) => ({
+        outcome: recorded === undefined ? ("recorded" as const) : ("replayed" as const),
+        observation: { instanceId, ownerOrdinal: owner.ordinal, observationId, sequence },
+      });
+      if (recorded !== undefined)
+        return recorded.runs_digest === plan.digest
+          ? observation(Number(recorded.sequence))
+          : { outcome: "conflict" };
+      const sequence = nextSequence(instanceId);
+      db.prepare("INSERT INTO factory_intake_observation VALUES (?, ?, ?, ?, ?)").run(
+        instanceId,
+        owner.ordinal,
+        observationId,
+        plan.digest,
+        sequence,
+      );
+      insertInterruptedRuns(db, instanceId, sequence, plan);
+      return observation(sequence);
     });
 
   /** The recorded interrupted runs, rebuilt and checked from T3's rows alone; no native read. */
@@ -1453,6 +1533,7 @@ export const open = Effect.fn("FactoryIntakeStore.open")(function* (dbPath: stri
     stop,
     adoptOwner,
     resolveStop,
+    recordInterrupted,
     resume,
     inspect,
     interruptedRuns,

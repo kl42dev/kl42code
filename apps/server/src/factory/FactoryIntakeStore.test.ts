@@ -780,6 +780,8 @@ it.effect("refuses other SQLite files without changing their schema or journal m
          ALTER TABLE factory_intake_resolution DROP COLUMN runs_digest`,
         "incomplete",
       ],
+      // The previous private v2 shape, which kept interrupted runs only under a Stop resolution.
+      ["DROP TABLE factory_intake_observation", "incomplete"],
       ["CREATE TABLE factory_intake_extra (id INTEGER PRIMARY KEY)", "incomplete"],
       [
         "CREATE TRIGGER factory_intake_extra AFTER INSERT ON factory_intake_stop BEGIN SELECT 1; END",
@@ -835,6 +837,7 @@ it.effect("refuses every operation on an established handle once the file under 
       ],
       ["table", sql("CREATE TABLE factory_intake_extra (id INTEGER PRIMARY KEY)"), "incomplete"],
       ["readiness", sql("DROP TABLE factory_intake_readiness"), "incomplete"],
+      ["observations", sql("DROP TABLE factory_intake_observation"), "incomplete"],
       [
         "trigger",
         sql(
@@ -880,6 +883,8 @@ it.effect("refuses every operation on an established handle once the file under 
               authority: human,
             }),
             store.adoptOwner(i, { epoch: "epoch-2", expectedOrdinal: 1 }),
+            store.recordInterrupted(i, adopted.owner, "boot-1", []),
+            store.interruptedRuns(i),
             store.inspect(i),
             store.replay(envelope()),
             store.stagedReferences(),
@@ -5599,6 +5604,7 @@ it.effect("upgrades an authentic v1 copy into a new v2 file and refuses anything
       ),
       [],
     );
+    assert.deepStrictEqual(readRows(target, "SELECT * FROM factory_intake_observation"), []);
 
     yield* Effect.scoped(
       Effect.gen(function* () {

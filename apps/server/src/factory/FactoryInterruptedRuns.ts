@@ -1,4 +1,4 @@
-// @effect-diagnostics nodeBuiltinImport:off - Runs inside the intake store's synchronous resolveStop transaction on its own handle.
+// @effect-diagnostics nodeBuiltinImport:off - Runs inside the intake store's synchronous resolveStop and recordInterrupted transactions on its own handle.
 import * as NodeCrypto from "node:crypto";
 import type * as NodeSqlite from "node:sqlite";
 
@@ -69,7 +69,7 @@ export type FactoryInterruptedRefusal =
       readonly key: FactoryRunKey;
     };
 
-/** What a resolution records: its membership and coverage, and the rows it adds. */
+/** What a pass records, a resolution or an open observation: membership, coverage and new rows. */
 export interface FactoryInterruptedPlan {
   readonly digest: string;
   readonly stores: ReadonlyArray<string>;
@@ -80,8 +80,35 @@ export interface FactoryInterruptedPlan {
 export interface FactoryInterruptedHistory {
   readonly remainingRows: number;
   readonly identities: FactoryRunIdentities | null;
-  /** Each known store and the sequence of the resolution that first covered it. */
+  /** Each known store and the sequence of the pass that first covered it. */
   readonly stores: ReadonlyMap<string, number>;
+}
+
+/** A caller's ID for one open observation: the rules of a store ID, so SQLite keeps its bytes. */
+export const isObservationId = (value: unknown): value is string =>
+  isText(value) && value.length <= LIMITS.identity && !value.startsWith("\0");
+
+// An open observation lies after its owner's adoption and before the next, alone at its position,
+// within the summary, with every Stop before it released. One indexed lookup per observation.
+const OBSERVATION_POSITION = `SELECT i.last_sequence,
+    (SELECT generation FROM factory_intake_stop WHERE instance_id = ?1 AND sequence < ?2
+      ORDER BY sequence DESC LIMIT 1) AS stop,
+    (SELECT generation FROM factory_intake_release WHERE instance_id = ?1 AND sequence < ?2
+      ORDER BY sequence DESC LIMIT 1) AS released,
+    (SELECT sequence FROM factory_intake_owner WHERE instance_id = ?1 AND ordinal = ?3) AS adopted,
+    (SELECT sequence FROM factory_intake_owner WHERE instance_id = ?1 AND ordinal = ?3 + 1) AS next
+  FROM factory_intake_instance i WHERE i.instance_id = ?1
+    AND NOT EXISTS (SELECT 1 FROM factory_intake_receipt WHERE instance_id = ?1 AND sequence = ?2)
+    AND NOT EXISTS (SELECT 1 FROM factory_intake_stop WHERE instance_id = ?1 AND sequence = ?2)
+    AND NOT EXISTS (SELECT 1 FROM factory_intake_owner WHERE instance_id = ?1 AND sequence = ?2)
+    AND NOT EXISTS (SELECT 1 FROM factory_intake_release WHERE instance_id = ?1 AND sequence = ?2)`;
+
+interface Pass {
+  readonly ordinal: number;
+  readonly digest: string;
+  /** The Stop generation at the pass: the held one it resolved, or the released one when open. */
+  readonly generation: number;
+  readonly held: boolean;
 }
 
 const Group = Schema.Struct({
@@ -168,9 +195,9 @@ export function interruptedReportOf(
 
 /**
  * Rebuilds an instance's recorded runs from its rows, inside the caller's transaction. Every core
- * decodes to its exact stored text, every receipt it interrupted is owned by it alone, and every
- * resolution's digest equals its sightings and coverage; anything else throws. `limit` when the
- * history is larger than the private row budget.
+ * decodes to its exact stored text, every receipt it interrupted is owned by it alone, every pass
+ * (a resolution or an open observation) has its own position and a digest equal to its sightings
+ * and coverage; anything else throws. `limit` when the history is larger than the row budget.
  */
 export function interruptedHistory(
   db: NodeSqlite.DatabaseSync,
@@ -190,8 +217,14 @@ export function interruptedHistory(
        JOIN factory_intake_stop s ON s.instance_id = r.instance_id AND s.stop_id = r.stop_id
       WHERE r.instance_id = ? ORDER BY r.sequence`,
   );
-  const storeRows =
+  const observations =
     resolutions &&
+    bounded(
+      `SELECT sequence, owner_ordinal, observation_id, runs_digest FROM factory_intake_observation
+        WHERE instance_id = ? ORDER BY sequence`,
+    );
+  const storeRows =
+    observations &&
     bounded(
       "SELECT storage_id, sequence FROM factory_intake_run_store WHERE instance_id = ? ORDER BY sequence",
     );
@@ -204,25 +237,46 @@ export function interruptedHistory(
   const sightingRows =
     runRows &&
     bounded("SELECT * FROM factory_intake_run_sighting WHERE instance_id = ? ORDER BY sequence");
-  if (!resolutions || !storeRows || !runRows || !sightingRows) return "limit";
+  if (!resolutions || !observations || !storeRows || !runRows || !sightingRows) return "limit";
 
-  const resolutionAt = new Map<number, Row>();
-  for (const row of resolutions) {
-    const { sequence, owner_ordinal: ordinal, runs_digest: digest, generation } = row;
+  const passAt = new Map<number, Pass>();
+  const isDigest = (digest: unknown): digest is string =>
+    typeof digest === "string" && /^[0-9a-f]{64}$/.test(digest);
+  for (const { sequence, owner_ordinal: ordinal, runs_digest: digest, generation } of resolutions) {
+    if (!isCount(sequence) || !isCount(ordinal) || !isCount(generation) || !isDigest(digest))
+      throw inconsistent();
+    passAt.set(sequence, { ordinal, digest, generation, held: true });
+  }
+  const position = db.prepare(OBSERVATION_POSITION);
+  for (const row of observations) {
+    const { sequence, owner_ordinal: ordinal, observation_id: id, runs_digest: digest } = row;
     if (
       !isCount(sequence) ||
       !isCount(ordinal) ||
-      !isCount(generation) ||
-      typeof digest !== "string" ||
-      !/^[0-9a-f]{64}$/.test(digest)
+      ordinal < 1 ||
+      !isObservationId(id) ||
+      !isDigest(digest) ||
+      passAt.has(sequence)
     )
       throw inconsistent();
-    resolutionAt.set(sequence, row);
+    const at = position.get(instanceId, sequence, ordinal);
+    const stop = at?.stop ?? 0;
+    if (
+      at === undefined ||
+      !isCount(at.last_sequence) ||
+      sequence > at.last_sequence ||
+      !isCount(at.adopted) ||
+      at.adopted >= sequence ||
+      (at.next !== null && !(isCount(at.next) && at.next > sequence)) ||
+      !isCount(stop) ||
+      stop !== (at.released ?? 0)
+    )
+      throw inconsistent();
+    passAt.set(sequence, { ordinal, digest, generation: stop, held: false });
   }
   const stores = new Map<string, number>();
   for (const { storage_id: storageId, sequence } of storeRows) {
-    if (!isText(storageId) || !isCount(sequence) || !resolutionAt.has(sequence))
-      throw inconsistent();
+    if (!isText(storageId) || !isCount(sequence) || !passAt.has(sequence)) throw inconsistent();
     stores.set(storageId, sequence);
   }
   const runs = new Map<string, { key: FactoryRunKey; core: FactoryRunCore; seen: Array<number> }>();
@@ -279,7 +333,7 @@ export function interruptedHistory(
     const covered = run === undefined ? undefined : stores.get(run.key.storageId);
     if (
       !isCount(sequence) ||
-      !resolutionAt.has(sequence) ||
+      !passAt.has(sequence) ||
       run === undefined ||
       covered === undefined ||
       covered > sequence
@@ -290,35 +344,38 @@ export function interruptedHistory(
     if (member === undefined) members.set(sequence, [run]);
     else member.push(run);
   }
-  for (const [sequence, row] of resolutionAt) {
+  for (const [sequence, pass] of passAt) {
     const coverage = [...stores].filter(([, first]) => first <= sequence).map(([id]) => id);
-    if (runsDigestOf(coverage, members.get(sequence) ?? []) !== row.runs_digest)
-      throw inconsistent();
+    if (runsDigestOf(coverage, members.get(sequence) ?? []) !== pass.digest) throw inconsistent();
   }
-  const latest = resolutions.at(-1);
+  let last = 0;
+  for (const sequence of passAt.keys()) last = Math.max(last, sequence);
+  const latest = passAt.get(last);
   if (latest === undefined) {
     if (stores.size > 0 || runs.size > 0) throw inconsistent();
     return { identities: null, stores, remainingRows: budget };
   }
   const recorded: Array<FactoryRecordedRun> = [];
   for (const { key, core, seen } of runs.values()) {
-    const last = seen.at(-1);
-    if (last === undefined) throw inconsistent();
-    recorded.push({ key, core, heldGeneration: Number(resolutionAt.get(last)?.generation) });
+    if (seen.length === 0) throw inconsistent();
+    // An open sighting never sets a held generation; the latest held one stays.
+    const held = seen.findLast((sequence) => passAt.get(sequence)?.held);
+    const heldGeneration = held === undefined ? null : (passAt.get(held)?.generation ?? null);
+    recorded.push({ key, core, heldGeneration });
   }
   const released = db
     .prepare(
       "SELECT generation FROM factory_intake_release WHERE instance_id = ? AND sequence < ? ORDER BY sequence DESC LIMIT 1",
     )
-    .get(instanceId, Number(latest.sequence));
+    .get(instanceId, last);
   return {
     identities: {
       storeIncarnation,
       instanceId,
       observed: {
-        generation: Number(latest.generation),
+        generation: latest.generation,
         releasedGeneration: released === undefined ? 0 : Number(released.generation),
-        ordinal: Number(latest.owner_ordinal),
+        ordinal: latest.ordinal,
       },
       runs: recorded.toSorted((left, right) => byKey(left.key, right.key)),
     },
@@ -334,9 +391,11 @@ export interface FactoryInterruptedRequest {
   readonly instanceId: string;
   /** The exact current owner, already proven in this transaction. */
   readonly owner: typeof OwnerProof.Type;
-  /** The control read in this transaction, under the held Stop being resolved. */
+  /** The control read in this transaction: the held Stop being resolved, or open. */
   readonly control: Control;
   readonly groups: FactoryInterruptedReport;
+  /** The pass is already recorded: its exact retry adds no row, so it is not charged. */
+  readonly replay: boolean;
 }
 
 /**
@@ -348,7 +407,7 @@ export function checkInterruptedReport(
 ):
   | { readonly outcome: "checked"; readonly plan: FactoryInterruptedPlan }
   | FactoryInterruptedRefusal {
-  const { db, path, file, instanceId, owner, control, groups } = request;
+  const { db, path, file, instanceId, owner, control, groups, replay } = request;
   const { storeIncarnation } = file;
   const history = interruptedHistory(db, storeIncarnation, instanceId);
   if (history === "limit") return unproven("limit");
@@ -426,8 +485,8 @@ export function checkInterruptedReport(
   const members = seen.map((key) => cores.get(keyOf(key)) ?? assertNever());
   const stores = [...reported].filter((storageId) => !history.stores.has(storageId));
   const runs = members.filter(({ key }) => fresh.has(keyOf(key)));
-  // A replay adds no rows. A new resolution and all its evidence must fit the next read.
-  if (!control.resolved) {
+  // A replay adds no rows. A new pass and all its evidence must fit the next read.
+  if (!replay) {
     let rows = 1 + stores.length + runs.length + seen.length;
     for (const { core } of runs)
       for (const input of core.interrupted) if (input.kind === "receipt") rows++;
@@ -450,7 +509,7 @@ const assertNever = (): never => {
   throw new Error("A compared Factory run is missing from its identities");
 };
 
-/** Writes a checked plan under the resolution row at `sequence`; insert-only, in its transaction. */
+/** Writes a checked plan under the pass row at `sequence`; insert-only, in its transaction. */
 export function insertInterruptedRuns(
   db: NodeSqlite.DatabaseSync,
   instanceId: string,
