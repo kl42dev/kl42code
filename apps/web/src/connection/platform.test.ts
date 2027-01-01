@@ -8,12 +8,16 @@ import {
 } from "@t3tools/contracts";
 import { describe, expect, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
+import * as Deferred from "effect/Deferred";
+import * as Stream from "effect/Stream";
+import * as Option from "effect/Option";
 import * as Fiber from "effect/Fiber";
 import { afterEach, vi } from "vite-plus/test";
 import { ClientCapabilities } from "@t3tools/client-runtime/platform";
 import {
   ConnectionBlockedError,
   ConnectionTransientError,
+  Wakeups,
 } from "@t3tools/client-runtime/connection";
 
 import {
@@ -122,6 +126,28 @@ function makeBridge(
     },
   } as unknown as DesktopBridge;
 }
+
+it.effect("forwards system resume even while the desktop window stays visible", () =>
+  Effect.gen(function* () {
+    const installed = yield* Deferred.make<() => void>();
+    const onSystemResume = (listener: () => void) => {
+      Deferred.doneUnsafe(installed, Effect.succeed(listener));
+      return () => {};
+    };
+    vi.stubGlobal("document", Object.assign(new EventTarget(), { visibilityState: "visible" }));
+    vi.stubGlobal(
+      "window",
+      Object.assign(new EventTarget(), { desktopBridge: { ...makeBridge([]), onSystemResume } }),
+    );
+    const wake = yield* Wakeups.ConnectionWakeups.pipe(
+      Effect.flatMap(({ changes }) => Stream.runHead(changes)),
+      Effect.provide(layer),
+      Effect.forkChild,
+    );
+    (yield* Deferred.await(installed))();
+    expect(yield* Fiber.join(wake)).toEqual(Option.some("application-active-long"));
+  }),
+);
 
 describe("desktop SSH pairing", () => {
   it.effect("does not consume the credential when adding a route to a different machine", () =>
