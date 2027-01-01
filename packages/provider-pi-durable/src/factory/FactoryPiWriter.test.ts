@@ -2230,6 +2230,7 @@ it("derives a sequence-ordered fact for every catalog delivery from the same pas
   expect(world.runtime.calls()).toBe(3);
 
   // A catalog replaced during the native read refuses after the await, as `compareNative` does.
+  await world.adopt(2);
   const copy = NodeFS.readFileSync(world.path("catalog.sqlite"));
   const replacing = world.catalog(
     {
