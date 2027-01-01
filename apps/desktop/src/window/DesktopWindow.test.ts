@@ -45,10 +45,11 @@ import * as DesktopClientSettings from "../settings/DesktopClientSettings.ts";
 import * as ElectronApp from "../electron/ElectronApp.ts";
 import * as DesktopRendererHistory from "../telemetry/DesktopRendererHistory.ts";
 import * as ElectronMenu from "../electron/ElectronMenu.ts";
+import * as ElectronPowerMonitor from "../electron/ElectronPowerMonitor.ts";
 import * as ElectronShell from "../electron/ElectronShell.ts";
 import * as ElectronTheme from "../electron/ElectronTheme.ts";
 import * as ElectronWindow from "../electron/ElectronWindow.ts";
-import { SNAP_SHOT_EVENT_CHANNEL } from "../ipc/channels.ts";
+import { SNAP_SHOT_EVENT_CHANNEL, SYSTEM_RESUME_CHANNEL } from "../ipc/channels.ts";
 import * as DesktopServerExposure from "../backend/DesktopServerExposure.ts";
 import * as DesktopWindow from "./DesktopWindow.ts";
 import {
@@ -246,6 +247,7 @@ function layerTest(input: {
   readonly onCopyText?: (text: string) => Effect.Effect<void>;
   readonly onPopupTemplate?: (input: ElectronMenu.ElectronMenuTemplateInput) => Effect.Effect<void>;
   readonly previewZoomReapplies?: number[];
+  readonly onPowerEvent?: ElectronPowerMonitor.ElectronPowerMonitor["Service"]["onSimpleEvent"];
   readonly onReveal?: (window: Electron.BrowserWindow) => void;
   readonly focusedWindow?: Electron.BrowserWindow;
   readonly fallbackWindow?: Electron.BrowserWindow;
@@ -346,6 +348,9 @@ function layerTest(input: {
         layerDesktopServerExposure,
         DesktopState.layer,
         layerElectronApp,
+        Layer.mock(ElectronPowerMonitor.ElectronPowerMonitor)({
+          onSimpleEvent: input.onPowerEvent ?? (() => Effect.void),
+        }),
         Layer.succeed(ElectronMenu.ElectronMenu, {
           setApplicationMenu: () => Effect.void,
           showContextMenu: () => Effect.succeedNone,
@@ -468,6 +473,9 @@ const makeSplashScenario = (createOutcomes: readonly (Electron.BrowserWindow | n
           layerDesktopServerExposure,
           DesktopState.layer,
           layerElectronApp,
+          Layer.mock(ElectronPowerMonitor.ElectronPowerMonitor)({
+            onSimpleEvent: () => Effect.void,
+          }),
           layerElectronMenu,
           Layer.succeed(ElectronShell.ElectronShell, {
             openExternal: () => Effect.succeed(true),
@@ -1690,6 +1698,33 @@ describe("DesktopWindow", () => {
           assert.equal(Option.getOrThrow(registeredMain), main.window);
         }).pipe(Effect.provide(scenario.layer));
       }),
+  );
+
+  it.effect("forwards a system resume without revealing the main window", () =>
+    Effect.gen(function* () {
+      const main = makeFakeBrowserWindow();
+      const resume = yield* Deferred.make<() => void>();
+      const sent = yield* Deferred.make<void>();
+      const onReveal = vi.fn();
+      main.send.mockImplementation(() => {
+        Deferred.doneUnsafe(sent, Effect.void);
+      });
+      const layer = layerTest({
+        window: main.window,
+        createCount: yield* Ref.make(0),
+        mainWindow: yield* Ref.make(Option.some(main.window)),
+        onReveal,
+        onPowerEvent: (event, listener) =>
+          event === "resume" ? Deferred.succeed(resume, listener).pipe(Effect.asVoid) : Effect.void,
+      });
+      yield* Effect.gen(function* () {
+        yield* DesktopWindow.DesktopWindow;
+        (yield* Deferred.await(resume))();
+        yield* Deferred.await(sent);
+        assert.deepEqual(main.send.mock.calls, [[SYSTEM_RESUME_CHANNEL, undefined]]);
+        assert.equal(onReveal.mock.calls.length, 0);
+      }).pipe(Effect.provide(layer));
+    }),
   );
 
   it.effect("delivers capture completion and late errors without taking focus back", () =>
