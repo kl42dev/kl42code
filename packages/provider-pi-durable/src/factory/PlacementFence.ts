@@ -632,11 +632,11 @@ export async function openFencedSqliteStorage(
     connection.close();
     throw error;
   }
-  const storage = await SqliteStorage.open(database);
+  const native = await SqliteStorage.open(database);
   // Scoped to this one opened storage, even when its control is shared.
   const placed = inputs === "receipts" ? placedInputs({ instanceId, storageId }) : undefined;
-  const commit = storage.commit.bind(storage);
-  storage.commit = async (batches, receive, context) => {
+  const commit = native.commit.bind(native);
+  const fenced: Storage["commit"] = async (batches, receive, context) => {
     const claims = batches
       .flat()
       .flatMap((write) =>
@@ -672,6 +672,25 @@ export async function openFencedSqliteStorage(
       if (isPlacementRefusal(error)) return { stored: 0, refused: error };
       throw error;
     }
+  };
+  // A plain object over the native storage: no database, counter or unfenced `SqliteStorage` method reaches a caller.
+  const storage: Storage = {
+    commit: fenced,
+    mintId: native.mintId.bind(native),
+    conversation: native.conversation.bind(native),
+    scanConversations: native.scanConversations.bind(native),
+    entry: native.entry.bind(native),
+    findLatestHeadMarker: native.findLatestHeadMarker.bind(native),
+    scanEntries: native.scanEntries.bind(native),
+    task: native.task.bind(native),
+    scanTasks: native.scanTasks.bind(native),
+    submission: native.submission.bind(native),
+    scanSubmissions: native.scanSubmissions.bind(native),
+    submissionByRequest: native.submissionByRequest.bind(native),
+    findDocument: native.findDocument.bind(native),
+    document: native.document.bind(native),
+    scanDocuments: native.scanDocuments.bind(native),
+    close: native.close.bind(native),
   };
   fences.set(storage, { control, scope });
   if (placed !== undefined) receiptModes.set(storage, placed);
@@ -731,8 +750,25 @@ export async function openFencedHarness(
   let pinnedOptions: Parameters<typeof Harness.open>[1];
   try {
     if (!isRecord(options)) throw refuse("invalid-control");
-    const { readOnly, settings, ...rest } = options;
+    const { readOnly, settings, conversationCreated, env, ...rest } = options;
     if (readOnly !== undefined && readOnly !== false) throw refuse("invalid-control");
+    // Both would hand the caller a live transaction or Session; `env` reads documents only.
+    if (conversationCreated !== undefined) throw refuse("invalid-control");
+    if (env !== undefined && typeof env !== "function") throw refuse("invalid-control");
+    const pinnedEnv: HarnessOptions["env"] =
+      env === undefined
+        ? undefined
+        : ({ read, ...target }, callContext) =>
+            env(
+              {
+                ...target,
+                read: Object.freeze({
+                  snapshot: read.snapshot.bind(read),
+                  snapshotAsOf: read.snapshotAsOf.bind(read),
+                }),
+              },
+              callContext,
+            );
     let pinned: HarnessOptions["settings"];
     if (settings === undefined) pinned = PINNED_SETTINGS;
     else if (typeof settings === "function") {
@@ -742,7 +778,12 @@ export async function openFencedHarness(
       pinSettings(settings);
       pinned = () => pinSettings(settings);
     } else throw refuse("invalid-control");
-    pinnedOptions = { ...rest, readOnly: false, settings: pinned };
+    pinnedOptions = {
+      ...rest,
+      readOnly: false,
+      settings: pinned,
+      ...(pinnedEnv === undefined ? {} : { env: pinnedEnv }),
+    };
   } catch (error) {
     claimed.delete(storage);
     throw error;

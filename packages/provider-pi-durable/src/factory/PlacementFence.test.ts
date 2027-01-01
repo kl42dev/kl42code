@@ -5,6 +5,7 @@ import {
   compactionAfterStop,
   controlMatrix,
   fixtureFiles,
+  harnessHooks,
   harnessPolicy,
   lockWindow,
   passiveAfterStop,
@@ -17,6 +18,7 @@ import {
   runReadScope,
   stopBeforePromotion,
   storageBinding,
+  storageFacade,
   storageScope,
   symbolScope,
 } from "./placementScenarios.fixture.ts";
@@ -743,6 +745,81 @@ it.skipIf(!hostSupported)(
         outerInvalid: ["invalid-control", "Factory storage already claimed", "opened"],
         outerCancelled: ["cancelled open", "Factory storage already claimed"],
       },
+    });
+  },
+);
+
+it.skipIf(!hostSupported)(
+  "returns a closed storage facade whose only commit is the fenced one, while every read still works",
+  async () => {
+    using files = fixtureFiles();
+    const replayed = (placement: string, submissions: number) => ({
+      placement,
+      submissions,
+      afterDelete: [true, "undefined"],
+    });
+    expect(await storageFacade(files)).toEqual({
+      facade: {
+        db: "undefined",
+        nextId: "undefined",
+        native: false,
+        plain: true,
+        keys: [
+          "close",
+          "commit",
+          "conversation",
+          "document",
+          "entry",
+          "findDocument",
+          "findLatestHeadMarker",
+          "mintId",
+          "scanConversations",
+          "scanDocuments",
+          "scanEntries",
+          "scanSubmissions",
+          "scanTasks",
+          "submission",
+          "submissionByRequest",
+          "task",
+        ],
+        paired: true,
+        entries: [true, true],
+      },
+      fenced: replayed("held", 0),
+      prototype: replayed("rejected", 0),
+      plainSubmissions: 1,
+    });
+  },
+);
+
+it.skipIf(!hostSupported)(
+  "opens a fenced Harness without conversationCreated and with env reading only frozen document snapshots",
+  async () => {
+    using files = fixtureFiles();
+    const refused = ["invalid-control", "opened"];
+    const opened = ["opened", "Factory storage already claimed"];
+    const result = await harnessHooks(files);
+    expect(result).toEqual({
+      refused: {
+        conversationCreated: refused,
+        inheritedConversationCreated: refused,
+        textEnv: refused,
+        objectEnv: refused,
+        nullEnv: refused,
+      },
+      accepted: opened,
+      onceEnv: [...opened, 1],
+      envCalled: true,
+      env: [
+        {
+          frozen: true,
+          keys: ["snapshot", "snapshotAsOf"],
+          exposed: [],
+          snapshot: result.dir,
+          snapshotAsOf: result.dir,
+        },
+      ],
+      dir: expect.any(String),
     });
   },
 );

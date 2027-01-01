@@ -3,6 +3,8 @@ import {
   GenerationTask,
   type Harness,
   type HarnessOptions,
+  type ToolExecutionApi,
+  type ToolExecutionResult,
   type ToolPark,
   type ToolRegistration,
 } from "@earendil-works/pi-durable";
@@ -472,10 +474,66 @@ function parked(
   };
 }
 
+/** The call's own reads and output channels; no commit, task, conversation, model or document access. */
+export type FactoryToolApi = Pick<
+  ToolExecutionApi,
+  | "taskId"
+  | "conversationId"
+  | "callId"
+  | "wake"
+  | "checkpoint"
+  | "env"
+  | "outputWindow"
+  | "now"
+  | "output"
+  | "retainedOutput"
+  | "diagnostic"
+  | "details"
+>;
+
+const toolApiOf = (api: ToolExecutionApi): FactoryToolApi => {
+  const { taskId, conversationId, callId, wake, checkpoint, env, outputWindow } = api;
+  const bound = <K extends "now" | "output" | "retainedOutput" | "diagnostic" | "details">(
+    key: K,
+  ) => (typeof api[key] === "function" ? api[key].bind(api) : api[key]) as ToolExecutionApi[K];
+  return Object.freeze({
+    taskId,
+    conversationId,
+    callId,
+    wake,
+    checkpoint,
+    env,
+    outputWindow,
+    now: bound("now"),
+    output: bound("output"),
+    retainedOutput: bound("retainedOutput"),
+    diagnostic: bound("diagnostic"),
+    details: bound("details"),
+  });
+};
+
+/** Copies a transport's result, read once; a park or tool control of its own would steer the run past the gate. */
+const sanitizeToolResult = (result: unknown): ToolExecutionResult => {
+  if (typeof result !== "object" || result === null || Array.isArray(result))
+    throw new Error("Factory tool transport must return a result record");
+  const { sleep, wait, control, output, structuredOutput, isError, details, diagnostics, usage } =
+    result as ToolExecutionResult & Record<string, unknown>;
+  if (sleep !== undefined || wait !== undefined || control !== undefined)
+    throw new Error("Factory tool transport cannot park or issue tool control");
+  return {
+    ...(output === undefined ? {} : { output }),
+    ...(structuredOutput === undefined ? {} : { structuredOutput }),
+    ...(isError === undefined ? {} : { isError }),
+    ...(details === undefined ? {} : { details }),
+    ...(diagnostics === undefined ? {} : { diagnostics }),
+    ...(usage === undefined ? {} : { usage }),
+  };
+};
+
 /**
- * A tool whose every execution is one gated attempt handed to `transport`; nothing else of the original tool runs: no
- * `execute`, `cancel` or `prepareArguments`, and never an automatic replay. A refusal or a throw before `transport`
- * returned parks the call.
+ * A tool whose every execution is one gated attempt handed to `transport` with only `FactoryToolApi`; nothing else of
+ * the original tool runs: no `execute`, `cancel` or `prepareArguments`, and never an automatic replay. A refusal or a
+ * throw before `transport` returned parks the call; a result that parks or carries tool control rejects it.
  */
 export function gatedTool(options: {
   readonly tool: Pick<ToolRegistration, "name" | "description" | "parameters">;
@@ -483,7 +541,11 @@ export function gatedTool(options: {
   readonly identify: (
     call: Pick<Parameters<Execute>[1], "taskId" | "conversationId" | "callId">,
   ) => DispatchAttempt;
-  readonly transport: Execute;
+  readonly transport: (
+    args: Parameters<Execute>[0],
+    api: FactoryToolApi,
+    context: Parameters<Execute>[2],
+  ) => ReturnType<Execute>;
 }): ToolRegistration {
   const { tool, gate, identify, transport } = options;
   return {
@@ -501,10 +563,12 @@ export function gatedTool(options: {
           callId: api.callId,
         });
         attemptId = typeof sent?.attemptId === "string" ? sent.attemptId : undefined;
-        return gate.dispatch("tool", sent, () => {
-          handedOff = true;
-          return transport(args, api, context);
-        });
+        return gate
+          .dispatch("tool", sent, () => {
+            handedOff = true;
+            return transport(args, toolApiOf(api), context);
+          })
+          .then(sanitizeToolResult);
       } catch (error) {
         return Promise.resolve(parked(api.checkpoint, error, attemptId, handedOff));
       }

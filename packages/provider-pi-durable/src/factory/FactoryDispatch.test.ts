@@ -9,6 +9,7 @@ import {
   nativeSlots,
   reservedEntryPoints,
   stopCuts,
+  toolSurface,
 } from "./dispatchScenarios.fixture.ts";
 import { fixtureFiles } from "./placementScenarios.fixture.ts";
 
@@ -337,7 +338,7 @@ it.skipIf(!hostSupported)(
       raw: [],
       reads: true,
       tool: { keys: ["description", "execute", "name", "parameters", "replay"], replay: "unsafe" },
-      toolApiModels: ["ungated", "ungated"],
+      toolApiModels: ["absent", "absent"],
       toolStarts: 1,
       providerCalls: 7,
       consumed: [
@@ -484,6 +485,77 @@ it.skipIf(!hostSupported)(
         [[["G-retry", "no-grant"]], [["G-retry", "no-grant"]]],
       ),
       t3WritesByGate: 0,
+    });
+  },
+);
+
+it.skipIf(!hostSupported)(
+  "hands a gated tool's transport only its call's own api and refuses a result that parks or steers the run",
+  async () => {
+    using files = fixtureFiles();
+    const rejected = (message: string) => ({
+      settled: "idle",
+      parked: [],
+      transports: 1,
+      observed: [{ isError: true, text: expect.stringContaining(message) }],
+      status: "done",
+    });
+    const control = rejected("Factory tool transport cannot park or issue tool control");
+    const record = rejected("Factory tool transport must return a result record");
+    expect(await toolSurface(files)).toEqual({
+      surface: {
+        frozen: true,
+        keys: [
+          "callId",
+          "checkpoint",
+          "conversationId",
+          "details",
+          "diagnostic",
+          "env",
+          "now",
+          "output",
+          "outputWindow",
+          "retainedOutput",
+          "taskId",
+          "wake",
+        ],
+        hidden: [],
+        now: "number",
+        retained: "streamed",
+      },
+      cases: {
+        surface: {
+          settled: "idle",
+          parked: [],
+          transports: 1,
+          observed: [{ isError: false, text: expect.stringContaining("streamed") }],
+          status: "done",
+        },
+        handoff: control,
+        addTools: control,
+        terminate: control,
+        getterControl: control,
+        // Read once: the copy Pi Durable sees carries no control.
+        flippingControl: {
+          settled: "idle",
+          parked: [],
+          transports: 1,
+          observed: [{ isError: false, text: "" }],
+          status: "done",
+        },
+        sleep: control,
+        wait: control,
+        nullResult: record,
+        arrayResult: record,
+        // A refused dispatch parks before the transport runs, as before.
+        refused: {
+          settled: "parked",
+          parked: [{ refused: "no-grant", attemptId: "refused-1", refusals: 1 }],
+          transports: 0,
+          observed: [],
+          status: "placed",
+        },
+      },
     });
   },
 );

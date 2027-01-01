@@ -27,6 +27,7 @@ import {
   type DispatchGate,
   type DispatchGateOptions,
   type DispatchGrant,
+  type FactoryToolApi,
   type PausedTask,
 } from "./FactoryDispatch.ts";
 import { fileIdentity, reservationReader, sealOf } from "./FactoryControlProof.ts";
@@ -1561,9 +1562,12 @@ export async function harnessDispatch(files: Files) {
     () => identify("tool"),
     (_args, api) => {
       toolStarts++;
+      const toolModels = Reflect.get(api, "models") as Models | undefined;
       for (const read of ["getProvider", "getProviders"] as const)
         toolApiModels.push(
-          outcome(() => (api.models[read] as (id: string) => unknown)(runtime.model.provider)),
+          toolModels === undefined
+            ? "absent"
+            : outcome(() => (toolModels[read] as (id: string) => unknown)(runtime.model.provider)),
         );
       return Promise.resolve({ output: [{ type: "text" as const, text: "probe output" }] });
     },
@@ -1699,7 +1703,7 @@ function gatedToolVia(
   tool: ToolRegistration,
   gate: DispatchGate,
   identify: () => DispatchAttempt,
-  transport: ToolRegistration["execute"],
+  transport: Parameters<typeof gatedTool>[0]["transport"],
 ) {
   return gatedTool({ tool, gate, identify, transport });
 }
@@ -2192,4 +2196,142 @@ if (import.meta.main) {
   if (first === "harness")
     void harnessCrash(rest[0]!, rest[1]!, rest[2] as keyof typeof RESTART, rest[3] as Exit);
   else crashChild(first!, rest[0]!, rest[1]!);
+}
+
+const TOOL_API_HIDDEN = [
+  "commit",
+  "conversation",
+  "createTask",
+  "executeTool",
+  "models",
+  "registry",
+  "agent",
+  "memo",
+  "readSignal",
+  "getTask",
+  "waitForTask",
+  "snapshot",
+  "snapshotAsOf",
+  "watchDoc",
+] as const;
+
+/**
+ * A gated tool's transport through the pinned Harness: what its `api` holds, and what each returned value does to the
+ * call. A result may not park or steer the run; a refused dispatch still parks.
+ */
+export async function toolSurface(files: Files) {
+  t3Sync(files.intake, "establish", "established");
+  using opened = openGate(files);
+  type Observed = { isError?: boolean; text: string } | { handoff: string };
+  let current = "";
+  const observed = new Map<string, Observed[]>();
+  const observe = (seen: Observed) =>
+    observed.set(current, [...(observed.get(current) ?? []), seen]);
+  const textOf = (content: ReadonlyArray<{ type: string; text?: string }>) =>
+    content.map((block) => (block.type === "text" ? block.text : `[${block.type}]`)).join("");
+  // Calls the tool on every fresh or handed-off user message, and ends the run after any tool result.
+  const step: Step = (transcript, helpers) => {
+    const last = transcript.messages.at(-1);
+    if (last?.role === "toolResult") {
+      observe({ isError: last.isError, text: textOf(last.content) });
+      return "done";
+    }
+    const text = typeof last?.content === "string" ? last.content : textOf(last?.content ?? []);
+    if (text === "HANDOFF") observe({ handoff: text });
+    return helpers.reply(helpers.call("probe", {}));
+  };
+  const runtime = await offlineRuntime(Array.from({ length: 48 }, () => step));
+  const { context } = runtime;
+  let surface: Record<string, unknown> = {};
+  const returns: Record<string, (api: FactoryToolApi) => unknown> = {
+    surface: async (api) => {
+      const raw = api as unknown as Record<string, unknown>;
+      api.output("streamed");
+      api.diagnostic({ severity: "info", message: "noted" });
+      await api.details({ step: 1 }, context);
+      surface = {
+        frozen: Object.isFrozen(api),
+        keys: Object.keys(api).sort(),
+        hidden: TOOL_API_HIDDEN.filter((key) => raw[key] !== undefined),
+        now: typeof api.now(),
+        retained: api.retainedOutput().text,
+      };
+      return {};
+    },
+    handoff: () => ({ output: [], control: { handoff: "HANDOFF" } }),
+    addTools: () => ({ output: [], control: { addTools: ["probe"] } }),
+    terminate: () => ({ output: [], control: { terminate: true } }),
+    getterControl: () => ({
+      output: [],
+      get control() {
+        return { handoff: "HANDOFF" };
+      },
+    }),
+    // Absent on the first read, a handoff on every later one.
+    flippingControl: () => {
+      let reads = 0;
+      return {
+        output: [],
+        get control() {
+          return ++reads === 1 ? undefined : { handoff: "HANDOFF" };
+        },
+      };
+    },
+    sleep: () => ({ sleep: { signals: [{ signal: "factory.test", key: "1" }] } }),
+    wait: () => ({ wait: { on: [], policy: "all" } }),
+    nullResult: () => null,
+    arrayResult: () => [],
+    refused: () => ({ output: [] }),
+  };
+  const transports = new Map<string, number>();
+  const probe = gatedTool({
+    tool: PROBE,
+    gate: opened.gate,
+    identify: () => {
+      const n = (transports.get(`${current}:identify`) ?? 0) + 1;
+      transports.set(`${current}:identify`, n);
+      const sent = attempt(`${current}-${n}`, "tool");
+      if (current !== "refused") opened.allow(sent);
+      return sent;
+    },
+    transport: (_args, api) => {
+      const n = (transports.get(current) ?? 0) + 1;
+      transports.set(current, n);
+      // Only the first call of a case returns its value; a rerun after a park or handoff answers plainly.
+      return Promise.resolve(
+        n === 1 ? returns[current]!(api) : { output: [{ type: "text" as const, text: "rerun" }] },
+      ) as ReturnType<ToolRegistration["execute"]>;
+    },
+  });
+  runtime.options.registry.install({ name: "factory-tool-surface", tools: [probe] });
+  const storage = await openNodeSqliteStorage(files.session);
+  const parked = parks(storage);
+  const harness = await Harness.open(storage, runtime.options, context);
+  harness.resume();
+  const agent = { cwd: files.dir, model: runtime.model };
+  const cases: Record<string, unknown> = {};
+  for (const name of Object.keys(returns)) {
+    current = name;
+    const conversation = await harness.createConversation(
+      { ownership: { kind: "ownerless" }, agent },
+      context,
+    );
+    const settled = parked();
+    await submitTo(conversation, name, context);
+    const outcome = await settled(conversation.waitForIdle(context));
+    const record = await conversation.commit(
+      (tx) => tx.submissionByRequest(conversation.id, name),
+      context,
+    );
+    cases[name] = {
+      settled: outcome,
+      parked: await parkedTools(harness, context),
+      transports: transports.get(name) ?? 0,
+      observed: observed.get(name) ?? [],
+      status: record?.status ?? null,
+    };
+    if (outcome === "parked") await conversation.abort(context);
+  }
+  await harness.close(context);
+  return { surface, cases };
 }

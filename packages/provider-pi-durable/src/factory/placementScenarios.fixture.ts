@@ -7,13 +7,16 @@ import * as NodeReadline from "node:readline";
 import * as NodeSqlite from "node:sqlite";
 import * as NodeURL from "node:url";
 import {
+  AgentDoc,
   defineDoc,
+  defineTool,
   Harness,
   type HarnessOptions,
   type Storage,
   type SubmissionId,
   type Tx,
 } from "@earendil-works/pi-durable";
+import { SqliteStorage } from "@earendil-works/pi-durable/storage/sqlite";
 import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/node";
 
 import { offlineRuntime } from "../testkit/nativeFixture.ts";
@@ -24,6 +27,7 @@ import {
   openFencedSqliteStorage,
   openPlacementControl,
   isPlacementRefusal,
+  pairedStorage,
   type PlacementBinding,
   type PlacementControl,
   type PlacementLease,
@@ -2466,4 +2470,225 @@ export async function harnessPolicy(files: Files) {
   };
   control.close();
   return { ...result, accepted, reentrant };
+}
+
+type Batches = Parameters<Storage["commit"]>[0];
+
+/**
+ * A fenced storage is a closed facade over its native storage: no database, counter or `SqliteStorage` method reaches
+ * the unfenced commit, while Stopped a replayed placement writes nothing, and both `entry` overloads still read.
+ */
+export async function storageFacade(files: Files) {
+  await t3(files.intake, "establish", "established");
+  const control = openPlacementControl(bindingOf(files.intake));
+  const runtime = await offlineRuntime(["answered"]);
+  const { context } = runtime;
+  const path = (name: string) => NodePath.join(files.dir, `${name}.sqlite`);
+  const surfaceOf = (storage: Storage) => ({
+    db: typeof (storage as unknown as Record<string, unknown>).db,
+    nextId: typeof (storage as unknown as Record<string, unknown>).nextId,
+    native: storage instanceof SqliteStorage,
+    plain: Object.getPrototypeOf(storage) === Object.prototype,
+    keys: Object.keys(storage).sort(),
+  });
+
+  const storage = await openFencedSqliteStorage(path("facade"), control, FIXTURE_STORAGE);
+  const harness = await openFencedHarness(storage, runtime.options, context);
+  const paired = pairedStorage(harness);
+  const root = await harness.root(context, { agent: { cwd: files.dir, model: runtime.model } });
+  harness.resume();
+  await root.commit(
+    (tx) => root.submit(tx, { type: "input", requestId: "A", content: "A" }),
+    context,
+  );
+  await harness.waitForIdle(context);
+  const { items } = await storage.scanEntries({ conversationId: root.id }, 1, undefined, context);
+  const latest = items[0]!.id;
+  const entries = [
+    (await storage.entry(latest, context))?.entry.id === latest,
+    (await storage.entry(root.id, latest, context))?.entry.id === latest,
+  ];
+  const facade = { ...surfaceOf(storage), paired: paired === storage, entries };
+  await harness.close(context);
+
+  // Every commit of an unfenced Harness's root and first input, replayed into fresh fenced files under a Stop.
+  const captured: Batches[] = [];
+  const plain = await openNodeSqliteStorage(path("plain"));
+  const commit = plain.commit.bind(plain);
+  plain.commit = (batches, receive, context) => {
+    captured.push(structuredClone(batches));
+    return commit(batches, receive, context);
+  };
+  const unfenced = await Harness.open(plain, runtime.options, context);
+  const source = await unfenced.root(context, { agent: { cwd: files.dir, model: runtime.model } });
+  await source.commit(
+    (tx) => source.submit(tx, { type: "input", requestId: "B", content: "B" }),
+    context,
+  );
+  await unfenced.close(context);
+  await t3(files.intake, "stop", "stop-1");
+  const submissions = async (name: string) => {
+    const reopened = await openNodeSqliteStorage(path(name));
+    const { items } = await reopened.scanSubmissions({}, 10, undefined, context);
+    await reopened.close(context);
+    return items.length;
+  };
+  const replay = async (
+    name: string,
+    commitVia: (storage: Storage, batches: Batches) => unknown,
+  ) => {
+    const target = await openFencedSqliteStorage(path(name), control, FIXTURE_STORAGE);
+    const outcomes = [];
+    for (const batches of captured) {
+      try {
+        const result = (await commitVia(target, batches)) as { stored: number; refused?: unknown };
+        outcomes.push(
+          isPlacementRefusal(result.refused) ? result.refused.reason : `stored ${result.stored}`,
+        );
+      } catch (error) {
+        outcomes.push(isPlacementRefusal(error) ? error.reason : "rejected");
+      }
+    }
+    const removed = delete (target as unknown as Record<string, unknown>).commit;
+    const afterDelete = typeof target.commit;
+    await target.close(context);
+    const placing = captured.findIndex((batches) =>
+      batches.some((writes) => writes.some((write) => write.type === "submission")),
+    );
+    return {
+      placement: outcomes[placing],
+      submissions: await submissions(name),
+      afterDelete: [removed, afterDelete],
+    };
+  };
+  const receive = () => {};
+  const result = {
+    facade,
+    fenced: await replay("fenced", (target, batches) => target.commit(batches, receive, context)),
+    prototype: await replay("prototype", (target, batches) =>
+      SqliteStorage.prototype.commit.call(target, batches, receive, context),
+    ),
+    plainSubmissions: await submissions("plain"),
+  };
+  control.close();
+  return result;
+}
+
+/**
+ * A fenced Harness runs no `conversationCreated` hook and only a function `env`, read once before the storage is
+ * claimed; `env` reads documents through a frozen reader that holds no Session.
+ */
+export async function harnessHooks(files: Files) {
+  await t3(files.intake, "establish", "established");
+  const control = openPlacementControl(bindingOf(files.intake));
+  const runtime = await offlineRuntime([]);
+  const { context } = runtime;
+  let count = 0;
+  const next = () => NodePath.join(files.dir, `hooks-${++count}.sqlite`);
+  const outcome = async (open: () => Promise<Harness>) => {
+    try {
+      await (await open()).close(context);
+      return "opened";
+    } catch (error) {
+      if (isPlacementRefusal(error)) return error.reason;
+      if (error instanceof Error) return error.message;
+      throw error;
+    }
+  };
+  const attempt = async (options: unknown) => {
+    const storage = await openFencedSqliteStorage(next(), control, FIXTURE_STORAGE);
+    const first = await outcome(() =>
+      openFencedHarness(storage, options as HarnessOptions, context),
+    );
+    const reopen = await outcome(() => openFencedHarness(storage, runtime.options, context));
+    await storage.close(context);
+    return [first, reopen];
+  };
+  const created = () => {};
+  let envReads = 0;
+  const onceEnv = await attempt({
+    ...runtime.options,
+    get env() {
+      return ++envReads === 1 ? () => undefined : "bad";
+    },
+  });
+
+  const run = await offlineRuntime([
+    (_transcript, helpers) => helpers.reply(helpers.call("probe", {})),
+    "done",
+  ]);
+  run.options.registry.install({
+    name: "hooks-probe",
+    tools: [
+      defineTool({
+        name: "probe",
+        description: "Offline fixture only",
+        parameters: { type: "object", properties: {} },
+        execute: () => Promise.resolve({ output: [{ type: "text" as const, text: "probed" }] }),
+      }),
+    ],
+  });
+  const storage = await openFencedSqliteStorage(next(), control, FIXTURE_STORAGE);
+  const seen: unknown[] = [];
+  const harness = await openFencedHarness(
+    storage,
+    {
+      ...run.options,
+      env: async ({ conversationId, read }, callContext) => {
+        const raw = read as unknown as Record<string, unknown>;
+        const { items } = await storage.scanEntries({ conversationId }, 1, undefined, callContext);
+        seen.push({
+          frozen: Object.isFrozen(read),
+          keys: Object.keys(read).sort(),
+          exposed: [
+            "commit",
+            "conversation",
+            "storage",
+            "lineStorage",
+            "resume",
+            "abortTask",
+            "close",
+          ].filter((key) => raw[key] !== undefined),
+          snapshot: (await read.snapshot(AgentDoc, conversationId, callContext))?.cwd,
+          snapshotAsOf: (
+            await read.snapshotAsOf(AgentDoc, conversationId, items[0]!.id, callContext)
+          )?.cwd,
+        });
+        return undefined;
+      },
+    },
+    run.context,
+  );
+  const root = await harness.root(run.context, { agent: { cwd: files.dir, model: run.model } });
+  harness.resume();
+  await root.commit(
+    (tx) => root.submit(tx, { type: "input", requestId: "A", content: "A" }),
+    run.context,
+  );
+  await harness.waitForIdle(run.context);
+  await harness.close(run.context);
+
+  const result = {
+    refused: {
+      conversationCreated: await attempt({ ...runtime.options, conversationCreated: created }),
+      inheritedConversationCreated: await attempt(
+        Object.assign(Object.create({ conversationCreated: created }), runtime.options),
+      ),
+      textEnv: await attempt({ ...runtime.options, env: "bad" }),
+      objectEnv: await attempt({ ...runtime.options, env: {} }),
+      nullEnv: await attempt({ ...runtime.options, env: null }),
+    },
+    accepted: await attempt({
+      ...runtime.options,
+      conversationCreated: undefined,
+      env: undefined,
+    }),
+    onceEnv: [...onceEnv, envReads],
+    envCalled: seen.length > 0,
+    // Each call's view; all are the same.
+    env: [...new Set(seen.map((view) => JSON.stringify(view)))].map((view) => JSON.parse(view)),
+    dir: files.dir,
+  };
+  control.close();
+  return result;
 }
