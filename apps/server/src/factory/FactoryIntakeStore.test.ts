@@ -3235,6 +3235,7 @@ it.effect(
       });
       const stale = { outcome: "stale", reason: "owner" } as const;
       const exhausted = { outcome: "exhausted" } as const;
+      const blocked = { outcome: "blocked" } as const;
 
       const first = yield* Effect.scoped(
         Effect.gen(function* () {
@@ -3292,6 +3293,9 @@ it.effect(
           const files = yield* save(store, "files", { attachments: [attachment] });
           const mislabeled = yield* save(store, "mislabeled");
           const elsewhere = yield* save(store, "elsewhere", { instanceId: "instance-2" });
+          // Pre-order history: `fresh` stays saved ahead of every later `main` receipt, and
+          // `unreserved` is claimed before its side's opener. The ordered claim refuses each, so
+          // these are the rows the old claim wrote.
           const claims = [unreserved, uncertain, recoverable, pending, side, acked, refused];
           for (const receipt of [
             ...claims,
@@ -3301,8 +3305,10 @@ it.effect(
             steer,
             files,
             mislabeled,
-          ])
-            assert.strictEqual((yield* store.claim(receipt, e1.owner)).outcome, "claimed");
+          ]) {
+            assert.deepStrictEqual(yield* store.claim(receipt, e1.owner, all), blocked);
+            legacyClaim(dbPath, receipt, e1.owner.ordinal);
+          }
 
           const facts = {
             uncertain: factOf(uncertain, "d-uncertain", "reserved", false),
@@ -3347,7 +3353,9 @@ it.effect(
             authority: human,
           });
           assert.strictEqual(release.outcome, "released");
-          assert.strictEqual((yield* store.claim(stamped, e1.owner)).outcome, "claimed");
+          // Still behind the saved `fresh`: also a row only the old claim wrote.
+          assert.deepStrictEqual(yield* store.claim(stamped, e1.owner, all), blocked);
+          legacyClaim(dbPath, stamped, e1.owner.ordinal);
           const held = factOf(stamped, "d-stamped", "reserved", false);
 
           // The fresh owner compares; the first owner's claims and outcomes are all inherited.
@@ -3880,8 +3888,12 @@ it.effect(
             factoryId: "factory-2",
           });
           const later = yield* save(store, "later", scheduled);
-          for (const receipt of [only, other, later])
-            assert.strictEqual((yield* store.claim(receipt, ex.owner)).outcome, "claimed");
+          // The opener and the other factory head their own targets; `later` waits behind the
+          // claimed opener, so its claim is pre-order history.
+          for (const receipt of [only, other])
+            assert.strictEqual((yield* store.claim(receipt, ex.owner, all)).outcome, "claimed");
+          assert.deepStrictEqual(yield* store.claim(later, ex.owner, all), blocked);
+          legacyClaim(dbPath, later, ex.owner.ordinal);
           const next = yield* store.adoptOwner(x, { epoch: "next", expectedOrdinal: 1 });
           if (next.outcome !== "adopted") return assert.fail(next.outcome);
           assert.deepStrictEqual(
@@ -3911,6 +3923,106 @@ it.effect(
             ),
             contradicted([against(later, "inconsistent-catalog")]),
             "a later schedule cannot bind another occurrence's reservation",
+          );
+
+          // A present-day history, all through the ordered claim: `lead` heads `main`, `queued`
+          // waits behind it, and `apart` has its own target.
+          const n = "instance-4";
+          const n1 = yield* store.adoptOwner(n, { epoch: "epoch-n1", expectedOrdinal: 0 });
+          if (n1.outcome !== "adopted") return assert.fail(n1.outcome);
+          const lead = yield* save(store, "lead", { instanceId: n });
+          const queued = yield* save(store, "queued", { instanceId: n });
+          const apart = yield* save(store, "apart", { instanceId: n, factoryId: "factory-2" });
+          const restored = NodePath.join(factoryDir, "ordered-before-claim.sqlite");
+          observer.exec(`VACUUM INTO '${restored}'`);
+          assert.strictEqual((yield* store.claim(lead, n1.owner, all)).outcome, "claimed");
+          const untouched = [everything(), version()];
+          assert.deepStrictEqual(yield* store.claim(queued, n1.owner, all), blocked);
+          assert.deepStrictEqual([everything(), version()], untouched);
+          type Head = FactoryIntakeStore.FactoryDeliveryHead["state"];
+          const heads = (state: Head): FactoryIntakeStore.FactoryDeliveryHeadsResult => ({
+            outcome: "observed",
+            heads: [
+              { receiptId: lead.receiptId, sequence: lead.sequence, state, refusal: null },
+              {
+                receiptId: apart.receiptId,
+                sequence: apart.sequence,
+                state: "candidate",
+                refusal: null,
+              },
+            ],
+          });
+          assert.deepStrictEqual(yield* store.deliveryHeads(n, n1.owner, all), heads("claimed"));
+
+          // Takeover. Before the new owner acts, the catalog's facts for `lead` match its claim,
+          // whichever point the native side reached; the reply never came back to T3.
+          const n2 = yield* store.adoptOwner(n, { epoch: "epoch-n2", expectedOrdinal: 1 });
+          if (n2.outcome !== "adopted") return assert.fail(n2.outcome);
+          for (const [fact, custody] of [
+            [factOf(lead, "d-lead", "reserved", false), "uncertain"],
+            [factOf(lead, "d-lead", "reserved", true), "recoverable"],
+            [factOf(lead, "d-lead", "accepted", true), "pending-acknowledgement"],
+          ] as const)
+            assert.deepStrictEqual(
+              yield* answer(n2.owner, freeze([fact]), all, n),
+              consistent([
+                [lead, custody, null],
+                [queued, "fresh", null],
+                [apart, "fresh", null],
+              ]),
+              custody,
+            );
+          // A consistent answer grants nothing: `lead` keeps its first claimant, `queued` still
+          // waits behind it, and only `apart` can be claimed. That claim then reads as early.
+          assert.deepStrictEqual(yield* store.deliveryHeads(n, n2.owner, all), heads("inherited"));
+          assert.deepStrictEqual(yield* store.claim(lead, n2.owner, all), {
+            outcome: "replayed",
+            disposition: {
+              receiptId: lead.receiptId,
+              sequence: lead.sequence,
+              state: "claimed",
+              refusal: null,
+            },
+            claimOwner: n1.owner,
+          });
+          assert.deepStrictEqual(yield* store.claim(queued, n2.owner, all), blocked);
+          assert.strictEqual((yield* store.claim(apart, n2.owner, all)).outcome, "claimed");
+          const lost = freeze([factOf(lead, "d-lead", "accepted", true)]);
+          assert.deepStrictEqual(
+            yield* answer(n2.owner, lost, all, n),
+            contradicted([against(apart, "early-claim")]),
+          );
+
+          // The file restored to before `lead`'s claim: the selector offers `lead` again, while
+          // the surviving catalog fact shows a missing claim. Neither answer writes anything.
+          yield* Effect.scoped(
+            Effect.gen(function* () {
+              const back = yield* FactoryIntakeStore.open(restored);
+              const n3 = yield* back.adoptOwner(n, { epoch: "epoch-n3", expectedOrdinal: 1 });
+              if (n3.outcome !== "adopted") return assert.fail(n3.outcome);
+              const deliveries = () =>
+                readRows(restored, "SELECT * FROM factory_intake_delivery ORDER BY receipt_id");
+              const rows = deliveries();
+              assert.deepStrictEqual(
+                yield* back.deliveryHeads(n, n3.owner, all),
+                heads("candidate"),
+              );
+              assert.deepStrictEqual(
+                yield* back.deliveryCustody({
+                  instanceId: n,
+                  storageId,
+                  owner: n3.owner,
+                  limits: all,
+                  facts: lost,
+                }),
+                contradicted([against(lead, "missing-claim")]),
+              );
+              assert.deepStrictEqual(
+                yield* back.deliveryHeads(n, n3.owner, all),
+                heads("candidate"),
+              );
+              assert.deepStrictEqual(deliveries(), rows);
+            }),
           );
 
           // Another owner, incarnation or instance learns nothing, before any fact is decoded.
@@ -4013,7 +4125,9 @@ it.effect(
               facts: first.base,
             });
           const refusal = { outcome: "refused", reason: "invalid-receipt" } as const;
-          assert.strictEqual((yield* store.claim(first.fresh, first.owner)).outcome, "claimed");
+          // Later claims sit behind `fresh`, so only an old process could still claim it here.
+          assert.deepStrictEqual(yield* store.claim(first.fresh, first.owner, all), blocked);
+          legacyClaim(dbPath, first.fresh, first.owner.ordinal);
           const early = against(first.fresh, "early-claim");
           assert.deepStrictEqual(yield* read(), contradicted([early]));
           const settled = yield* store.settle(
