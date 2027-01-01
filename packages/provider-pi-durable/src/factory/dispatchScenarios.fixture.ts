@@ -21,6 +21,7 @@ import {
   gatedTool,
   isDispatchRefusal,
   openDispatchGate,
+  syntheticModelGrants,
   type ConsumptionStore,
   type DispatchAttempt,
   type DispatchGate,
@@ -150,7 +151,7 @@ function openGate(
     owner,
     grant: options.grant ?? ((attemptId) => grants.get(attemptId)),
     now: options.now ?? (() => 0),
-    ...(options.worker === undefined ? {} : { worker: options.worker }),
+    worker: options.worker ?? syntheticModelGrants,
   });
   return {
     gate,
@@ -309,6 +310,7 @@ export function authorityMatrix(files: Files) {
         control: opened.control,
         store: opened.consumed.store,
         owner,
+        worker: syntheticModelGrants,
         grant: (attemptId) => opened.grants.get(attemptId),
         now: () => clock,
       }).dispatch("stream", attempt(id), () =>
@@ -382,10 +384,24 @@ export function authorityMatrix(files: Files) {
           control: opened.control,
           store: opened.consumed.store,
           owner: owner as typeof OWNER,
+          worker: syntheticModelGrants,
           grant: () => undefined,
           now: () => 0,
         }),
       ),
+    ),
+    invalidWorker: [{}, { worker: undefined }, { worker: null }, { worker: "other" }].map(
+      (evidence) =>
+        outcome(() =>
+          openDispatchGate({
+            control: opened.control,
+            store: opened.consumed.store,
+            owner: OWNER,
+            grant: () => undefined,
+            now: () => 0,
+            ...evidence,
+          } as DispatchGateOptions),
+        ),
     ),
     // Owner facts are read once: whichever read says epoch-0, its grant neither passes the binding nor starts.
     shiftingOwner: [shifting("epoch-0", OWNER.epoch), shifting(OWNER.epoch, "epoch-0")],
@@ -452,6 +468,7 @@ function takeover(files: Files, writes: ReturnType<typeof t3Writes>) {
             control,
             store: consumed.store,
             owner,
+            worker: entry === "tool" ? () => undefined : syntheticModelGrants,
             grant: (attemptId) => (reads++, attemptId === id ? granted : undefined),
             now: () => 0,
           }).dispatch(entry, sent, () => {
@@ -982,6 +999,10 @@ const RESERVED_MODES = [
   "wrong-target",
   "no-worker",
   "other-worker",
+  "lost-worker",
+  "changed-worker",
+  "wrong-entry",
+  "shifting-kind",
   "synthetic-only",
   "tool",
   "other-receipt",
@@ -1074,6 +1095,7 @@ export async function reservedEntryPoints(files: Files) {
             ],
           ],
     );
+    let kindReads = 0;
     // A caller's advisory grant read from a snapshot T3 has moved past since, and one synthetic grant without a reservation.
     using stale = proofReader(files.intake, "BEGIN");
     const advisory = (attemptId: string): DispatchGrant | undefined => {
@@ -1117,7 +1139,10 @@ export async function reservedEntryPoints(files: Files) {
         stage: (record) => {
           const staged = store.stage(record);
           if (staged !== "staged") return staged;
-          seen.stagedSeals.push(record.seal === t3.seal);
+          seen.stagedSeals.push(!Reflect.deleteProperty(record, "seal") && record.seal === t3.seal);
+          if (mode === "lost-worker") workers.delete(t3.attemptId);
+          if (mode === "changed-worker")
+            workers.set(t3.attemptId, { attemptId: t3.attemptId, workerId: "worker-2" });
           seen.whileStaged.push(controlLock(files.intake));
           late[mode]?.();
           mark = fileRows(files.intake);
@@ -1145,15 +1170,32 @@ export async function reservedEntryPoints(files: Files) {
     let toolStarts = 0;
     lock = undefined;
     const settled =
-      mode === "tool"
-        ? outcome(() => opened.gate.dispatch("tool", sent, () => toolStarts++))
-        : await settle(async () =>
-            inPhase(facade, slot, (options) =>
-              op === "stream"
-                ? facade.models.streamSimple(model, MESSAGES, options)
-                : facade.models.completeSimple(model, MESSAGES, options),
-            ),
-          );
+      mode === "wrong-entry"
+        ? outcome(() =>
+            opened.gate.dispatch(op === "stream" ? "complete" : "stream", sent, () => toolStarts++),
+          )
+        : mode === "shifting-kind"
+          ? outcome(() =>
+              opened.gate.dispatch(
+                op,
+                {
+                  ...sent,
+                  get kind(): DispatchAttempt["kind"] {
+                    return ++kindReads === 1 ? "tool" : "model";
+                  },
+                },
+                () => toolStarts++,
+              ),
+            )
+          : mode === "tool"
+            ? outcome(() => opened.gate.dispatch("tool", sent, () => toolStarts++))
+            : await settle(async () =>
+                inPhase(facade, slot, (options) =>
+                  op === "stream"
+                    ? facade.models.streamSimple(model, MESSAGES, options)
+                    : facade.models.completeSimple(model, MESSAGES, options),
+                ),
+              );
     const starts = runtime.calls() - before + toolStarts;
     if (fileRows(files.intake) !== mark) seen.gateWrites++;
     using fresh = proofReader(files.intake, "BEGIN IMMEDIATE");

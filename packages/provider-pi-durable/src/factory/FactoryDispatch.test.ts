@@ -45,6 +45,7 @@ it.skipIf(!hostSupported)(
       // The commit's own failure stays first when the transaction it ended can no longer be rolled back.
       commitFails: "error: disk full + error: cannot rollback - no transaction is active",
       invalidOwner: Array(6).fill("invalid-owner"),
+      invalidWorker: Array(4).fill("no-worker"),
       shiftingOwner: [
         ["stale-epoch", 0],
         ["stale-epoch", 1],
@@ -182,6 +183,10 @@ it.skipIf(!hostSupported)(
       "wrong-target": early("wrong-target"),
       "no-worker": early("no-worker"),
       "other-worker": early("wrong-owner"),
+      "lost-worker": late("no-worker", "proven"),
+      "changed-worker": late("wrong-owner", "proven"),
+      "wrong-entry": early("wrong-target"),
+      "shifting-kind": early("wrong-kind"),
       // A model attempt T3 never reserved is not started on a synthetic grant.
       "synthetic-only": early("unreserved: unknown-attempt"),
       // A tool cannot consume a model reservation.
@@ -201,8 +206,8 @@ it.skipIf(!hostSupported)(
       grantReads: 2,
       gateWrites: 0,
       // Staged with T3's exact seal while T3's control was free.
-      stagedSeals: Array(26).fill(true),
-      whileStaged: Array(26).fill("free"),
+      stagedSeals: Array(30).fill(true),
+      whileStaged: Array(30).fill("free"),
     });
   },
 );

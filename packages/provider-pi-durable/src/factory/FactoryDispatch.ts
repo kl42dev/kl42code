@@ -138,20 +138,18 @@ export interface PausedTask {
   readonly task: unknown;
 }
 
+export const syntheticModelGrants = Symbol("synthetic model grants");
+
 export interface DispatchGateOptions {
   readonly control: PlacementControl;
   readonly store: ConsumptionStore;
   readonly owner: DispatchOwner;
-  /**
-   * Reads a synthetic grant, before staging and again under T3's lock: synchronous and bounded. With `worker`, only tools
-   * read it, and a model attempt never falls back to it.
-   */
+  /** Only tools and explicitly synthetic models may read this grant. */
   readonly grant: (attemptId: string) => DispatchGrant | undefined;
-  /**
-   * Which worker may send a model attempt. With it, a model attempt needs T3's reservation, proven before staging and
-   * again with the staged seal under T3's lock, on the placement control's own handle. No T3 record authenticates it.
-   */
-  readonly worker?: (attemptId: string) => { attemptId: string; workerId: string } | undefined;
+  /** Synchronous, bounded evidence checked before staging and under the control lock. T3 does not authenticate it yet. */
+  readonly worker:
+    | typeof syntheticModelGrants
+    | ((attemptId: string) => { attemptId: string; workerId: string } | undefined);
   /** Milliseconds as a safe integer, compared with `expiresAt`. */
   readonly now: () => number;
 }
@@ -208,27 +206,31 @@ export function openDispatchGate(options: DispatchGateOptions) {
   const { workerId, epoch, storeId } = owner ?? {};
   if (![workerId, epoch, storeId].every(isText)) throw refuse("invalid-owner");
   if (epoch !== control.ownerEpoch) throw refuse("stale-epoch");
+  if (worker !== syntheticModelGrants && typeof worker !== "function") throw refuse("no-worker");
   let active = false;
   const check = (record: Consumption) => {
     const reason = mismatch(grant(record.attemptId), record, now());
     return reason === undefined ? undefined : refuse(reason);
   };
   // Every fact the staged record claims, against what T3's proof returned; before staging the seal is taken from it.
-  const proven = (record: Consumption, proof: ReservationProof) => {
+  const proven = (operation: DispatchOperation, record: Consumption, proof: ReservationProof) => {
     if (proof.outcome !== "proven") return refuse("unreserved", proof.reason);
     if (proof.attemptId !== record.attemptId || proof.receiptId !== record.receiptId)
       return refuse("wrong-attempt");
-    if (proof.target !== record.target) return refuse("wrong-target");
+    if (
+      proof.target !== record.target ||
+      proof.nativeKey.entry !== (operation === "stream" ? "streamSimple" : "completeSimple")
+    )
+      return refuse("wrong-target");
     if (proof.epoch !== record.epoch) return refuse("stale-epoch");
     if (proof.storeId !== record.storeId) return refuse("wrong-store");
     if (proof.instanceId !== record.instanceId) return refuse("wrong-instance");
     if (proof.generation !== record.generation) return refuse("generation-changed");
-    if ((record.seal ?? proof.seal) !== proof.seal) return refuse("wrong-seal");
-    return undefined;
-  };
-  const workerOf = (attemptId: string, evidence: ReturnType<NonNullable<typeof worker>>) => {
+    if (!isText(proof.seal) || record.seal !== proof.seal) return refuse("wrong-seal");
+    if (worker === syntheticModelGrants) return refuse("no-worker");
+    const evidence = worker(record.attemptId);
     if (evidence === undefined) return refuse("no-worker");
-    if (!Predicate.isObject(evidence) || evidence.attemptId !== attemptId)
+    if (!Predicate.isObject(evidence) || evidence.attemptId !== record.attemptId)
       return refuse("wrong-attempt");
     return evidence.workerId === workerId ? undefined : refuse("wrong-owner");
   };
@@ -238,35 +240,32 @@ export function openDispatchGate(options: DispatchGateOptions) {
     attempt: DispatchAttempt,
     handoff: () => A,
   ) => {
-    if (
-      (attempt?.kind !== "model" && attempt?.kind !== "tool") ||
-      ![attempt.attemptId, attempt.receiptId, attempt.target].every(named)
-    )
+    const { kind, attemptId, receiptId, target } = attempt ?? {};
+    if ((kind !== "model" && kind !== "tool") || ![attemptId, receiptId, target].every(named))
       throw refuse("invalid-attempt");
-    if (attempt.kind !== KIND[operation]) throw refuse("wrong-kind");
+    if (kind !== KIND[operation]) throw refuse("wrong-kind");
     let record: Consumption = {
-      attemptId: attempt.attemptId,
-      receiptId: attempt.receiptId,
-      kind: attempt.kind,
-      target: attempt.target,
+      attemptId,
+      receiptId,
+      kind,
+      target,
       workerId,
       epoch,
       storeId,
       instanceId: control.instanceId,
       generation: control.generation,
     };
-    const { attemptId } = record;
-    const reserved = worker !== undefined && attempt.kind === "model";
+    const reserved = worker !== syntheticModelGrants && kind === "model";
     if (reserved) {
       const early = control.reservation(attemptId, now);
       if (early.outcome === "proven") record = { ...record, seal: early.seal };
-      const refusal = proven(record, early) ?? workerOf(attemptId, worker(attemptId));
+      const refusal = proven(operation, record, early);
       if (refusal !== undefined) throw refusal;
     } else {
       const refusal = check(record);
       if (refusal !== undefined) throw refusal;
     }
-    if (store.stage(record) === "consumed") throw refuse("consumed");
+    if (store.stage(Object.freeze(record)) === "consumed") throw refuse("consumed");
     let consumed = false;
     let result: { value: A } | undefined;
     const commit = (refusal: DispatchRefusal | undefined) => {
@@ -276,7 +275,8 @@ export function openDispatchGate(options: DispatchGateOptions) {
       result = { value: handoff() };
     };
     try {
-      if (reserved) control.admitReserved(attemptId, now, (late) => commit(proven(record, late)));
+      if (reserved)
+        control.admitReserved(attemptId, now, (late) => commit(proven(operation, record, late)));
       else control.admit(() => commit(check(record)));
     } catch (error) {
       if (!consumed) {
