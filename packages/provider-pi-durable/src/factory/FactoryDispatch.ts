@@ -6,6 +6,7 @@ import {
   type ToolPark,
   type ToolRegistration,
 } from "@earendil-works/pi-durable";
+import { factoryTargetOf } from "@t3tools/contracts/factoryProtocol";
 import * as Predicate from "effect/Predicate";
 import * as Schema from "effect/Schema";
 
@@ -16,7 +17,11 @@ import {
   type PhaseEntry,
   type Resolved,
 } from "./FactoryPhaseIdentity.ts";
-import { isPlacementRefusal, type PlacementControl } from "./PlacementFence.ts";
+import {
+  isPlacementRefusal,
+  type PlacementControl,
+  type ReservationProof,
+} from "./PlacementFence.ts";
 
 type Models = Exclude<HarnessOptions["models"], () => unknown>;
 type StreamArgs = Parameters<Models["streamSimple"]>;
@@ -40,6 +45,10 @@ const Reason = Schema.Literals([
   "wrong-store",
   "wrong-instance",
   "generation-changed",
+  // A model attempt T3 does not prove reserved, for this worker or for the assignment it was staged with.
+  "unreserved",
+  "no-worker",
+  "wrong-seal",
   "reentrant",
   "ungated",
   "unassigned",
@@ -59,13 +68,16 @@ type DispatchRefusalReason = typeof Reason.Type;
 
 export class DispatchRefusal extends Schema.TaggedError<DispatchRefusal>()("DispatchRefusal", {
   reason: Reason,
+  /** T3's own refusal of the reservation, never its rows. */
+  proof: Schema.optional(Schema.String),
 }) {
   override get message() {
     return `Factory dispatch refused: ${this.reason}`;
   }
 }
 export const isDispatchRefusal = Schema.is(DispatchRefusal);
-const refuse = (reason: DispatchRefusalReason) => new DispatchRefusal({ reason });
+const refuse = (reason: DispatchRefusalReason, proof?: string) =>
+  new DispatchRefusal(proof === undefined ? { reason } : { reason, proof });
 
 /** The three places the pinned Harness starts external work, and the attempt kind each may consume. */
 export type DispatchOperation = "stream" | "complete" | "tool";
@@ -97,10 +109,12 @@ export interface DispatchOwner {
 export interface Consumption extends DispatchAttempt, DispatchOwner {
   readonly instanceId: string;
   readonly generation: number;
+  /** The seal of T3's assignment a reserved model attempt was proven and staged with. */
+  readonly seal?: string;
 }
 
-/** T3's current reservation evidence for one attempt; its storage and issuance belong to F7b1. */
-export interface DispatchGrant extends Consumption {
+/** Synthetic reservation evidence for one attempt, with no T3 source. */
+export interface DispatchGrant extends Omit<Consumption, "seal"> {
   readonly expiresAt: number;
   readonly revoked: boolean;
 }
@@ -128,8 +142,16 @@ export interface DispatchGateOptions {
   readonly control: PlacementControl;
   readonly store: ConsumptionStore;
   readonly owner: DispatchOwner;
-  /** Reads T3's current grant, before staging and again under T3's lock: synchronous and bounded. */
+  /**
+   * Reads a synthetic grant, before staging and again under T3's lock: synchronous and bounded. With `worker`, only tools
+   * read it, and a model attempt never falls back to it.
+   */
   readonly grant: (attemptId: string) => DispatchGrant | undefined;
+  /**
+   * Which worker may send a model attempt. With it, a model attempt needs T3's reservation, proven before staging and
+   * again with the staged seal under T3's lock, on the placement control's own handle. No T3 record authenticates it.
+   */
+  readonly worker?: (attemptId: string) => { attemptId: string; workerId: string } | undefined;
   /** Milliseconds as a safe integer, compared with `expiresAt`. */
   readonly now: () => number;
 }
@@ -182,12 +204,34 @@ const mismatch = (
 export type DispatchGate = ReturnType<typeof openDispatchGate>;
 
 export function openDispatchGate(options: DispatchGateOptions) {
-  const { control, store, owner, grant, now } = options;
+  const { control, store, owner, grant, now, worker } = options;
   const { workerId, epoch, storeId } = owner ?? {};
   if (![workerId, epoch, storeId].every(isText)) throw refuse("invalid-owner");
   if (epoch !== control.ownerEpoch) throw refuse("stale-epoch");
   let active = false;
-  const check = (record: Consumption) => mismatch(grant(record.attemptId), record, now());
+  const check = (record: Consumption) => {
+    const reason = mismatch(grant(record.attemptId), record, now());
+    return reason === undefined ? undefined : refuse(reason);
+  };
+  // Every fact the staged record claims, against what T3's proof returned; before staging the seal is taken from it.
+  const proven = (record: Consumption, proof: ReservationProof) => {
+    if (proof.outcome !== "proven") return refuse("unreserved", proof.reason);
+    if (proof.attemptId !== record.attemptId || proof.receiptId !== record.receiptId)
+      return refuse("wrong-attempt");
+    if (proof.target !== record.target) return refuse("wrong-target");
+    if (proof.epoch !== record.epoch) return refuse("stale-epoch");
+    if (proof.storeId !== record.storeId) return refuse("wrong-store");
+    if (proof.instanceId !== record.instanceId) return refuse("wrong-instance");
+    if (proof.generation !== record.generation) return refuse("generation-changed");
+    if ((record.seal ?? proof.seal) !== proof.seal) return refuse("wrong-seal");
+    return undefined;
+  };
+  const workerOf = (attemptId: string, evidence: ReturnType<NonNullable<typeof worker>>) => {
+    if (evidence === undefined) return refuse("no-worker");
+    if (!Predicate.isObject(evidence) || evidence.attemptId !== attemptId)
+      return refuse("wrong-attempt");
+    return evidence.workerId === workerId ? undefined : refuse("wrong-owner");
+  };
 
   const admitted = <A>(
     operation: DispatchOperation,
@@ -200,7 +244,7 @@ export function openDispatchGate(options: DispatchGateOptions) {
     )
       throw refuse("invalid-attempt");
     if (attempt.kind !== KIND[operation]) throw refuse("wrong-kind");
-    const record: Consumption = {
+    let record: Consumption = {
       attemptId: attempt.attemptId,
       receiptId: attempt.receiptId,
       kind: attempt.kind,
@@ -211,19 +255,29 @@ export function openDispatchGate(options: DispatchGateOptions) {
       instanceId: control.instanceId,
       generation: control.generation,
     };
-    const early = check(record);
-    if (early !== undefined) throw refuse(early);
+    const { attemptId } = record;
+    const reserved = worker !== undefined && attempt.kind === "model";
+    if (reserved) {
+      const early = control.reservation(attemptId, now);
+      if (early.outcome === "proven") record = { ...record, seal: early.seal };
+      const refusal = proven(record, early) ?? workerOf(attemptId, worker(attemptId));
+      if (refusal !== undefined) throw refusal;
+    } else {
+      const refusal = check(record);
+      if (refusal !== undefined) throw refusal;
+    }
     if (store.stage(record) === "consumed") throw refuse("consumed");
     let consumed = false;
     let result: { value: A } | undefined;
+    const commit = (refusal: DispatchRefusal | undefined) => {
+      if (refusal !== undefined) throw refusal;
+      store.commit();
+      consumed = true;
+      result = { value: handoff() };
+    };
     try {
-      control.admit(() => {
-        const reason = check(record);
-        if (reason !== undefined) throw refuse(reason);
-        store.commit();
-        consumed = true;
-        result = { value: handoff() };
-      });
+      if (reserved) control.admitReserved(attemptId, now, (late) => commit(proven(record, late)));
+      else control.admit(() => commit(check(record)));
     } catch (error) {
       if (!consumed) {
         try {
@@ -274,17 +328,6 @@ const ungated = (): never => {
   throw refuse("ungated");
 };
 
-/** The exact native target of one model call; the entry is part of it, so a summary never authorizes a stream. */
-const targetOf = (slot: NativeSlot) =>
-  JSON.stringify([
-    slot.storeId,
-    slot.storageId,
-    slot.entry,
-    slot.conversationId,
-    slot.taskId,
-    slot.attempt,
-  ]);
-
 const PAUSED_PHASE = new Map<unknown, readonly [PhaseEntry, string]>([
   [GenerationTask.definition.name, ["streamSimple", "request"]],
   [CompactionTask.definition.name, ["completeSimple", "summarize"]],
@@ -322,7 +365,8 @@ function unreached(attemptId: string, storeId: string, paused: PausedTask | unde
       isId(committed) &&
       isId(later) &&
       committed < later &&
-      target === targetOf({ storeId, storageId, entry, conversationId, taskId: id, attempt: later })
+      target ===
+        factoryTargetOf({ storeId, storageId, entry, conversationId, taskId: id, attempt: later })
     );
   } catch {
     return false;
@@ -352,7 +396,7 @@ export function gatedModels(options: {
     [model, transcript, request]: StreamArgs,
   ) => {
     if ("refused" in resolved) throw refuse(resolved.refused);
-    const expected = targetOf(resolved.slot);
+    const expected = factoryTargetOf(resolved.slot);
     const found = assigned(Object.freeze(resolved.slot));
     if (found === undefined) throw refuse("unassigned");
     if (found === null || typeof found !== "object") throw refuse("invalid-attempt");

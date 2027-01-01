@@ -14,12 +14,15 @@ import {
   isCount,
   isText,
   requireOpenedFile,
+  reservationReader,
   type OpenedFile,
 } from "./FactoryControlProof.ts";
 
 type Context = Parameters<Harness["inspect"]>[0];
 type Batch = Parameters<Storage["commit"]>[0][number];
 type Admit = (commit: () => void) => void;
+/** T3's verdict on one reserved attempt, never its rows: `proven` carries the assignment's public facts and seal. */
+export type ReservationProof = ReturnType<ReturnType<typeof reservationReader>["reservationProof"]>;
 type Executor = Parameters<Parameters<NodeSqliteDatabase["transaction"]>[0]>[0];
 
 const BUSY_TIMEOUT_MS = 5000;
@@ -95,6 +98,8 @@ export function openPlacementControl(binding: PlacementBinding) {
     throw refuse("control-unavailable", cause);
   }
   const { controlOf } = controlProof(db, storeIncarnation);
+  // Bound once to this handle; it reads only inside this control's own transactions.
+  const { reservationProof } = reservationReader(db, controlPath, file);
   const valid =
     [instanceId, storeIncarnation, ownerEpoch].every(isText) &&
     isCount(ownerOrdinal) &&
@@ -182,15 +187,25 @@ export function openPlacementControl(binding: PlacementBinding) {
         }
         commit();
       });
+  const admit = exclusive(true);
   return Object.freeze({
     instanceId,
     ownerEpoch,
     /** The generation this control was bound at, the only one `admit` ever admits. */
     generation: bound,
     /** Runs `commit` only while T3's Stop writer is excluded and this exact owner's bound generation is open. */
-    admit: exclusive(true),
+    admit,
     /** Like `admit` for a commit that places no work, but under any Stop: settlement by this exact owner. */
     settle: exclusive(false),
+    /** T3's proof of `attemptId`'s reservation from one short snapshot of this handle; advisory. */
+    reservation: (attemptId: string, now: () => number) =>
+      inside("BEGIN", () => reservationProof(attemptId, now())),
+    /** `admit`, passing `commit` T3's proof of `attemptId`'s reservation read under the same lock, after the verdict. */
+    admitReserved: (
+      attemptId: string,
+      now: () => number,
+      commit: (proof: ReservationProof) => void,
+    ) => admit(() => commit(reservationProof(attemptId, now()))),
     /** The current refusal, if any, from one snapshot; advisory, for deciding how to reopen. */
     check: () => {
       try {

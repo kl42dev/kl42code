@@ -20,11 +20,13 @@ import {
 
 const WORKER = NodeURL.fileURLToPath(new URL("./placementWorker.fixture.ts", import.meta.url));
 // The authoritative v2 intake writer, run in its own process as T3 would.
-const INTAKE_STORE = new URL(
+export const INTAKE_STORE = new URL(
   "../../../../apps/server/src/factory/FactoryIntakeStore.ts",
   import.meta.url,
 );
-const SERVER_DIR = NodeURL.fileURLToPath(new URL("../../../../apps/server/", import.meta.url));
+export const SERVER_DIR = NodeURL.fileURLToPath(
+  new URL("../../../../apps/server/", import.meta.url),
+);
 export const INSTANCE = "factory-instance";
 
 export function fixtureFiles() {

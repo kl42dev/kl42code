@@ -7,6 +7,7 @@ import {
   entryPoints,
   harnessDispatch,
   nativeSlots,
+  reservedEntryPoints,
   stopCuts,
 } from "./dispatchScenarios.fixture.ts";
 import { fixtureFiles } from "./placementScenarios.fixture.ts";
@@ -149,6 +150,59 @@ it.skipIf(!hostSupported)(
       outcome: "uncertain",
       lockAfter: "free",
       t3WritesByGate: 0,
+    });
+  },
+);
+
+it.skipIf(!hostSupported)(
+  "starts a model only on T3's reservation, proven again with its seal on the placement lock's own connection",
+  async () => {
+    using files = fixtureFiles();
+    const started = ["started", "proven", 1, 1, 1, "busy", "busy", true, "consumed", 0];
+    // Staged, then T3 changed it before the lock: rolled back with no consumption or start.
+    const late = (reason: string, current: string) => [reason, current, 1, 0, 0];
+    // Refused before staging.
+    const early = (reason: string) => [reason, "proven", 0, 0, 0];
+    const rows = {
+      valid: started,
+      revoked: late("unreserved: attempt-closed", "attempt-closed"),
+      policy: late("unreserved: policy-changed", "policy-changed"),
+      held: late("held", "held"),
+      resumed: late("generation-changed", "stale-generation"),
+      owner: late("owner-changed", "stale-epoch"),
+      refused: late("unreserved: delivery-refused", "delivery-refused"),
+      ack: started,
+      "wrong-store": late("unreserved: delivery-mismatch", "delivery-mismatch"),
+      "wrong-conversation": late("unreserved: delivery-mismatch", "delivery-mismatch"),
+      expired: late("unreserved: expired", "expired"),
+      "clock-behind": late("unreserved: clock-behind", "clock-behind"),
+      // T3's proof still holds, but no longer for the assignment the consumption was staged with.
+      seal: late("wrong-seal", "proven"),
+      "unknown-attempt": early("unreserved: unknown-attempt"),
+      "wrong-target": early("wrong-target"),
+      "no-worker": early("no-worker"),
+      "other-worker": early("wrong-owner"),
+      // A model attempt T3 never reserved is not started on a synthetic grant.
+      "synthetic-only": early("unreserved: unknown-attempt"),
+      // A tool cannot consume a model reservation.
+      tool: early("wrong-attempt"),
+      // The gate's attempt, control and owner must be the reservation's own.
+      "other-receipt": early("wrong-attempt"),
+      "other-instance": early("wrong-instance"),
+      "other-epoch": early("stale-epoch"),
+    };
+    expect(await reservedEntryPoints(files)).toEqual({
+      results: Object.fromEntries(
+        ["stream", "complete"].flatMap((op) =>
+          Object.entries(rows).map(([mode, row]) => [`${op}-${mode}`, row]),
+        ),
+      ),
+      // Only the two tool calls read a caller's grant.
+      grantReads: 2,
+      gateWrites: 0,
+      // Staged with T3's exact seal while T3's control was free.
+      stagedSeals: Array(26).fill(true),
+      whileStaged: Array(26).fill("free"),
     });
   },
 );

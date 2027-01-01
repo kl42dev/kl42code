@@ -24,13 +24,17 @@ import {
   type ConsumptionStore,
   type DispatchAttempt,
   type DispatchGate,
+  type DispatchGateOptions,
   type DispatchGrant,
   type PausedTask,
 } from "./FactoryDispatch.ts";
+import { fileIdentity, reservationReader, sealOf } from "./FactoryControlProof.ts";
 import type { PhaseEntry } from "./FactoryPhaseIdentity.ts";
 import { isPlacementRefusal, openPlacementControl } from "./PlacementFence.ts";
 import {
   INSTANCE,
+  INTAKE_STORE,
+  SERVER_DIR,
   bindingOf,
   controlLock,
   controlRows,
@@ -122,6 +126,9 @@ function openGate(
     generation?: number;
     lease?: () => "held" | "lost";
     now?: () => number;
+    worker?: DispatchGateOptions["worker"];
+    grant?: DispatchGateOptions["grant"];
+    wrap?: (store: ConsumptionStore) => ConsumptionStore;
   } = {},
 ) {
   const instanceId = options.instanceId ?? INSTANCE;
@@ -139,10 +146,11 @@ function openGate(
   const consumed = consumptionStore(dispatchFile(files.dir, instanceId, owner.storeId));
   const gate = openDispatchGate({
     control,
-    store: consumed.store,
+    store: options.wrap?.(consumed.store) ?? consumed.store,
     owner,
-    grant: (attemptId) => grants.get(attemptId),
+    grant: options.grant ?? ((attemptId) => grants.get(attemptId)),
     now: options.now ?? (() => 0),
+    ...(options.worker === undefined ? {} : { worker: options.worker }),
   });
   return {
     gate,
@@ -171,7 +179,9 @@ const dispatchVia = <A>(
 const reasonOf = (error: unknown): string =>
   isDispatchRefusal(error) || isPlacementRefusal(error)
     ? error.message
-      ? error.reason
+      ? isDispatchRefusal(error) && error.proof !== undefined
+        ? `${error.reason}: ${error.proof}`
+        : error.reason
       : "missing-detail"
     : error instanceof AggregateError
       ? error.errors.map(reasonOf).join(" + ")
@@ -813,6 +823,361 @@ export async function entryPoints(files: Files) {
     lockAfter: controlLock(files.intake),
     t3WritesByGate: writes.foreign(),
   };
+}
+
+const ACCOUNTING = new URL(
+  "../../../../apps/server/src/factory/FactoryAccounting.ts",
+  import.meta.url,
+);
+// T3's own v2 intake and accounting ledger, run in a separate process as the destination runs them.
+const LEDGER_SCRIPT = `
+const [intakeUrl, ledgerUrl, path, steps] = process.argv.slice(1);
+const { open } = await import(intakeUrl);
+const { bind } = await import(ledgerUrl);
+const Effect = await import("effect/Effect");
+const { DatabaseSync } = await import("node:sqlite");
+const db = new DatabaseSync(path, { timeout: 5000 });
+const results = await Effect.runPromise(Effect.scoped(Effect.gen(function* () {
+  const intake = yield* open(path);
+  const ledger = yield* bind(db, () => 1000);
+  const out = [];
+  for (const step of JSON.parse(steps)) {
+    const { op, name } = step;
+    const payer = { kind: "account", ref: name };
+    const policy = (policyId) => ledger.setPolicy({ policyId, payer, maxAttempts: 10, maxConcurrent: 3,
+      tokens: { kind: "unlimited" }, cash: { kind: "unlimited" } });
+    if (op === "revoke") out.push(yield* ledger.revokeGrant("grant-" + name));
+    else if (op === "policy") out.push(yield* policy("policy-" + name + "-revised"));
+    else if (op === "deliver") {
+      const { receipt, owner } = step;
+      const result = step.refused ? { outcome: "refused", reason: "unsupported" } : { outcome: "accepted", delivery: {
+        deliveryId: "d-" + name, receiptId: receipt.receiptId, sequence: receipt.sequence, factoryId: receipt.factoryId,
+        revisionId: receipt.revisionId, projectId: "project", workspaceRef: "workspace", role: "main",
+        reservationId: "main", conversationId: "logical", nativeRequestId: "t3f:d-" + name, storageId: step.storageId,
+        nativeConversationId: step.conversationId, nativeSubmissionId: 7 } };
+      out.push(yield* intake.settle(receipt, owner, { operation: "deliver", receiptId: receipt.receiptId, result }));
+    } else {
+      const { nativeKey } = step;
+      const binding = { driver: "piDurable", model: "model-1", capabilities: ["text"], mode: "unattended",
+        target: { kind: "instance", providerInstanceId: "provider-1", expectedAccount: name } };
+      yield* policy("policy-" + name);
+      const { owner } = yield* intake.adoptOwner(name, { epoch: "epoch-1", expectedOrdinal: 0 });
+      const { receipt } = yield* intake.accept({ environmentId: "env-1", sourceNamespace: "scheduler",
+        requestId: name, instanceId: name, factoryId: "factory-1", revisionId: "revision-1", targetReservation: "main",
+        delivery: "followUp", body: "Synthetic " + name, attachments: [], actor: { kind: "schedule", id: "schedule-1" } });
+      yield* intake.claim(receipt, owner);
+      const { receiptId } = receipt;
+      const { attemptId } = yield* ledger.identify({ receiptId, nativeKey, binding });
+      const row = () => db.prepare("SELECT * FROM factory_accounting_attempt WHERE attempt_id = ?").get(attemptId);
+      yield* ledger.assign({ attemptId, receiptId, fingerprint: row().receipt_fingerprint, destination: "env-1",
+        sourceNamespace: "scheduler", requestId: name, instanceId: name, nativeKey, binding, mode: "unattended",
+        owner: "owner-1", providerInstanceId: "provider-1", routeId: "route-1", payer, grantRef: "grant-" + name });
+      const session = { epoch: owner.epoch, storeId: nativeKey.storeId };
+      const { outcome } = yield* ledger.reserve({ attemptId, policyId: "policy-" + name, session, validUntil: 5000,
+        bound: { tokens: 1000, cash: null }, eligibility: { kind: "eligible", attemptId, destination: "env-1",
+          providerInstanceId: "provider-1", driver: "piDurable", model: "model-1", routeId: "route-1",
+          capabilities: ["text"], grant: { ref: "grant-" + name, expiresAt: 10000 }, checkedAt: 1000,
+          mode: { value: "unattended", coverage: "fixed-route" }, quota: { status: "unknown", resetAt: null }, payer,
+          generation: 0, ...session } });
+      out.push({ outcome, attemptId, receiptId, seal: row().assignment_digest, receipt, owner });
+    }
+  }
+  return out;
+})));
+db.close();
+process.stdout.write(JSON.stringify(results));
+`;
+type Reserved = {
+  outcome: string;
+  attemptId: string;
+  receiptId: string;
+  seal: string;
+  receipt: unknown;
+  owner: unknown;
+};
+
+/** Runs `steps` in order in one T3 process that has committed them all when this returns. */
+function ledger(
+  intake: string,
+  steps: ReadonlyArray<{ op: string; name: string; [fact: string]: unknown }>,
+) {
+  const stdout = NodeChildProcess.execFileSync(
+    process.execPath,
+    ["--input-type=module", "-e", LEDGER_SCRIPT, INTAKE_STORE.href, ACCOUNTING.href, intake].concat(
+      JSON.stringify(steps),
+    ),
+    { cwd: SERVER_DIR, encoding: "utf8" },
+  );
+  return JSON.parse(stdout) as Reserved[];
+}
+
+/** T3's reservation proof on a new handle of the intake file, inside the transaction `begin` opens. */
+function proofReader(intake: string, begin: "BEGIN" | "BEGIN IMMEDIATE") {
+  const db = new NodeSqlite.DatabaseSync(intake, { timeout: 0 });
+  db.exec(begin);
+  // The first read fixes this handle's snapshot.
+  const meta = db.prepare("SELECT store_incarnation FROM factory_intake_meta").get();
+  const file = {
+    identity: fileIdentity(intake),
+    storeIncarnation: String(meta?.store_incarnation),
+  };
+  const { reservationProof } = reservationReader(db, intake, file);
+  return {
+    prove: reservationProof,
+    [Symbol.dispose]: () => {
+      if (db.isTransaction) db.exec("ROLLBACK");
+      db.close();
+    },
+  };
+}
+
+/** Every row of every table in the file. */
+function fileRows(path: string) {
+  const db = new NodeSqlite.DatabaseSync(path, { readOnly: true });
+  try {
+    const tables = db.prepare("SELECT name FROM sqlite_schema WHERE type = 'table' ORDER BY name");
+    return JSON.stringify(
+      tables
+        .all()
+        .map(({ name }) => db.prepare(`SELECT * FROM "${String(name)}" ORDER BY 1`).all()),
+    );
+  } finally {
+    db.close();
+  }
+}
+
+/** Rewrites an attempt's assignment in place with a consistent new seal, as no T3 operation can. */
+function reseal(path: string, attemptId: string) {
+  const db = new NodeSqlite.DatabaseSync(path, { timeout: 5_000 });
+  try {
+    db.exec("BEGIN IMMEDIATE");
+    const row = db
+      .prepare("SELECT * FROM factory_accounting_attempt WHERE attempt_id = ?")
+      .get(attemptId)!;
+    const moved = { ...row, assigned_at: Number(row.assigned_at) - 1 };
+    db.prepare(
+      "UPDATE factory_accounting_attempt SET assigned_at = ?, assignment_digest = ? WHERE attempt_id = ?",
+    ).run(moved.assigned_at, sealOf(moved), attemptId);
+    db.exec("COMMIT");
+  } finally {
+    db.close();
+  }
+}
+
+const RESERVED_MODES = [
+  "valid",
+  "revoked",
+  "policy",
+  "held",
+  "resumed",
+  "owner",
+  "refused",
+  "ack",
+  "wrong-store",
+  "wrong-conversation",
+  "expired",
+  "clock-behind",
+  "seal",
+  "unknown-attempt",
+  "wrong-target",
+  "no-worker",
+  "other-worker",
+  "synthetic-only",
+  "tool",
+  "other-receipt",
+  "other-instance",
+  "other-epoch",
+] as const;
+
+/**
+ * Each entry point on T3's real intake, claim, assignment and reservation: every attempt has its own instance, payer,
+ * grant and native store. T3 changes the reservation, control or delivery after the early proof, while the attempt is
+ * staged, or the test hands the gate a foreign attempt, worker or synthetic grant. A caller's grant callback always
+ * answers from an older snapshot, and an independent fresh proof after dispatch gives T3's current verdict.
+ */
+export async function reservedEntryPoints(files: Files) {
+  const runtime = await offlineRuntime(Array.from({ length: 8 }, () => "ok"));
+  const model = runtime.options.models.getModel(runtime.model.provider, runtime.model.modelId)!;
+  let lock: string | undefined;
+  const transport = await fauxTransport(runtime, () => (lock = controlLock(files.intake)));
+  const cases = (["stream", "complete"] as const).flatMap((op) =>
+    RESERVED_MODES.map((mode) => ({
+      op,
+      mode,
+      name: `${op}-${mode}`,
+      slot: op === "stream" ? GEN : SUM,
+    })),
+  );
+  const reserved = ledger(
+    files.intake,
+    cases.map(({ name, mode, slot: [entry, conversationId, taskId, attempt] }) => ({
+      op: "setup",
+      name,
+      nativeKey: {
+        storeId: `store-${name}`,
+        storageId: "storage-1",
+        entry,
+        conversationId,
+        taskId: mode === "wrong-target" ? taskId + 1 : taskId,
+        attempt,
+      },
+    })),
+  );
+  const results: Record<string, unknown[]> = {};
+  const seen = {
+    grantReads: 0,
+    gateWrites: 0,
+    stagedSeals: [] as boolean[],
+    whileStaged: [] as string[],
+  };
+  for (const [index, { op, mode, name, slot }] of cases.entries()) {
+    const t3 = reserved[index]!;
+    let time = 1_000;
+    const storeId = `store-${name}`;
+    const deliver = (change: object) =>
+      ledger(files.intake, [
+        { op: "deliver", name, ...t3, storageId: "storage-1", conversationId: slot[1], ...change },
+      ]);
+    const late: Partial<Record<(typeof RESERVED_MODES)[number], () => unknown>> = {
+      revoked: () => ledger(files.intake, [{ op: "revoke", name }]),
+      policy: () => ledger(files.intake, [{ op: "policy", name }]),
+      held: () => t3Sync(files.intake, "stop", "s1", name),
+      resumed: () =>
+        (["stop", "resolve", "resume"] as const).map((o) => t3Sync(files.intake, o, "s1", name)),
+      owner: () => t3Sync(files.intake, "adopt", "epoch-2", name),
+      refused: () => deliver({ refused: true }),
+      ack: () => deliver({}),
+      "wrong-store": () => deliver({ storageId: "other" }),
+      "wrong-conversation": () => deliver({ conversationId: 2 }),
+      expired: () => (time = 5_000),
+      "clock-behind": () => (time = 999),
+      seal: () => reseal(files.intake, t3.attemptId),
+    };
+    const unassigned = mode === "unknown-attempt" || mode === "synthetic-only";
+    const sent: DispatchAttempt = {
+      attemptId: unassigned ? `${name}-unassigned` : t3.attemptId,
+      receiptId: mode === "other-receipt" ? "receipt-other" : t3.receiptId,
+      kind: mode === "tool" ? "tool" : "model",
+      target: targetOf(storeId, "storage-1", slot),
+    };
+    // Synthetic worker evidence, independent of the gate's owner: no T3 record authenticates a worker yet.
+    const workers = new Map(
+      mode === "no-worker"
+        ? []
+        : [
+            [
+              t3.attemptId,
+              {
+                attemptId: t3.attemptId,
+                workerId: mode === "other-worker" ? "worker-2" : "worker-1",
+              },
+            ],
+          ],
+    );
+    // A caller's advisory grant read from a snapshot T3 has moved past since, and one synthetic grant without a reservation.
+    using stale = proofReader(files.intake, "BEGIN");
+    const advisory = (attemptId: string): DispatchGrant | undefined => {
+      seen.grantReads++;
+      if (mode === "synthetic-only")
+        return grantOf(sent, { epoch: "epoch-1", storeId, instanceId: name, expiresAt: 10_000 });
+      const proof = stale.prove(attemptId, time);
+      const worker = workers.get(attemptId);
+      if (proof.outcome !== "proven" || worker === undefined) return undefined;
+      const { receiptId, target, epoch, instanceId, generation, expiresAt } = proof;
+      const { workerId } = worker;
+      return {
+        attemptId,
+        receiptId,
+        kind: "model",
+        target,
+        workerId,
+        epoch,
+        storeId: proof.storeId,
+        instanceId,
+        generation,
+        expiresAt,
+        revoked: false,
+      };
+    };
+    // The gate's own control on another instance, in the other case under another owner.
+    const other = mode === "other-instance" || mode === "other-epoch";
+    const instanceId = other ? `${name}-gate` : name;
+    if (other) t3Sync(files.intake, "establish", "gate", instanceId);
+    if (mode === "other-epoch") t3Sync(files.intake, "adopt", "epoch-2", instanceId);
+    let mark = fileRows(files.intake);
+    let commitLock: string | undefined;
+    using opened = openGate(files, {
+      instanceId,
+      storeId,
+      now: () => time,
+      worker: (attemptId) => workers.get(attemptId),
+      grant: advisory,
+      wrap: (store) => ({
+        ...store,
+        stage: (record) => {
+          const staged = store.stage(record);
+          if (staged !== "staged") return staged;
+          seen.stagedSeals.push(record.seal === t3.seal);
+          seen.whileStaged.push(controlLock(files.intake));
+          late[mode]?.();
+          mark = fileRows(files.intake);
+          return staged;
+        },
+        commit: () => {
+          commitLock = controlLock(files.intake);
+          store.commit();
+        },
+      }),
+    });
+    const facade = phased(opened, runtime, "storage-1", transport);
+    facade.table.set(targetOf(storeId, "storage-1", slot), sent);
+    const task = {
+      id: slot[2],
+      kind: "pi.compaction",
+      conversationId: slot[1],
+      abortRequested: false,
+    };
+    const checkpoint = { phase: "summarize", attempt: slot[3] };
+    facade.attach({
+      getTask: async () => ({ ...task, state: { status: "running", checkpoint } }),
+    } as unknown as Parameters<Facade["attach"]>[0]);
+    const before = runtime.calls();
+    let toolStarts = 0;
+    lock = undefined;
+    const settled =
+      mode === "tool"
+        ? outcome(() => opened.gate.dispatch("tool", sent, () => toolStarts++))
+        : await settle(async () =>
+            inPhase(facade, slot, (options) =>
+              op === "stream"
+                ? facade.models.streamSimple(model, MESSAGES, options)
+                : facade.models.completeSimple(model, MESSAGES, options),
+            ),
+          );
+    const starts = runtime.calls() - before + toolStarts;
+    if (fileRows(files.intake) !== mark) seen.gateWrites++;
+    using fresh = proofReader(files.intake, "BEGIN IMMEDIATE");
+    const current = fresh.prove(t3.attemptId, time);
+    const consumed = opened.consumed.ids();
+    results[name] = [
+      settled,
+      current.outcome === "proven" ? current.outcome : current.reason,
+      opened.consumed.staged.length,
+      consumed.length,
+      starts,
+      ...(starts === 0
+        ? []
+        : [
+            commitLock,
+            lock,
+            opened.consumed.store.find(t3.attemptId)?.seal === t3.seal,
+            // The same attempt again, at its consumed slot.
+            outcome(() => opened.gate.dispatch(op, sent, () => toolStarts++)),
+            toolStarts,
+          ]),
+    ];
+  }
+  return { results, ...seen };
 }
 
 const settle = async (run: () => Promise<unknown>) => {
