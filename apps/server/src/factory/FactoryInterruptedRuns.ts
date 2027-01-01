@@ -12,7 +12,6 @@ import {
   type Row,
 } from "@t3tools/provider-pi-durable/factory-control";
 import * as Option from "effect/Option";
-import * as Predicate from "effect/Predicate";
 import * as Schema from "effect/Schema";
 
 import {
@@ -79,6 +78,7 @@ export interface FactoryInterruptedPlan {
 }
 
 export interface FactoryInterruptedHistory {
+  readonly remainingRows: number;
   readonly identities: FactoryRunIdentities | null;
   /** Each known store and the sequence of the resolution that first covered it. */
   readonly stores: ReadonlyMap<string, number>;
@@ -87,7 +87,7 @@ export interface FactoryInterruptedHistory {
 const Group = Schema.Struct({
   storageId: Schema.String,
   coverage: Schema.Literal("complete"),
-  runs: Schema.Array(Schema.Unknown),
+  runs: Schema.Unknown,
 });
 const decodeGroup = Schema.decodeUnknownOption(Group, { onExcessProperty: "error" });
 
@@ -140,26 +140,26 @@ const runsDigestOf = (
  */
 export function interruptedReportOf(
   input: unknown,
-): ReadonlyArray<typeof Group.Type> | FactoryInterruptedRefusal {
+): FactoryInterruptedReport | FactoryInterruptedRefusal {
   if (!Array.isArray(input)) return unproven("report");
   if (input.length > LIMITS.stores) return unproven("limit");
   let runs = 0;
-  for (const group of input) {
-    if (!Predicate.isObject(group) || !Array.isArray(group.runs)) return unproven("report");
-    runs += group.runs.length;
-  }
-  if (runs > LIMITS.runs) return unproven("limit");
-  const groups: Array<typeof Group.Type> = [];
+  const groups: Array<FactoryInterruptedStoreReport> = [];
   for (const raw of input) {
     const group = Option.getOrUndefined(decodeGroup(raw));
     if (
       group === undefined ||
+      !Array.isArray(group.runs) ||
       group.storageId.length > LIMITS.identity ||
+      group.storageId.startsWith("\0") ||
       !isText(group.storageId) ||
       groups.some(({ storageId }) => storageId === group.storageId)
     )
       return unproven("report");
-    groups.push(group);
+    const size = group.runs.length;
+    runs += size;
+    if (runs > LIMITS.runs) return unproven("limit");
+    groups.push({ ...group, runs: group.runs.slice(0, size) });
   }
   return groups.toSorted((left, right) =>
     left.storageId < right.storageId ? -1 : left.storageId > right.storageId ? 1 : 0,
@@ -298,7 +298,7 @@ export function interruptedHistory(
   const latest = resolutions.at(-1);
   if (latest === undefined) {
     if (stores.size > 0 || runs.size > 0) throw inconsistent();
-    return { identities: null, stores };
+    return { identities: null, stores, remainingRows: budget };
   }
   const recorded: Array<FactoryRecordedRun> = [];
   for (const { key, core, seen } of runs.values()) {
@@ -323,6 +323,7 @@ export function interruptedHistory(
       runs: recorded.toSorted((left, right) => byKey(left.key, right.key)),
     },
     stores,
+    remainingRows: budget,
   };
 }
 
@@ -335,7 +336,7 @@ export interface FactoryInterruptedRequest {
   readonly owner: typeof OwnerProof.Type;
   /** The control read in this transaction, under the held Stop being resolved. */
   readonly control: Control;
-  readonly groups: ReadonlyArray<typeof Group.Type>;
+  readonly groups: FactoryInterruptedReport;
 }
 
 /**
@@ -381,10 +382,14 @@ export function checkInterruptedReport(
   }
   // A receipt belongs to one run of the whole report; each store's comparison sees only its own.
   const holder = new Map<string, string>();
-  for (const { runs } of checked)
-    for (const run of runs) {
+  for (const { key, core } of history.identities?.runs ?? [])
+    for (const input of core.interrupted)
+      if (input.kind === "receipt") holder.set(input.receiptId, keyOf(key));
+  const allRuns = checked.flatMap(({ runs }) => runs);
+  for (const part of ["interrupted", "queued"] as const)
+    for (const run of allRuns) {
       const key = keyFor(run);
-      for (const input of [...run.interrupted, ...run.queued]) {
+      for (const input of run[part]) {
         if (input.kind !== "receipt") continue;
         const held = holder.get(input.receiptId);
         if (held !== undefined && held !== keyOf(key))
@@ -419,14 +424,18 @@ export function checkInterruptedReport(
   }
   const cores = new Map(identities?.runs.map((run) => [keyOf(run.key), run]));
   const members = seen.map((key) => cores.get(keyOf(key)) ?? assertNever());
+  const stores = [...reported].filter((storageId) => !history.stores.has(storageId));
+  const runs = members.filter(({ key }) => fresh.has(keyOf(key)));
+  // A replay adds no rows. A new resolution and all its evidence must fit the next read.
+  if (!control.resolved) {
+    let rows = 1 + stores.length + runs.length + seen.length;
+    for (const { core } of runs)
+      for (const input of core.interrupted) if (input.kind === "receipt") rows++;
+    if (cores.size > LIMITS.recordedRuns || rows > history.remainingRows) return unproven("limit");
+  }
   return {
     outcome: "checked",
-    plan: {
-      digest: runsDigestOf([...reported], members),
-      stores: [...reported].filter((storageId) => !history.stores.has(storageId)),
-      runs: members.filter(({ key }) => fresh.has(keyOf(key))),
-      sightings: seen,
-    },
+    plan: { digest: runsDigestOf([...reported], members), stores, runs, sightings: seen },
   };
 }
 

@@ -15,6 +15,7 @@ import * as FactoryIntakeStore from "./FactoryIntakeStore.ts";
 import { checkRunEvidence } from "./FactoryRunEvidence.ts";
 import {
   compareRunPass,
+  encodeCore,
   type FactoryRunComparison,
   type FactoryRunCore,
   type FactoryRunIdentities,
@@ -754,6 +755,7 @@ it.effect(
         ["parked runs", [{ ...group([f.runA()]), parked: [] }], refused("report")],
         ["no run list", [{ storageId: STORAGE, coverage: "complete" }], refused("report")],
         ["a blank store", [group([], " ")], refused("report")],
+        ["a store with zero length in SQLite", [group([], "\0store")], refused("report")],
         ["one store twice", [group([f.runA()]), group([])], refused("report")],
         [
           "too many stores",
@@ -781,6 +783,11 @@ it.effect(
         ["a changed body", [group([runABody])], unproven("mismatch")],
         ["a malformed run", [{ ...group([]), runs: [{}] }], unproven("malformed")],
         ["one run twice", [group([f.runA(), f.runA("drained")])], refused("duplicate")],
+        [
+          "the queued copy sorts before the interruption",
+          [group([f.runA(), runX(f, [item(c, 31, 40)])])],
+          { outcome: "contradiction", reason: "receipt-moved", key: KEY_A },
+        ],
         [
           "one queued receipt in two stores",
           [
@@ -897,6 +904,35 @@ it.effect(
         assert.deepStrictEqual(yield* answer(resolve(input, report)), { outcome: "conflict" });
       assert.deepStrictEqual(yield* answer(resolve(first, [group([runAChanged])])), changedA);
       assert.deepStrictEqual(yield* answer(resolve(first, [group([])])), omittedA);
+
+      let groupReads = 0;
+      const snapshot = {
+        ...group([]),
+        get runs() {
+          return ++groupReads <= 2 ? [f.runA()] : Array.from({ length: 65 }, () => ({}));
+        },
+      };
+      assert.deepStrictEqual(yield* answer(resolve(first, [snapshot])), replayed);
+      assert.strictEqual(groupReads, 1);
+      const earlier = edited(f.runA(), (report) => (report.run.taskId = 40));
+      assert.deepStrictEqual(yield* answer(resolve(first, [group([earlier, f.runA()])])), {
+        outcome: "contradiction",
+        reason: "receipt-moved",
+        key: { ...KEY_A, taskId: 40 },
+      });
+      const queuedFirst = f.report({
+        taskId: 39,
+        first: 10,
+        last: 12,
+        toolCalls: [],
+        interrupted: [keyless(9, "unanswered")],
+        queued: [item(u, 16)],
+      });
+      assert.deepStrictEqual(yield* answer(resolve(first, [group([queuedFirst, f.runA()])])), {
+        outcome: "contradiction",
+        reason: "receipt-moved",
+        key: { ...KEY_A, taskId: 39, first: 10 },
+      });
 
       // Stop 2 supersedes Stop 1 without a Resume: the held run must be accounted for again.
       yield* f.intake.stop(INSTANCE, "stop-2", schedule);
@@ -1053,8 +1089,16 @@ it.effect(
       );
 
       // Rows changed behind the store are refused on read and on resolution, never rebuilt.
+      const phantom = encodeCore({
+        ...coreB,
+        target: null,
+        interrupted: coreA(f).interrupted.filter((input) => input.kind === "unattributed"),
+      });
       const damages = [
         null,
+        // The digest for the first resolution excludes a store only covered later.
+        `INSERT INTO factory_intake_run VALUES ('${INSTANCE}', '${STORAGE_2}', 7, 45, 40, '${phantom}');
+         INSERT INTO factory_intake_run_sighting VALUES ('${INSTANCE}', ${sequence}, '${STORAGE_2}', 7, 45, 40)`,
         `UPDATE factory_intake_run SET core_json = replace(core_json, '"read"', '"write"')`,
         "UPDATE factory_intake_run SET core_json = ' ' || core_json WHERE task_id = 42",
         `DELETE FROM factory_intake_run_sighting WHERE sequence = (SELECT max(sequence) FROM factory_intake_run_sighting)`,
@@ -1119,6 +1163,108 @@ it.effect(
         if (verdict.outcome === "continuous") assert.deepStrictEqual(verdict.latest, mark.latest);
       }
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+);
+
+it.effect("keeps the last readable Stop resolution at the recorded run limit", () =>
+  Effect.gen(function* () {
+    const f = yield* history;
+    const pass = (generation: number, size: number) => {
+      const evidence = {
+        kind: "absent",
+        owner: f.owner1,
+        stopId: "stop-" + generation,
+        generation,
+      } as const;
+      const runs = Array.from({ length: size }, (_, i) =>
+        f.report({
+          taskId: generation * 64 + i,
+          first: 2,
+          last: 3,
+          toolCalls: [],
+          interrupted: [keyless(generation * 64 + i, "unanswered")],
+          queued: [],
+        }),
+      );
+      return f.intake.resolveStop(INSTANCE, evidence, [group(runs)]);
+    };
+    for (let n = 1; n <= 16; n++) {
+      const stopId = "stop-" + n;
+      yield* f.intake.stop(INSTANCE, stopId, person);
+      assert.strictEqual((yield* pass(n, 64)).outcome, "resolved");
+      if (n === 16) assert.strictEqual((yield* pass(n, 64)).outcome, "replayed");
+      assert.strictEqual(
+        (yield* f.intake.resume({
+          instanceId: INSTANCE,
+          stopId,
+          generation: n,
+          releaseId: "r-" + n,
+          authority: human,
+        })).outcome,
+        "released",
+      );
+    }
+    yield* f.intake.stop(INSTANCE, "stop-17", person);
+    const before = yield* f.intake.interruptedRuns(INSTANCE);
+    if (before.outcome !== "recorded") return assert.fail(before.outcome);
+    assert.strictEqual(before.identities?.runs.length, 1024);
+    const version = () => f.db.prepare("PRAGMA data_version").get()?.data_version;
+    const prior = version();
+    assert.deepStrictEqual(yield* pass(17, 1), { outcome: "unproven", reason: "limit" });
+    assert.strictEqual(version(), prior);
+    assert.deepStrictEqual(yield* f.intake.interruptedRuns(INSTANCE), before);
+    assert.strictEqual((yield* pass(17, 0)).outcome, "resolved");
+  }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+);
+
+it.effect("budgets every new sighting and receipt before writing a Stop resolution", () =>
+  Effect.gen(function* () {
+    const f = yield* history;
+    const evidence = (generation: number) =>
+      ({ kind: "absent", owner: f.owner1, stopId: "s" + generation, generation }) as const;
+    yield* f.intake.stop(INSTANCE, "s1", person);
+    const seed = yield* f.intake.resolveStop(INSTANCE, evidence(1), []);
+    if (seed.outcome !== "resolved") return assert.fail(seed.outcome);
+    // Copy the empty resolution for superseding Stops, leaving exactly six history rows.
+    const n = 16384 - 6;
+    const last = seed.resolution.sequence;
+    f.db.exec(`
+      WITH RECURSIVE stops(g) AS (SELECT 2 UNION ALL SELECT g+1 FROM stops WHERE g < ${n})
+      INSERT INTO factory_intake_stop
+        SELECT '${INSTANCE}', 's'||g, g, ${last}+2*g-3, 'person', 'user-1' FROM stops;
+      INSERT INTO factory_intake_resolution
+        SELECT s.instance_id, s.stop_id, r.owner_ordinal,
+               json_set(r.evidence_json,'$.stopId',s.stop_id,'$.generation',s.generation),
+               r.runs_digest, s.sequence+1
+        FROM factory_intake_stop s JOIN factory_intake_resolution r ON s.instance_id = r.instance_id
+        WHERE r.stop_id='s1' AND s.generation>1;
+      UPDATE factory_intake_instance SET last_sequence=${last + 2 * (n - 1)}, last_generation=${n}
+        WHERE instance_id='${INSTANCE}';
+    `);
+    const next = evidence(n + 1);
+    yield* f.intake.stop(INSTANCE, next.stopId, person);
+    const version = () => f.db.prepare("PRAGMA data_version").get()?.data_version;
+    const prior = version();
+    assert.deepStrictEqual(yield* f.intake.resolveStop(INSTANCE, next, [group([f.runA()])]), {
+      outcome: "unproven",
+      reason: "limit",
+    });
+    assert.strictEqual(version(), prior);
+    const exact = edited(f.runA(), (report) => {
+      report.interrupted.pop();
+    });
+    const save = () => f.intake.resolveStop(INSTANCE, next, [group([exact])]);
+    assert.strictEqual((yield* save()).outcome, "resolved");
+    assert.strictEqual((yield* save()).outcome, "replayed");
+    const recorded = yield* f.intake.interruptedRuns(INSTANCE);
+    assert.strictEqual(recorded.outcome, "recorded");
+    const full = evidence(n + 2);
+    yield* f.intake.stop(INSTANCE, full.stopId, person);
+    assert.deepStrictEqual(yield* f.intake.resolveStop(INSTANCE, full, [group([exact])]), {
+      outcome: "unproven",
+      reason: "limit",
+    });
+    assert.deepStrictEqual(yield* f.intake.interruptedRuns(INSTANCE), recorded);
+  }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
 );
 
 interface Row {
