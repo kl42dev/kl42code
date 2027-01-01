@@ -31,7 +31,6 @@ import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 import { boundedSnapshotProjection } from "@t3tools/shared/orchestrationV2BoundedSnapshot";
 
-import { teamHostThreadEvent, teamHostThreadProjection } from "../cloud/TeamHostView.ts";
 import {
   applyOrchestrationV2ProjectionEvent,
   applyOrchestrationV2ThreadTextDelta,
@@ -308,15 +307,10 @@ it("keeps provider continuation bindings out of client snapshots and run events"
   const projection = projectThreadProjectionForWire(raw);
   const full = { kind: "snapshot" as const, snapshotSequence: 1, projection };
   const bounded = buildBoundedThreadStreamSnapshot({ snapshotSequence: 1, projection: raw });
-  const teamHost = buildBoundedThreadStreamSnapshot({
-    snapshotSequence: 1,
-    projection: teamHostThreadProjection(raw),
-  });
   const wireBodies: Record<string, unknown> = {
     "HTTP projection": encodeProjection(projection),
     "WebSocket full snapshot": encodeThreadStreamItem(full),
     "WebSocket bounded snapshot": encodeThreadStreamItem(bounded),
-    "Team Host snapshot": encodeThreadStreamItem(teamHost),
     "linked environment snapshot": encodeThreadStreamItem(bounded),
     "Guest Share snapshot": encodeGuestStreamEvent({ type: "thread", item: bounded }),
   };
@@ -334,14 +328,6 @@ it("keeps provider continuation bindings out of client snapshots and run events"
     Object.assign(wireBodies, {
       [`WebSocket live ${type}`]: encodeThreadStreamItem(live),
       [`WebSocket replay ${type}`]: encodeThreadStreamItem(replay),
-      [`Team Host live ${type}`]: encodeThreadStreamItem({
-        ...live,
-        event: teamHostThreadEvent(live.event),
-      }),
-      [`Team Host replay ${type}`]: encodeThreadStreamItem({
-        ...replay,
-        event: projectDomainEventForWire(teamHostThreadEvent(event)),
-      }),
       [`linked environment ${type}`]: encodeThreadStreamItem(live),
       [`Guest Share ${type}`]: encodeGuestStreamEvent({ type: "thread", item: live }),
     });

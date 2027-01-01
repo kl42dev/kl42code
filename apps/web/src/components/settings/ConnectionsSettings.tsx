@@ -1,4 +1,3 @@
-import { PersonalRelayEnvironmentRows } from "./PersonalEnvironments";
 import { EnvironmentTransferPanel } from "./EnvironmentTransferPanel";
 import { errorDisplayMessage, thrownErrorMessage } from "@t3tools/client-runtime/errors";
 import { m as resolveMessage } from "~/i18n/messages";
@@ -96,7 +95,7 @@ import {
   resolveServerSelfUpdateCapability,
   supportsDesktopAppUpdate,
 } from "~/versionSkew";
-import { hasCloudPublicConfig } from "~/cloud/publicConfig";
+import { hasCloudPublicConfig, isWsConnectAvailable } from "~/cloud/publicConfig";
 import { RemoveT3ConnectEnvironmentDialog } from "../clerk/RemoveT3ConnectEnvironmentDialog";
 import { authEnvironment } from "~/state/auth";
 import { environmentCatalog } from "~/connection/catalog";
@@ -151,6 +150,9 @@ import {
   CloudRemoteEnvironmentRows,
   SavedBackendListRow,
 } from "./SavedEnvironmentRows";
+import { ConnectAccountSwitch } from "./ConnectAccountSwitch";
+import { EnvironmentSharing, PausedShares } from "./EnvironmentSharing";
+import { ConnectEnvironmentsEmptyState } from "./ConnectEnvironmentList";
 import { AddEnvironmentDialog } from "./AddEnvironmentDialog";
 import {
   type ConnectDeviceRevokeRequest,
@@ -759,10 +761,15 @@ function ConnectionsSettingsContent({
       return;
     }
     const confirmed = await requestConfirmDialog(
-      gt(
-        "Remove {environment} from this device?\nThis forgets its pairing, credentials, and cached threads here. Switch it off instead to keep it saved.",
-        { environment: environment.label },
-      ),
+      environment.entry.target._tag === "TeamHostConnectionTarget"
+        ? gt(
+            "Remove {environment} from this device?\nThis forgets its cached threads here. While it is shared with you, you can add it again from Connect.",
+            { environment: environment.label },
+          )
+        : gt(
+            "Remove {environment} from this device?\nThis forgets its pairing, credentials, and cached threads here. Switch it off instead to keep it saved.",
+            { environment: environment.label },
+          ),
       { variant: "destructive" },
     );
     if (confirmed === true) await removeSavedBackend(environment);
@@ -1412,6 +1419,12 @@ function ConnectionsSettingsContent({
               />
             ) : null}
             {accessEnvironment ? (
+              <div className="px-3 empty:hidden sm:px-4">
+                <ConnectAccountSwitch environment={accessEnvironment} />
+                <EnvironmentSharing environmentId={accessEnvironment.environmentId} />
+              </div>
+            ) : null}
+            {accessEnvironment ? (
               <details className="group px-3 sm:px-4">
                 <summary className="flex min-h-11 cursor-pointer list-none items-center gap-2 rounded-md text-sm font-medium outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring [&::-webkit-details-marker]:hidden">
                   <T>Permissions</T>
@@ -1852,6 +1865,10 @@ function ConnectionsSettingsContent({
           </div>
         }
       >
+        <PausedShares
+          listed={listedEnvironments.map(({ environmentId }) => environmentId)}
+          onShowList={() => setPickedEnvironmentsView("list")}
+        />
         {environmentsView === "map" ? (
           <EnvironmentsMap
             footerId={searchableSetting("linked-environments").id}
@@ -1897,8 +1914,10 @@ function ConnectionsSettingsContent({
             />
           </>
         )}
+        {savedEnvironments.length === 0 && isWsConnectAvailable() ? (
+          <ConnectEnvironmentsEmptyState />
+        ) : null}
       </SettingsSection>
-      <PersonalRelayEnvironmentRows />
       <EnvironmentTransferPanel environments={environments} onAddRoute={openAddRoute} />
       {hasCloudPublicConfig() ? (
         <RemoveT3ConnectEnvironmentDialog

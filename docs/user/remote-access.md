@@ -112,8 +112,8 @@ system or phone model.
 Older sessions may lack these details. If individual sign-out is missing, the relay needs an update.
 
 Signing out of Connect leaves devices signed in to your personal machines. To remove that
-access, revoke the device under **Sharing & access** on each machine. Team server access
-cannot renew through the signed-out session. Existing leases expire within five minutes.
+access, revoke the device under **Sharing & access** on each machine. Access to environments that
+teams share with you cannot renew through the signed-out session and ends within five minutes.
 
 Under **Teams**, installation administrators can create, archive and restore teams. Team
 administrators can rename their team and manage its roster. To add someone, open **Add member**,
@@ -126,16 +126,15 @@ an installation administrator can inspect it, preview transfer to a team they ad
 preview permanent deletion. Inspections appear in the action record. Installation and team
 administrators can view the records available to their role when the relay supports it.
 
-Sign in to your relay and open a server listed under **Team servers**. When you
-belong to several teams, servers are grouped by team; if a host is linked to more
-than one of your teams, choose the team you want to connect through. A grant gives
-you direct access over one of the host's approved HTTPS addresses, including a
-reachable address on a private network.
+Machines your teams share with you are environments like your own. Add them from Connect, as
+described under [Add environments from Connect](#add-environments-from-connect). A grant gives you
+direct access over one of the host's approved HTTPS addresses, including a reachable address on a
+private network.
 
-Once connected, a team server is an environment like any other. Its projects and threads appear in
-the sidebar, search and the new-thread picker on web, desktop and mobile, and open in the normal
-conversation. It is listed under **Settings → Environments**, where you can switch it off or remove
-it. **Disconnect** in **Settings → Connect** also removes it.
+Once added, a shared environment's projects and threads appear in the sidebar, search and the
+new-thread picker on web, desktop and mobile, and open in the normal conversation. Under **Settings →
+Environments** its row names the team that shares it. You can switch it off or remove it there; its
+owner manages updates, sharing and devices.
 
 The app keeps your shared environments and reconnects them while you are signed in. When you see:
 
@@ -147,73 +146,83 @@ The app keeps your shared environments and reconnects them while you are signed 
 
 If you have your own access to the same machine, the app always uses that instead of the team's.
 
-**Viewer** can read the host's shared threads and the changes of each turn. **Trusted Operator** can
-also start threads, including in a scratch project, send messages, answer approvals and questions,
-stop runs, rename threads, and run agents with the authority of the account running T3 Code. Files,
-terminals, Git, attachments, settling or deleting threads, and changing projects stay with people who
-have their own access to the machine.
+### Share an environment with a team
 
-Every team linked to
-a host sees the same threads on that machine, so share environments whose projects
-and thread history are suitable for every linked team.
+You can share a machine when you are its owner and an administrator of the team. The first time a
+machine is shared, you also need to be an installation administrator, and it needs an HTTPS address
+that the members can reach. If something is missing, the dialog says who can help.
 
-To share a host with its first team, open **Manage team servers** as an administrator
-with an administrator connection to the host. Enter the HTTPS addresses members can
-reach and choose the highest profile the host will allow. Review the relay key before
-approving on the host, verify the host key fingerprint, and complete enrollment.
+Under **Settings → Environments**, open the environment's menu and choose **Share with a team**. For
+the machine that runs the app, use **Share** under **Sharing & access**. On mobile, open the
+environment first. Pick the team and the members who get access, then select **Share**. If a step
+fails, **Try again** continues where it stopped.
 
-To link an enrolled host to an additional team, a team administrator starts a link
-for their team with a chosen access ceiling, and the host administrator approves it
-on the host after reviewing the team name, team identifier, ceiling, and shared-thread notice. When
-the team administrator and host administrator use different devices, copy the link
-challenge to the host administrator for approval and paste the resulting approval
-proof back to complete the link. Both copied values are signed for that link, expire
-in five minutes, and work once. Grant each member their profile within that team
-once the link is active.
+Members work on the environment as you do: projects, threads, agents, files, terminals and Git.
+Before you share, know that:
 
-Revoking a grant stops renewal, and any session already issued expires within its
-short lease. Detaching a team on the relay stops new access for that team; detaching
-it on the host ends that team's active sessions immediately without disconnecting
-other linked teams. Disabling the host on the relay stops new access for all linked
-teams; unlinking the host on the host machine ends active sessions for all linked
-teams. Installation administrators can view and disable any enrolled team server under
-**Team servers in this installation**, including when its primary team is archived. Work already started by an agent continues on the host.
+- Members can run commands on the machine as your user account.
+- Everyone in every team it is shared with sees the same threads.
+- Somebody with a terminal can create access of their own, such as a new sign-in. Stopping sharing
+  does not undo that, so check the paired devices under **Sharing & access** afterwards.
 
-### Connect your own environments
+Updating, restarting, sharing and managing devices stay with you.
 
-With a Connect relay that supports it, you can keep a list of your own machines in your account
-and open them on any device where you sign in, without a pairing code for each one. The relay keeps
-the list and vouches for your account when a device signs in to a machine, so it has to be online for
-that first sign-in. It does not carry your work: each device connects to the machine directly and must
-be able to reach one of its addresses, for example over your tailnet.
+To add or remove people later, open the environment's routes and select **Members** next to the
+team. On mobile, open the environment instead. For the machine that runs the app, the teams are under
+**Sharing & access**. Somebody you remove loses access through that team within five minutes.
+**Stop sharing** ends the team's sessions at once. Somebody who also has access through another team
+keeps it. The team you shared with first carries the others, so stopping that one ends them all. Work
+that an agent already started continues on the machine.
 
-To put your machines in the account:
+If Connect cannot be reached or refuses, sharing still ends on the machine, and Connect only keeps a
+listing that gives no access. **Try again** removes it. If you may not remove it, the message says
+whom to ask.
 
-1. On a device that already has full access to them, sign in under **Settings → Connect**.
-2. Under **Personal environments**, open **Manage my relay environments** and choose **Enroll all
-   eligible**, or **Enroll** for a single machine.
-3. Check the names and addresses. Keep only the addresses your other devices can reach.
+After an update that changes what members can do, your shares pause until you confirm them, for each
+team. **Settings → Environments** says so at the top, and **Review** leads to the first one. If a row
+offers **Share again** instead, choose the members again. Until you confirm, members see that the
+environment waits for its owner. They reconnect when they return to the app, or with **Retry**.
 
-An older machine asks for a T3 Code update before you can enroll it.
+Installation administrators find every shared environment under **Settings → Connect**, with **Show
+shared environments**, and can **Disable** one there, also when its owner is away. All its teams lose
+access within five minutes.
 
-On another device, sign in to the same account. **Settings → Connect** and **Settings →
-Environments** list your machines and whether this device can reach them. **Connect all** adds every
-reachable machine that is not saved yet and tells you how many were added, already saved or out of
-reach. A machine that is already on this device shows **Already saved**, whether or not it can be
-reached right now. **Refresh** checks the others again. If a browser page on HTTPS cannot open a machine that only has HTTP
-addresses, use the desktop or mobile app, or enroll an HTTPS address. **Team servers** also have
-**Connect all**.
+### Add environments from Connect
+
+Sign in under **Settings → Connect**, then open **Settings → Environments → Add environment** and use
+**From Connect**. On a device with no environments yet, the list is already on the Environments
+screen. It offers your own machines and those your teams share that this device does not have.
+Choose the ones you want and select **Add**; nothing is added by itself.
+
+Your own machines are checked first, and those this device can reach are already selected.
+**Refresh** checks again. If a browser page on HTTPS cannot open a machine that only has HTTP
+addresses, use the desktop or mobile app, or give the machine an HTTPS address. When a machine is
+both yours and shared, your own access is used.
+
+### Keep your machines in your Connect account
+
+With a Connect relay that supports it, your account can hold a list of your own machines, so your
+other devices can add them without a pairing code for each one. The relay keeps the list and vouches
+for your account when a device signs in to a machine, so it has to be online for that first sign-in.
+It does not carry your work: each device connects to the machine directly and must be able to reach
+one of its addresses, for example over your tailnet.
+
+On a device that already has full access to the machine, open it under **Settings → Environments**,
+expand its routes on web or desktop, and turn on **Keep in my Connect account**. Check the name and
+addresses, and keep only the addresses your other devices can reach. For the machine you are on, the
+switch is under **Settings → Sharing & access**. An older machine asks for a T3 Code update first.
 
 Use **Edit addresses** after a machine moves; connected devices stay signed in. New devices use the
 new addresses. A device that saved the machine earlier keeps the addresses it has, so give it the new
 one with **Add route** in the machine's route list. **Sign in again** appears only when the machine
 ended this device's session, for example after you revoked it. A new address does not need it.
 
-**Remove** takes the machine out of the account and signs out the devices that connected through it.
-When this device cannot reach the machine, you can only remove it from the account: devices already
-signed in keep their access. To end it, connect to the machine and choose **Remove** for it under
-**Manage my relay environments**, or revoke the devices under **Sharing & access** on that machine.
-Signing out of Connect does not sign a device out of your machines either.
+Turning the switch off takes the machine out of the account and signs out the devices that connected
+through it. When the machine cannot be reached, you can only remove it from the account: devices
+already signed in keep their access. To end it, connect to the machine and choose **Sign out devices**
+below the switch, or revoke the devices under **Sharing & access** on that machine. A machine that is
+not on this device can be removed from the account in the **From Connect** list. Signing out of
+Connect does not sign a device out of your machines either.
 
 ## NetBird
 

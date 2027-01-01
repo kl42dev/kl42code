@@ -26,6 +26,7 @@ import type {
   EnvironmentProject,
   EnvironmentThreadShell,
 } from "@t3tools/client-runtime/state/shell";
+import { inTeamScope, type TeamScope } from "@t3tools/client-runtime/state/team-scope";
 import {
   EnvironmentId,
   ProjectId,
@@ -46,6 +47,7 @@ import { useProjects, useServerConfigs } from "../../state/entities";
 import { mobilePreferencesAtom, saveMobilePreferences } from "../../state/preferences";
 import { projectEnvironment } from "../../state/projects";
 import { environmentServerConfigsAtom, serverEnvironment } from "../../state/server";
+import { readTeamScope } from "../../state/team-scope";
 import { useAtomCommand } from "../../state/use-atom-command";
 import { useWorkspaceEnvironments, workspaceConnections } from "../../state/workspace";
 import type { WorkspaceEnvironment } from "../../state/workspaceModel";
@@ -182,7 +184,8 @@ export function useMobileRouteSidebarMode(
   return followedMode ?? mode;
 }
 
-export function useMobileChatEnvironments() {
+/** Offers every environment for Chat unless given the list's team scope. */
+export function useMobileChatEnvironments(scope?: TeamScope) {
   const workspaceEnvironments = useWorkspaceEnvironments();
   const serverConfigs = useServerConfigs();
   const projects = useProjects();
@@ -194,7 +197,7 @@ export function useMobileChatEnvironments() {
     : null;
 
   const candidates = buildMobileChatEnvironmentCandidates(
-    workspaceEnvironments,
+    scope ? inTeamScope(scope, workspaceEnvironments) : workspaceEnvironments,
     serverConfigs,
     lastKnownOfferChat,
   );
@@ -276,7 +279,10 @@ function resolveCurrentMobileChatResolution(
   const preferredEnvironmentId = AsyncResult.isSuccess(preferencesResult)
     ? (preferencesResult.value.primaryChatEnvironmentId ?? null)
     : null;
-  const environments = appAtomRegistry.get(workspaceConnections.environmentsAtom);
+  const environments = inTeamScope(
+    readTeamScope(),
+    appAtomRegistry.get(workspaceConnections.environmentsAtom),
+  );
   const serverConfigs = appAtomRegistry.get(environmentServerConfigsAtom);
   const candidates = buildMobileChatEnvironmentCandidates(
     environments,

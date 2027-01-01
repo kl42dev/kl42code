@@ -18,8 +18,7 @@ import * as Effect from "effect/Effect";
 import type * as Fiber from "effect/Fiber";
 import { Atom, type AtomRegistry } from "effect/reactivity";
 
-import { managedRelaySessionAtom, type WsConnectSessionExpiry } from "./managedRelayState.ts";
-import type { TeamHostDetachOutcome } from "./teamHostAdmin.ts";
+import { managedRelaySessionAtom } from "./managedRelayState.ts";
 import { createWsConnectAuthClient } from "./wsConnectAuthClient.ts";
 import { isWsConnectRequestError, WsConnectRequestError } from "./wsConnectHttp.ts";
 import {
@@ -115,10 +114,6 @@ export const wsConnectInstallationAdminAtom = Atom.map(
   wsConnectAccountAtom,
   ({ account, installationAdminRefused }) => account?.role === "admin" && !installationAdminRefused,
 );
-
-export const teamHostDetachOutcomeAtom = Atom.make<
-  (WsConnectSessionExpiry & { readonly outcome: TeamHostDetachOutcome }) | null
->(null).pipe(Atom.keepAlive, Atom.withLabel("ws-connect:team-host-detach-outcome"));
 
 export const wsConnectOriginAtom = Atom.make<string | null>(null).pipe(
   Atom.keepAlive,
@@ -277,7 +272,6 @@ export function createWsConnectSessionController({
     expiry?.interruptUnsafe();
     expiry = undefined;
     clearRetryWait();
-    registry.set(teamHostDetachOutcomeAtom, null);
     registry.set(managedRelaySessionAtom, null);
     registry.set(wsConnectSettingsSessionAtom, null);
     relayStore.reset(false);
@@ -359,10 +353,7 @@ export function createWsConnectSessionController({
 
     const changedToken = token !== active?.token;
     const lifetime = active?.lifetime ?? Symbol();
-    if (previousAccount === null) {
-      registry.set(teamHostDetachOutcomeAtom, null);
-      relayStore.reset(false);
-    }
+    if (previousAccount === null) relayStore.reset(false);
     active = { token, expiresAtMillis, lifetime };
     canRestore = false;
     if (changedToken) rejectedDuringChange = false;
@@ -384,12 +375,9 @@ export function createWsConnectSessionController({
               return null;
             }),
           ),
-        onUnauthorized: (rejected, onExpired) => {
+        onUnauthorized: (rejected) => {
           if (issued !== revision || active?.token !== rejected || rejected !== token) return;
           void rejectSession();
-          if (revision === issued + 1 && active === null && state().error === "sessionExpired") {
-            onExpired?.({ origin, accountId: account.userId, lifetime });
-          }
         },
         relayData: {
           capabilities: (refresh) => {

@@ -7,6 +7,7 @@ import { memo } from "react";
 import { Link, useLocation, useNavigate } from "@tanstack/react-router";
 
 import { useAtomValue } from "@effect/atom-react";
+import type { ScopeTeam } from "@t3tools/client-runtime/state/team-scope";
 import { useSidebarMode } from "../../hooks/useChatMode";
 import { useEnvironmentIdentificationMode } from "../../hooks/useSettings";
 import { shortcutLabelForCommand } from "../../keybindings";
@@ -40,6 +41,7 @@ import { readPullRequestListPreferences } from "../pullRequest/pullRequestListPr
 import { readIssueListPreferences } from "../issue/issueListPreferences";
 import { IssueGlyph } from "../issue/issuePresentation";
 import { isSidebarUtilityPage, useNavigateToMainApp } from "./mainAppLocation";
+import { SidebarTeamSwitcher } from "./SidebarTeamSwitcher";
 import { SidebarThreadUndoNotice } from "./SidebarThreadUndoNotice";
 import { SidebarProviderUpdatePill } from "./SidebarProviderUpdatePill";
 import { SidebarUpdateArchitectureWarning, SidebarUpdatePill } from "./SidebarUpdatePill";
@@ -48,8 +50,15 @@ import { observeResize } from "~/lib/observeResize";
 
 export const SidebarChromeHeader = memo(function SidebarChromeHeader({
   isElectron,
+  teams,
+  team,
+  onSelectTeam,
 }: {
   isElectron: boolean;
+  /** Empty without a team, which leaves the header as it is for one user. */
+  teams: ReadonlyArray<ScopeTeam>;
+  team: ScopeTeam | null;
+  onSelectTeam: (teamId: string | null) => void;
 }) {
   const stageLabel = useEnvironmentStageLabel();
   const environmentIdentificationMode = useEnvironmentIdentificationMode();
@@ -63,7 +72,8 @@ export const SidebarChromeHeader = memo(function SidebarChromeHeader({
       ? resolveEnvironmentIdentificationPillLabel(stageLabel)
       : null;
 
-  return (
+  const onBackdrop = backdropVariant !== null;
+  const titleRow = (
     <div
       className={cn(
         "relative flex h-[var(--workspace-topbar-height)] shrink-0 flex-row items-center gap-2 pr-3",
@@ -79,7 +89,12 @@ export const SidebarChromeHeader = memo(function SidebarChromeHeader({
         />
       </div>
       <div className="relative z-10 flex h-8 min-w-0 flex-1 flex-wrap content-start items-center gap-x-2 overflow-hidden py-0.5">
-        <div className="flex shrink-0 items-center gap-1">
+        <div
+          className={cn(
+            "flex items-center gap-1",
+            teams.length > 0 ? "min-w-0 flex-1" : "shrink-0",
+          )}
+        >
           <SidebarBrand onBackdrop={backdropVariant !== null} />
           {isElectron ? (
             <div className="hidden items-center md:flex">
@@ -87,7 +102,16 @@ export const SidebarChromeHeader = memo(function SidebarChromeHeader({
               <HistoryNavigationButton direction="forward" onBackdrop={backdropVariant !== null} />
             </div>
           ) : null}
-          <SidebarModeSwitch onBackdrop={backdropVariant !== null} />
+          {teams.length > 0 ? (
+            <SidebarTeamSwitcher
+              teams={teams}
+              team={team}
+              onSelect={onSelectTeam}
+              onBackdrop={onBackdrop}
+            />
+          ) : (
+            <SidebarModeSwitch onBackdrop={onBackdrop} />
+          )}
         </div>
         {pillLabel ? (
           <div className="ml-1 flex h-7 items-center">
@@ -98,6 +122,15 @@ export const SidebarChromeHeader = memo(function SidebarChromeHeader({
         ) : null}
       </div>
     </div>
+  );
+  if (teams.length === 0) return titleRow;
+  return (
+    <>
+      {titleRow}
+      <div className="flex shrink-0 px-2.5 pt-1">
+        <SidebarModeSwitch onBackdrop={false} />
+      </div>
+    </>
   );
 });
 

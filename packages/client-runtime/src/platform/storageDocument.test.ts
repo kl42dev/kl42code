@@ -410,7 +410,7 @@ describe("ConnectionCatalogDocument", () => {
   });
 
   it("keeps shared environments where an older client does not see them", () => {
-    const share = teamHostTarget();
+    const share = teamHostTarget({ profile: "full-access" });
     const own = { ...EMPTY_CONNECTION_CATALOG_DOCUMENT, targets: [RELAY_TARGET] };
     const document = registerTeamHostInCatalog(own, [share]);
     const encoded = encodeCatalogDocument(document);
@@ -420,7 +420,7 @@ describe("ConnectionCatalogDocument", () => {
     // A newer client's access level must not cost this one the user's own environments.
     const newer = {
       ...encoded,
-      teamHosts: [{ ...encoded.teamHosts![0]!, profile: "full-access" }],
+      teamHosts: [{ ...encoded.teamHosts![0]!, profile: "future-level" }],
     };
     expect(catalogTargets(decodeCatalogDocument(newer))).toEqual([RELAY_TARGET]);
   });

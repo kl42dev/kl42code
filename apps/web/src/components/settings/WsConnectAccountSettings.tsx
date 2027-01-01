@@ -1,15 +1,13 @@
-import { useAtomSet, useAtomValue } from "@effect/atom-react";
+import { useAtomValue } from "@effect/atom-react";
 import {
   formatWsConnectAccountLabel,
   wsConnectDeviceLabel,
-  teamHostDetachOutcomeAtom,
   type WsConnectAccountState,
   type WsConnectAddressSettings,
   type WsConnectSessionController,
   wsConnectAccountAtom,
   wsConnectAddressAtom,
   wsConnectInstallationAdminAtom,
-  wsConnectMyTeamsAtom,
   wsConnectOriginAtom,
   wsConnectSettingsCapabilitiesAtom,
   wsConnectSettingsSessionAtom,
@@ -29,12 +27,9 @@ import { currentClientMetadata } from "../../connection/platform";
 import { ensureLocalApi } from "../../localApi";
 import { Button } from "../ui/button";
 import { Input } from "../ui/input";
-import { PersonalEnvironmentsPanel } from "./PersonalEnvironments";
 import { SettingsSection } from "./settingsLayout";
 import { useSearchableSetting } from "./settingsSearch";
-import { DetachResultBanner } from "./TeamHostAdminPanel";
-import { TeamHostManagement } from "./TeamHostManagement";
-import { TeamHostMemberPanel } from "./TeamHostMemberPanel";
+import { SharedEnvironments } from "./SharedEnvironments";
 import { WsConnectAccounts } from "./WsConnectAccounts";
 import { WsConnectActivation } from "./WsConnectActivation";
 import { WsConnectAudit } from "./WsConnectAudit";
@@ -123,11 +118,11 @@ function RelayAddressForm({ settings }: { readonly settings: WsConnectAddressSet
       ensureLocalApi().dialogs.confirm(
         next === null
           ? gt(
-              "Remove the Connect relay address {previous}? This signs you out and disconnects you from team servers.",
+              "Remove the Connect relay address {previous}? This signs you out and disconnects you from shared environments.",
               { previous },
             )
           : gt(
-              "Change the Connect relay from {previous} to {next}? This signs you out and disconnects you from team servers.",
+              "Change the Connect relay from {previous} to {next}? This signs you out and disconnects you from shared environments.",
               { previous, next },
             ),
       ),
@@ -215,21 +210,10 @@ function AccountPanel({
   readonly capabilities: WsConnectCapabilities | null;
 }) {
   const gt = useGT();
-  const detachOutcome = useAtomValue(teamHostDetachOutcomeAtom);
-  const setDetachOutcome = useAtomSet(teamHostDetachOutcomeAtom);
   const { account, pending } = state;
   const busy = pending !== null;
-  const signedOutDetach =
-    !account && state.error === "sessionExpired" && detachOutcome?.origin === origin
-      ? detachOutcome.outcome
-      : null;
   const invitations = capabilities?.accountAdminV2 === true;
   const settings = useAtomValue(wsConnectSettingsSessionAtom);
-  const teams = useAtomValue(wsConnectMyTeamsAtom).value?.teams;
-  const canManageTeamServers =
-    account?.role === "admin" ||
-    (capabilities?.teamHostLinksV1 === true &&
-      teams?.some(({ archivedAt, role }) => archivedAt === null && role === "admin"));
   const isInstallationAdmin = useAtomValue(wsConnectInstallationAdminAtom);
   const metadata = currentClientMetadata();
   const computerName = metadata.surface === "desktop" ? DESKTOP_COMPUTER_NAME : undefined;
@@ -244,9 +228,6 @@ function AccountPanel({
   );
   return (
     <>
-      {signedOutDetach ? (
-        <DetachResultBanner result={signedOutDetach} onDismiss={() => setDetachOutcome(null)} />
-      ) : null}
       {account ? (
         <div key={account.userId} className="space-y-4">
           <div className="flex flex-wrap items-center justify-between gap-2">
@@ -302,8 +283,6 @@ function AccountPanel({
               auditAvailable={capabilities.auditV1 === true}
             />
           ) : null}
-          {capabilities?.personalHostsV1 ? <PersonalEnvironmentsPanel /> : null}
-          {origin.startsWith("https:") ? <TeamHostMemberPanel /> : null}
           {isInstallationAdmin ? (
             <>
               {invitations && settings ? (
@@ -327,16 +306,13 @@ function AccountPanel({
                   busy={busy}
                 />
               ) : null}
+              {capabilities?.teamHostLinksV1 && settings && origin.startsWith("https:") ? (
+                <SharedEnvironments key={`shared:${settings.key}`} />
+              ) : null}
               {capabilities?.auditV1 && settings ? (
                 <WsConnectAudit key={`audit:${settings.key}`} settings={settings} />
               ) : null}
             </>
-          ) : null}
-          {origin.startsWith("https:") && canManageTeamServers ? (
-            <TeamHostManagement
-              users={state.users}
-              onLoadUsers={() => void controller.listUsers()}
-            />
           ) : null}
         </div>
       ) : (

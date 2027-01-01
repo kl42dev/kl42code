@@ -181,6 +181,23 @@ export const AuthStandardClientScopes = [
   AuthRelayWriteScope,
 ] as const;
 
+const teamHostOwnerScopes = new Set<string>([
+  AuthAccessReadScope,
+  AuthAccessWriteScope,
+  AuthRelayWriteScope,
+  AuthEnvironmentMaintainScope,
+  AuthRelayConfigureScope,
+  AuthPeerDeviceShareScope,
+]);
+
+export const AuthTeamHostClientScopes = AuthStandardClientScopes.filter(
+  (scope) => !teamHostOwnerScopes.has(scope),
+);
+
+export const isTeamHostFullAccess = (scopes: ReadonlyArray<string>) =>
+  !scopes.some((scope) => teamHostOwnerScopes.has(scope)) &&
+  AuthTeamHostClientScopes.every((scope) => scopes.includes(scope));
+
 export const AuthAdministrativeClientScopes = [
   ...AuthStandardClientScopes,
   AuthRelayConfigureScope,

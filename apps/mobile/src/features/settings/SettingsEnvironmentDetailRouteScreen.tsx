@@ -37,6 +37,8 @@ import { environmentSession, useEnvironmentScope, readEnvironmentScope } from ".
 import { useAtomCommand } from "../../state/use-atom-command";
 import { useRemoteConnections } from "../../state/use-remote-environment-registry";
 import { ConnectionEnvironmentRow } from "../connection/ConnectionEnvironmentRow";
+import { ConnectAccountSection } from "./ConnectAccountSection";
+import { EnvironmentSharingSection } from "./EnvironmentSharingSection";
 import { EnvironmentRoutesSection } from "./EnvironmentRoutesSection";
 import { OutdatedServerUpdateSection } from "./OutdatedServerUpdateSection";
 import { ListActionRow as SettingsActionRow } from "../../components/ui/ListActionRow";
@@ -49,6 +51,7 @@ import {
   supportsEnvironmentUpdate,
   supportsExactEnvironmentUpdate,
 } from "./environment-maintenance";
+import { useSelectSettingsEnvironment } from "./settings-environment-filter";
 import { environmentReleaseCheckAtom, releaseCheckValue } from "./environmentUpdateCheck";
 
 export function SettingsEnvironmentDetailRouteScreen({
@@ -69,6 +72,7 @@ function EnvironmentDetail({ environmentId }: { readonly environmentId: Environm
   const messages = useMessages();
   const insets = useSafeAreaInsets();
   const navigation = useNavigation();
+  const selectSettingsEnvironment = useSelectSettingsEnvironment();
   const connections = useRemoteConnections();
   const environment = connections.connectedEnvironments.find(
     (entry) => entry.environmentId === environmentId,
@@ -77,9 +81,8 @@ function EnvironmentDetail({ environmentId }: { readonly environmentId: Environm
   const session = useAtomValue(environmentSession.sessionStateValueAtom(environmentId));
   const sessionResult = useAtomValue(environmentSession.sessionStateAtom(environmentId));
   const updateState = useAtomValue(serverEnvironment.updateStateAtom(environmentId));
-  const outdated =
-    useAtomValue(environmentPresentations.presentationAtom(environmentId))?.entry
-      .serverUpdateRequired === true;
+  const entry = useAtomValue(environmentPresentations.presentationAtom(environmentId))?.entry;
+  const outdated = entry?.serverUpdateRequired === true;
   const isTeamShare = useIsTeamShare(environmentId);
   const updateServer = useAtomCommand(serverEnvironment.updateServer);
   const updateProvider = useAtomCommand(serverEnvironment.updateProvider);
@@ -222,13 +225,17 @@ function EnvironmentDetail({ environmentId }: { readonly environmentId: Environm
                 environment={environment}
                 expanded={connectionExpanded}
                 onToggle={() => setConnectionExpanded((value) => !value)}
+                onOpenProviders={() => {
+                  selectSettingsEnvironment(environmentId);
+                  navigation.navigate("SettingsProviderAccounts");
+                }}
                 onReconnect={connections.onReconnectEnvironment}
                 onRemove={connections.onRemoveEnvironmentPress}
                 onSetEnabled={connections.onSetEnvironmentEnabled}
                 onUpdate={connections.onUpdateEnvironment}
               />
             </SettingsSection>
-            {isTeamShare ? null : (
+            {entry?.target._tag === "TeamHostConnectionTarget" ? null : (
               <EnvironmentRoutesSection
                 environmentId={environmentId}
                 connected={connected}
@@ -237,6 +244,8 @@ function EnvironmentDetail({ environmentId }: { readonly environmentId: Environm
                 }
               />
             )}
+            <ConnectAccountSection environmentId={environmentId} />
+            <EnvironmentSharingSection environmentId={environmentId} />
             {outdated ? (
               <OutdatedServerUpdateSection
                 environmentId={environmentId}

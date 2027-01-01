@@ -1,4 +1,7 @@
-import { EnvironmentAuthInvalidError } from "@t3tools/contracts";
+import {
+  EnvironmentAuthInvalidError,
+  EnvironmentOperationForbiddenError,
+} from "@t3tools/contracts";
 import {
   RelayEnvironmentEndpointUnavailableError,
   type RelayProtectedError,
@@ -15,6 +18,7 @@ import {
   type SupervisorConnectionState,
 } from "./model.ts";
 import { signInToConnect, teamAccessEnded, waitingForConnect } from "./teamHostAuthorization.ts";
+import { mapTeamHostError } from "./teamHostProtocol.ts";
 import { ManagedRelayRequestFailedError } from "../relay/managedRelay.ts";
 import { RemoteEnvironmentAuthFetchError } from "../rpc/http.ts";
 
@@ -96,16 +100,41 @@ describe("presentConnectionDiagnosis", () => {
     ]);
   });
 
-  it.each([waitingForConnect(), teamAccessEnded(), signInToConnect()])(
-    "leaves a team share's Connect state to its own text: $message",
-    (failure) => {
-      expect(
-        presentConnectionDiagnosis({
-          hostLabel: "Mac mini",
-          state: backoff(failure),
-          via: "direct",
-          isTeamShare: true,
+  it.each([
+    waitingForConnect(),
+    teamAccessEnded(),
+    signInToConnect(),
+    teamAccessEnded({ hop: "server" }),
+    new ConnectionTransientError({
+      reason: "session-pending",
+      detail: "The team session is being replaced.",
+      hop: "server",
+      via: "direct",
+    }),
+  ])("leaves a team share's Connect state to its own text: $message", (failure) => {
+    expect(
+      presentConnectionDiagnosis({
+        hostLabel: "Mac mini",
+        state: backoff(failure),
+        via: "direct",
+        isTeamShare: true,
+      }),
+    ).toBeNull();
+  });
+
+  it.each([{ isTeamShare: true }, {}])(
+    "never offers device approval for a share its owner has to confirm: %j",
+    (share) => {
+      const lastFailure = mapTeamHostError(
+        new EnvironmentOperationForbiddenError({
+          code: "operation_forbidden",
+          reason: "team_host_confirmation_required",
+          traceId: "trace-1",
         }),
+      );
+      const state = { ...backoff(lastFailure), phase: "blocked" as const, retryAt: null };
+      expect(
+        presentConnectionDiagnosis({ hostLabel: "Mac mini", state, via: "direct", ...share }),
       ).toBeNull();
     },
   );

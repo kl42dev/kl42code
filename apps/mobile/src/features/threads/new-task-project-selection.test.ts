@@ -219,14 +219,17 @@ describe("resolveDraftProjectSelection", () => {
     ).toEqual({ kind: "select", project: projects[0] });
   });
 
-  it("dismisses the draft when the first picker closes without a choice", () => {
-    expect(
-      resolveDraftProjectSelection(null, projects, [makeScope(projects)], {
-        ...draft,
-        pickerClosed: true,
-      }),
-    ).toEqual({ kind: "dismiss" });
-  });
+  it.each([undefined, "share"])(
+    "dismisses the draft when the first picker closes without a choice (share: %s)",
+    (incomingShareId) => {
+      expect(
+        resolveDraftProjectSelection(null, projects, [makeScope(projects)], {
+          incomingShareId,
+          pickerClosed: true,
+        }),
+      ).toEqual({ kind: "dismiss" });
+    },
+  );
 
   it("keeps the draft when the picker closes after a choice", () => {
     expect(
@@ -235,16 +238,6 @@ describe("resolveDraftProjectSelection", () => {
         pickerClosed: true,
       }),
     ).toEqual({ kind: "preserve" });
-  });
-
-  it("keeps a share draft asking for a project when its picker closes without a choice", () => {
-    const scopes = [makeScope([projects[0]!]), makeScope([projects[1]!])];
-    expect(
-      resolveDraftProjectSelection(null, projects, scopes, {
-        incomingShareId: "share",
-        pickerClosed: true,
-      }),
-    ).toEqual({ kind: "pick" });
   });
 
   it("starts a share draft in the last project when Use last project is on", () => {
@@ -268,6 +261,24 @@ describe("resolveDraftProjectSelection", () => {
     const archived = [projects[0]!, { ...projects[1]!, archivedAt: "2026-07-02T00:00:00.000Z" }];
     expect(resolveDraftProjectSelection(null, archived, scopes, shareDraft)).toEqual({
       kind: "pick",
+    });
+  });
+
+  // Selecting binds the draft, and a bound share draft uploads its files before Send.
+  it.each([
+    ["the last project is on a team's machine and the list shows Personal", "own", "shared"],
+    ["the last project is the user's own and the list shows a team", "shared", "own"],
+  ])("asks for a share draft's project when %s", (_name, listed, last) => {
+    const all = [makeProject("one", listed), makeProject("two", listed), makeProject("last", last)];
+    const scopes = [makeScope([all[0]!]), makeScope([all[1]!])];
+    const shareDraft = {
+      incomingShareId: "share",
+      pickerClosed: false,
+      lastProject: { environmentId: last, projectId: "last" },
+    };
+    expect(resolveDraftProjectSelection(null, all, scopes, shareDraft)).toEqual({ kind: "pick" });
+    expect(resolveDraftProjectSelection(`${last}:last`, all, scopes, shareDraft)).toEqual({
+      kind: "preserve",
     });
   });
 });

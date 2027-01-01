@@ -1,7 +1,6 @@
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
-import { EnvironmentId } from "@t3tools/contracts";
-import { TEAM_HOST_PERMISSIONS } from "@t3tools/contracts/teamHostAccess";
+import { AuthTeamHostClientScopes, EnvironmentId } from "@t3tools/contracts";
 import * as Clock from "effect/Clock";
 import { withDurableTransaction } from "@t3tools/shared/nodeSqliteClient";
 import { expect, it } from "@effect/vitest";
@@ -890,45 +889,44 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("live RPC session
         expect(yield* check).toBe(false);
       }).pipe(Effect.provide(Layer.merge(fixtures, TestClock.layer()))),
   );
-  it.effect.each(["viewer", "trusted-operator"] as const)(
-    "rechecks the stored %s profile before trusting the writer",
-    (profile) =>
-      Effect.gen(function* () {
-        const sessions = yield* SessionStore.SessionStore;
-        const sql = yield* SqlClient.SqlClient;
-        const teamHost = { enrollmentId: "a".repeat(32), profile };
-        const proofKeyThumbprint = "team-key";
-        const issued = yield* sessions.issue({
-          subject: "team-host",
-          method: "dpop-access-token",
-          proofKeyThumbprint,
-          scopes: TEAM_HOST_PERMISSIONS[profile],
-        });
-        yield* sql`UPDATE auth_sessions SET team_enrollment_id = ${teamHost.enrollmentId}
+  it.effect("rechecks a shared session before trusting the writer", () =>
+    Effect.gen(function* () {
+      const profile = "trusted-operator" as const;
+      const sessions = yield* SessionStore.SessionStore;
+      const sql = yield* SqlClient.SqlClient;
+      const teamHost = { enrollmentId: "a".repeat(32), profile };
+      const proofKeyThumbprint = "team-key";
+      const issued = yield* sessions.issue({
+        subject: "team-host",
+        method: "dpop-access-token",
+        proofKeyThumbprint,
+        scopes: AuthTeamHostClientScopes,
+      });
+      yield* sql`UPDATE auth_sessions SET team_enrollment_id = ${teamHost.enrollmentId}
         WHERE session_id = ${issued.sessionId}`;
-        const ticket = yield* sessions.issueWebSocketToken(issued.sessionId, {
-          audience: "rpc",
-          proofKeyThumbprint,
-          teamHost,
-        });
-        const handshake = {
-          ...(yield* sessions.verifyWebSocketToken(ticket.token)),
-          teamHost: {
-            ...teamHost,
-            deadlineNanos: (yield* Clock.monotonicTimeNanos) + 60_000_000_000n,
-          },
-        };
-        const proof = yield* sessions.proveLiveRpcSession(handshake);
-        expect(proof.authority).toBe(profile);
-        const check = withDurableTransaction(sql)(SessionStore.checkExactRpcSession(sql, proof));
-        expect(yield* check).toBe(true);
-        const invalid = [...TEAM_HOST_PERMISSIONS[profile], "filesystem:write"];
-        yield* sql`UPDATE auth_sessions SET scopes = ${JSON.stringify(invalid)}
+      const ticket = yield* sessions.issueWebSocketToken(issued.sessionId, {
+        audience: "rpc",
+        proofKeyThumbprint,
+        teamHost,
+      });
+      const handshake = {
+        ...(yield* sessions.verifyWebSocketToken(ticket.token)),
+        teamHost: {
+          ...teamHost,
+          deadlineNanos: (yield* Clock.monotonicTimeNanos) + 60_000_000_000n,
+        },
+      };
+      const proof = yield* sessions.proveLiveRpcSession(handshake);
+      expect(proof.authority).toBe("ordinary");
+      const check = withDurableTransaction(sql)(SessionStore.checkExactRpcSession(sql, proof));
+      expect(yield* check).toBe(true);
+      const invalid = [...AuthTeamHostClientScopes, "access:write"];
+      yield* sql`UPDATE auth_sessions SET scopes = ${JSON.stringify(invalid)}
         WHERE session_id = ${issued.sessionId}`;
-        expect(yield* check).toBe(false);
-        expect(yield* Effect.flip(sessions.proveLiveRpcSession(handshake))).toMatchObject({
-          reason: "route-changed",
-        });
-      }).pipe(Effect.provide(fixtures)),
+      expect(yield* check).toBe(false);
+      expect(yield* Effect.flip(sessions.proveLiveRpcSession(handshake))).toMatchObject({
+        reason: "route-changed",
+      });
+    }).pipe(Effect.provide(fixtures)),
   );
 });

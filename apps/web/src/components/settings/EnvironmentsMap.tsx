@@ -62,6 +62,7 @@ import {
   useRetainedRelayEnvironments,
 } from "~/state/environments";
 import { environmentIdsKey } from "~/state/environmentAtomList";
+import { sharesAwaitingOwnerAtom } from "~/state/presentation";
 import { peerLinkEnvironment, peerLinkListsAtom, usePeerLinkHosts } from "~/state/peerLinks";
 import { formatEnvironmentQueryError } from "~/state/query";
 import { relayEnvironmentDiscovery } from "~/state/relay";
@@ -132,9 +133,9 @@ import {
   healthLabel,
   healthTone,
 } from "./EnvironmentsMapDetails";
+import { savedEnvironmentStatusText } from "./EnvironmentRow";
 import { LinkEnvironmentDialog, type LinkEnvironmentPrefill } from "./LinkedEnvironmentsSettings";
 import { LinkSeveralEnvironmentsDialog } from "./LinkSeveralEnvironments";
-import { savedBackendStatus } from "./SavedEnvironmentRows";
 import { SettingsSearchTarget } from "./settingsLayout";
 
 type GT = ReturnType<typeof useGT>;
@@ -1132,12 +1133,14 @@ function connectionStateText(
   node: FleetEnvironmentNode,
   environment: EnvironmentPresentation | undefined,
   refused: boolean,
+  waitsForOwner: boolean,
   gt: GT,
 ): string {
   if (!node.enabled && node.phase !== "unsupported") {
     return gt("Off", { $context: "environment switched off" });
   }
   if (refused) return gt("Sign-in refused");
+  if (waitsForOwner) return gt("Waiting for the owner");
   switch (node.phase) {
     case "connected":
       return gt("Connected");
@@ -1162,10 +1165,12 @@ function environmentStatusText(
   node: FleetEnvironmentNode,
   environment: EnvironmentPresentation | undefined,
   refused: boolean,
+  waitsForOwner: boolean,
   linkCount: number,
   gt: GT,
 ): string {
-  if (node.phase !== "connected") return connectionStateText(node, environment, refused, gt);
+  if (node.phase !== "connected")
+    return connectionStateText(node, environment, refused, waitsForOwner, gt);
   switch (node.outgoing) {
     case "loading":
       return gt("Loading links…");
@@ -1381,6 +1386,7 @@ const FleetScene = memo(function FleetScene({
       environment,
     ]),
   );
+  const awaitingOwner = useAtomValue(sharesAwaitingOwnerAtom);
   const links = graph.edges.filter(isLinkEdge);
   const pairs = fleetTwoWayLinks(graph);
   const labelOf = (id: string) => nodeById.get(id)?.label ?? "";
@@ -2078,12 +2084,13 @@ const FleetScene = memo(function FleetScene({
             </button>
           );
         }
+        const waitsForOwner = node.kind === "environment" && awaitingOwner.has(node.environmentId);
         if (rect.height < 32) {
           // Inside an open group of environments: its name and state; the details have the rest.
           const state =
             node.kind === "connect"
               ? connectAvailabilityText(node.availability, gt)
-              : connectionStateText(node, environmentById.get(node.id), false, gt);
+              : connectionStateText(node, environmentById.get(node.id), false, waitsForOwner, gt);
           return (
             <button
               key={node.id}
@@ -2099,7 +2106,7 @@ const FleetScene = memo(function FleetScene({
                 className={cn(
                   "size-2 shrink-0 rounded-full",
                   node.kind === "environment" && node.enabled
-                    ? connectionPhaseDotClassName(node.phase)
+                    ? connectionPhaseDotClassName(waitsForOwner ? "reconnecting" : node.phase)
                     : "bg-muted-foreground/40",
                 )}
               />
@@ -2143,6 +2150,7 @@ const FleetScene = memo(function FleetScene({
           node,
           environment,
           routes.length > 0 && routes.every((edge) => edge.state === "refused"),
+          waitsForOwner,
           links.filter((edge) => edge.from === node.id).length,
           gt,
         );
@@ -2151,7 +2159,10 @@ const FleetScene = memo(function FleetScene({
           node.phase === "connected"
             ? status
             : gt("{status}. Links unknown", {
-                status: environment ? savedBackendStatus(environment, m).text : status,
+                status:
+                  environment && !waitsForOwner
+                    ? savedEnvironmentStatusText(environment, m)
+                    : status,
               });
         const dimmed = !node.enabled || node.phase === "unsupported";
         const handle = layout.handles.get(node.id);
@@ -2190,7 +2201,7 @@ const FleetScene = memo(function FleetScene({
                   className={cn(
                     "absolute -right-1 -bottom-1 size-2.5 rounded-full border-2 border-card",
                     node.enabled
-                      ? connectionPhaseDotClassName(node.phase)
+                      ? connectionPhaseDotClassName(waitsForOwner ? "reconnecting" : node.phase)
                       : "bg-muted-foreground/40",
                   )}
                 />

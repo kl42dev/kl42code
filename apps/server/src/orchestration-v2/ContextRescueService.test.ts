@@ -1,4 +1,5 @@
 import {
+  AuthTeamHostClientScopes,
   AuthOrchestrationOperateScope,
   AuthOrchestrationReadScope,
   AuthSessionId,
@@ -58,7 +59,6 @@ import {
   TeamHostTeamId,
 } from "@t3tools/contracts/teamHostAccess";
 
-import { teamHostThreadProjection } from "../cloud/TeamHostView.ts";
 import * as AuthSessions from "../persistence/AuthSessions.ts";
 import * as ScheduledTaskService from "../scheduledTasks/ScheduledTaskService.ts";
 import * as Sqlite from "../persistence/Sqlite.ts";
@@ -1540,18 +1540,9 @@ effectIt.effect.each([
         Schema.fromJsonString(Schema.toCodecJson(OrchestrationV2ThreadStreamItem)),
       );
       const linked = yield* encode(buildBoundedThreadStreamSnapshot(snapshot));
-      const teamHost = yield* encode(
-        buildBoundedThreadStreamSnapshot({
-          ...snapshot,
-          projection: teamHostThreadProjection(snapshot.projection),
-        }),
-      );
       expect(linked).toContain(reserved.id);
-      expect(teamHost).toContain(reserved.id);
       expect(linked).not.toContain(seedCanary);
-      expect(teamHost).not.toContain(seedCanary);
       expect(linked).not.toContain(configuredCredential);
-      expect(teamHost).not.toContain(configuredCredential);
       expect(JSON.stringify(preflight)).not.toContain("Fix the date export");
       expect(JSON.stringify(logEntries)).not.toContain(seedCanary);
       expect(JSON.stringify(logEntries)).not.toContain(sourceCredential);
@@ -3419,13 +3410,13 @@ effectIt.effect(
       const threadId = ThreadId.make("auth-thread");
 
       yield* sql`
-        INSERT INTO auth_team_host_enrollments (enrollment_id, enrollment_json, challenge_digest)
-        VALUES (${enrollmentId}, '{}', 'digest-1')
+        INSERT INTO auth_team_host_enrollments (enrollment_id, enrollment_json, challenge_digest, full_access)
+        VALUES (${enrollmentId}, '{}', 'digest-1', 1)
       `;
       yield* sql`
         INSERT INTO auth_team_host_links (
           enrollment_id, team_id, team_name, approval_id, profile, permissions_json,
-          challenge_jti, challenge_digest, approved_at
+          challenge_jti, challenge_digest, approved_at, full_access
         )
         VALUES (
           ${enrollmentId},
@@ -3436,7 +3427,7 @@ effectIt.effect(
           '["orchestration:read","orchestration:operate"]',
           'jti-1',
           'link-digest-1',
-          ${DateTime.formatIso(now)}
+          ${DateTime.formatIso(now)}, 1
         )
       `;
 
@@ -3455,7 +3446,7 @@ effectIt.effect(
         sessions.create({
           sessionId: AuthSessionId.make(id),
           subject: "user-1",
-          scopes: [AuthOrchestrationReadScope, AuthOrchestrationOperateScope],
+          scopes: AuthTeamHostClientScopes,
           method: "dpop-access-token",
           client,
           issuedAt: now,

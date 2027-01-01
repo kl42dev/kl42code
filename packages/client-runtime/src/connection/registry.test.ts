@@ -1,4 +1,5 @@
 import {
+  AuthOrchestrationReadScope,
   type DesktopSshEnvironmentTarget,
   EnvironmentId,
   type OrchestrationV2ShellSnapshot,
@@ -84,6 +85,7 @@ import {
   PullRequestRoutingPermissions,
   type StoredPullRequestRoutingPermission,
   makePullRequestRoutingPermissions,
+  pullRequestRoutingConnectionKey,
 } from "./pullRequestRoutingPermissions.ts";
 import * as RpcSession from "../rpc/session.ts";
 import * as EnvironmentSupervisor from "./supervisor.ts";
@@ -92,10 +94,13 @@ import {
   type TeamHostAccount,
   TeamHostConnections,
   type TeamHostDirectory,
+  type TeamHostTarget,
+  teamHostRoutes,
   layer as layerTeamHostConnections,
   teamHostEntryTarget,
 } from "./teamHostConnections.ts";
-import { teamHostLease, teamHostPrepared, teamHostTarget } from "./teamHostTestFixtures.ts";
+import { environmentTransferRoutes } from "./transfer.ts";
+import { teamHostPrepared, teamHostTarget } from "./teamHostTestFixtures.ts";
 import { retryTeamHostRestore, watchTeamHostEntries } from "./teamHostEntries.ts";
 import * as ConnectionWakeups from "./wakeups.ts";
 import { watchDiscoveredCompatibility } from "./layer.ts";
@@ -3138,8 +3143,8 @@ describe("environments shared by a team", () => {
     profile: BEARER_PROFILE,
     credential: BEARER_CREDENTIAL,
   });
-  const leased = (target: TeamHostConnectionTarget, profile = target.profile) => ({
-    ...teamHostPrepared(target, teamHostLease(profile)),
+  const leased = (target: TeamHostConnectionTarget) => ({
+    ...teamHostPrepared(target),
     label: "Shared host",
   });
   const awaitEntry = (
@@ -3180,64 +3185,94 @@ describe("environments shared by a team", () => {
     }),
   );
 
-  it.effect("disconnects and clears cached data when the share ends", () =>
-    Effect.gen(function* () {
-      let ended = false;
-      const harness = yield* makeHarness([TEAM_TARGET], [], [], {
-        prepareTeamHost: (target) =>
-          ended ? Effect.fail(teamAccessEnded()) : Effect.succeed(leased(target)),
-      });
-      yield* Effect.gen(function* () {
-        const registry = yield* EnvironmentRegistry.EnvironmentRegistry;
-        yield* registry.start;
-        yield* awaitConnectionState(registry, environmentId, ({ phase }) => phase === "connected");
-        const connected = yield* awaitEntry(
-          registry,
-          (entry) => entry?.target.label === "Shared host",
-        );
-        const reader = yield* registry.run(environmentId, environmentCache);
-        yield* reader.saveShell(environmentId, CACHED_SNAPSHOT);
-        expect((yield* Ref.get(harness.shellCache)).has(environmentId)).toBe(true);
+  it.effect.each(["trusted-operator", "full-access"] as const)(
+    "disconnects and clears cached data when a %s share ends",
+    (profile) =>
+      Effect.gen(function* () {
+        let ended = false;
+        const harness = yield* makeHarness([teamHostTarget({ ...TEAM_TARGET, profile })], [], [], {
+          prepareTeamHost: (target) =>
+            ended ? Effect.fail(teamAccessEnded()) : Effect.succeed(leased(target)),
+        });
+        yield* Effect.gen(function* () {
+          const registry = yield* EnvironmentRegistry.EnvironmentRegistry;
+          yield* registry.start;
+          yield* awaitConnectionState(
+            registry,
+            environmentId,
+            ({ phase }) => phase === "connected",
+          );
+          const connected = yield* awaitEntry(
+            registry,
+            (entry) => entry?.target.label === "Shared host",
+          );
+          const reader = yield* registry.run(environmentId, environmentCache);
+          yield* reader.saveShell(environmentId, CACHED_SNAPSHOT);
+          expect((yield* Ref.get(harness.shellCache)).has(environmentId)).toBe(true);
 
-        ended = true;
-        const { closed } = (yield* Ref.get(harness.sessions)).at(-1)!;
-        yield* Deferred.fail(
-          closed,
-          new ConnectionTransientError({ reason: "transport", detail: "Lease ended." }),
-        );
-        yield* awaitConnectionState(registry, environmentId, ({ phase }) => phase === "backoff");
-        yield* registry.retryNow(environmentId);
-        yield* awaitConnectionState(registry, environmentId, ({ phase }) => phase === "blocked");
-        yield* awaitEntry(registry, (entry) => entry !== connected);
-        expect((yield* Ref.get(harness.shellCache)).has(environmentId)).toBe(false);
-        expect(yield* Ref.get(harness.releasedSessions)).toBe(1);
-        expect((yield* Ref.get(harness.storedTargets)).map((target) => target._tag)).toEqual([
-          "TeamHostConnectionTarget",
-        ]);
+          ended = true;
+          const { closed } = (yield* Ref.get(harness.sessions)).at(-1)!;
+          yield* Deferred.fail(
+            closed,
+            new ConnectionTransientError({ reason: "transport", detail: "Lease ended." }),
+          );
+          yield* awaitConnectionState(registry, environmentId, ({ phase }) => phase === "backoff");
+          yield* registry.retryNow(environmentId);
+          yield* awaitConnectionState(registry, environmentId, ({ phase }) => phase === "blocked");
+          yield* awaitEntry(registry, (entry) => entry !== connected);
+          expect((yield* Ref.get(harness.shellCache)).has(environmentId)).toBe(false);
+          expect(yield* Ref.get(harness.releasedSessions)).toBe(1);
+          expect((yield* Ref.get(harness.storedTargets)).map((target) => target._tag)).toEqual([
+            "TeamHostConnectionTarget",
+          ]);
 
-        // A reader from before the clear still flushes when it shuts down.
-        yield* reader.saveShell(environmentId, CACHED_SNAPSHOT);
-        expect((yield* Ref.get(harness.shellCache)).has(environmentId)).toBe(false);
-      }).pipe(Effect.provide(Layer.merge(harness.layer, harness.layerCache)), Effect.scoped);
-    }),
+          // A reader from before the clear still flushes when it shuts down.
+          yield* reader.saveShell(environmentId, CACHED_SNAPSHOT);
+          expect((yield* Ref.get(harness.shellCache)).has(environmentId)).toBe(false);
+        }).pipe(Effect.provide(Layer.merge(harness.layer, harness.layerCache)), Effect.scoped);
+      }),
   );
 
-  it.effect("clears cached data when a lease gives another access level", () =>
+  it.effect.each([
+    { from: "trusted-operator", to: "viewer" },
+    { from: "trusted-operator", to: "full-access" },
+    { from: "full-access", to: "viewer" },
+  ] as const)("clears cached data when a lease changes from $from to $to", ({ from, to }) =>
     Effect.gen(function* () {
-      const harness = yield* makeHarness([TEAM_TARGET], [], [], {
-        prepareTeamHost: (target) => Effect.succeed(leased(target, "viewer")),
+      const permissions = yield* makePullRequestRoutingPermissions({
+        read: Effect.succeed([]),
+        write: () => Effect.void,
       });
+      const harness = yield* makeHarness(
+        [teamHostTarget({ ...TEAM_TARGET, profile: from })],
+        [],
+        [],
+        {
+          prepareTeamHost: (target) =>
+            Effect.succeed(leased(teamHostTarget({ ...target, profile: to }))),
+        },
+      );
       yield* Ref.set(harness.shellCache, new Map([[environmentId, CACHED_SNAPSHOT]]));
       yield* Effect.gen(function* () {
         const registry = yield* EnvironmentRegistry.EnvironmentRegistry;
+        const before = (yield* SubscriptionRef.get(registry.entries)).get(environmentId)!;
+        if (from === "full-access") yield* permissions.set(before, "read");
         yield* registry.start;
-        yield* awaitEntry(
+        const entry = yield* awaitEntry(
           registry,
-          (entry) => entry !== undefined && teamHostEntryTarget(entry)?.profile === "viewer",
+          (current) => current?.target.label === "Shared host",
         );
+        expect(teamHostEntryTarget(entry!)?.profile).toBe(to);
+        expect(environmentTransferRoutes(entry!)).toEqual([]);
+        expect(pullRequestRoutingConnectionKey(entry!) !== null).toBe(to === "full-access");
         expect((yield* Ref.get(harness.shellCache)).size).toBe(0);
+        expect(yield* permissions.get(before)).toBe("off");
         expect(yield* Ref.get(harness.sessions)).toHaveLength(1);
-      }).pipe(Effect.provide(harness.layer), Effect.scoped);
+      }).pipe(
+        Effect.provide(harness.layer),
+        Effect.provideService(PullRequestRoutingPermissions, permissions),
+        Effect.scoped,
+      );
     }),
   );
 
@@ -3299,7 +3334,7 @@ describe("environments shared by a team", () => {
     {
       change: "the relay no longer lists the host",
       account: { status: "pending" },
-      listing: { ...directory, targets: [] },
+      listing: { ...directory, confirmed: true, targets: [] },
       stays: true,
     },
   ] satisfies ReadonlyArray<{
@@ -3328,6 +3363,78 @@ describe("environments shared by a team", () => {
         expect(yield* Ref.get(harness.cacheClears)).toEqual([environmentId]);
         expect((yield* SubscriptionRef.get(registry.entries)).has(environmentId)).toBe(stays);
         expect(yield* Ref.get(harness.storedTargets)).toHaveLength(stays ? 2 : 1);
+      }).pipe(Effect.provide(harness.layer), Effect.scoped);
+    }),
+  );
+
+  const sharedAgain: TeamHostTarget = {
+    environmentId,
+    enrollmentId: "enrollment-2",
+    approvalId: null,
+    grantId: "grant-2",
+    grantVersion: 1,
+    origins: ["https://new.example.test"],
+    profile: "viewer",
+    permissions: [AuthOrchestrationReadScope],
+    teamId: TEAM_TARGET.teamId,
+    teamName: "Renamed team",
+    multiTeam: true,
+  };
+  const otherTeam = { ...sharedAgain, teamId: "other-team", teamName: "Other team" };
+  const listed = { ...directory, confirmed: true, targets: [otherTeam, sharedAgain] };
+  it.effect.each([
+    { when: "its team shared it again", listing: listed, uses: "Renamed team" },
+    {
+      when: "only another team shares it",
+      listing: { ...listed, targets: [otherTeam] },
+      uses: "Other team",
+    },
+    {
+      when: "a refusal, not a listing, took it away",
+      listing: { ...listed, confirmed: false },
+      uses: "Team",
+    },
+    {
+      when: "the listing is another account's",
+      listing: { ...listed, accountId: "account-b" },
+      uses: "Team",
+    },
+  ])("uses the share of $uses for an ended one when $when", ({ listing, uses }) =>
+    Effect.gen(function* () {
+      const harness = yield* makeHarness([TEAM_TARGET]);
+      yield* Ref.set(harness.shellCache, new Map([[environmentId, CACHED_SNAPSHOT]]));
+      yield* Effect.gen(function* () {
+        const registry = yield* EnvironmentRegistry.EnvironmentRegistry;
+        yield* registry.setEnabled(environmentId, false);
+        yield* watchTeamHostEntries().pipe(
+          Effect.provideService(
+            TeamHostConnections,
+            TeamHostConnections.of({
+              account: Stream.empty,
+              directory: Stream.make(listing),
+              list: Effect.succeed([]),
+              open: (entry) => Effect.succeed(entry),
+            }),
+          ),
+        );
+        const entry = (yield* SubscriptionRef.get(registry.entries)).get(environmentId)!;
+        const replaced = uses !== "Team";
+        expect(teamHostEntryTarget(entry)).toMatchObject({
+          teamName: uses,
+          enrollmentId: replaced ? "enrollment-2" : "enrollment",
+          profile: replaced ? "viewer" : "trusted-operator",
+        });
+        expect(entry.enabled).toBe(false);
+        expect(yield* Ref.get(harness.storedTargets)).toEqual([entry.target]);
+        expect((yield* Ref.get(harness.shellCache)).size).toBe(
+          listing.accountId === "account-b" ? 1 : 0,
+        );
+
+        // The user removes the row while a listing is still being applied.
+        yield* registry.remove(environmentId);
+        const routes = teamHostRoutes(listing, sharedAgain);
+        expect(yield* registry.registerTeamHost(routes, { replaces: TEAM_TARGET })).toBe(false);
+        expect(yield* Ref.get(harness.storedTargets)).toEqual([]);
       }).pipe(Effect.provide(harness.layer), Effect.scoped);
     }),
   );

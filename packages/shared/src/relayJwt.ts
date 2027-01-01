@@ -1,12 +1,15 @@
+import { sha256 } from "@noble/hashes/sha2";
 import type * as Signature from "effect/crypto/Signature";
 import type * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
+import * as Base64 from "effect/encoding/Base64";
 import * as Base64Url from "effect/encoding/Base64Url";
 import * as JoseError from "effect/jose/JoseError";
 import * as Jwk from "effect/jose/Jwk";
 import * as Jws from "effect/jose/Jws";
 import * as Jwt from "effect/jose/Jwt";
 import * as Redacted from "effect/Redacted";
+import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
 
 export const RELAY_LINK_PROOF_TYP = "t3-env-link+jwt";
@@ -74,34 +77,55 @@ const isRelayJwtError = Schema.is(RelayJwtError);
 const compactVerificationError = (cause: unknown) =>
   isRelayJwtError(cause) ? cause : new RelayJwtError({ operation: "verify", cause });
 
+const publicKeyPem =
+  /^-----BEGIN PUBLIC KEY-----\r?\n([A-Za-z0-9+/=\r\n]+)-----END PUBLIC KEY-----$/u;
+/** RFC 8410: the DER in front of the 32 key bytes, the same for every Ed25519 public key. */
+const ed25519SpkiPrefix = Uint8Array.of(48, 42, 48, 5, 6, 3, 43, 101, 112, 3, 33, 0);
+
+/** RFC 7638: the required members in alphabetical order. */
+const ed25519Thumbprint = (bytes: Uint8Array) => {
+  const members = JSON.stringify({ crv: "Ed25519", kty: "OKP", x: Base64Url.encode(bytes) });
+  return Base64Url.encode(sha256(new TextEncoder().encode(members)));
+};
+
+/** Reads an Ed25519 SPKI PEM and its RFC 7638 thumbprint in clients without SubtleCrypto. */
+export const readRelayPublicKey = Effect.fn("relayJwt.readPublicKey")(function* (pem: string) {
+  const der = Base64.decode(
+    (publicKeyPem.exec(normalizePem(pem))?.[1] ?? "").replace(/\r?\n/gu, ""),
+  );
+  if (
+    Result.isFailure(der) ||
+    der.success.length !== ed25519SpkiPrefix.length + 32 ||
+    !ed25519SpkiPrefix.every((byte, index) => byte === der.success[index])
+  ) {
+    return yield* new RelayJwtError({
+      operation: "decode",
+      cause: new Error("Not an Ed25519 SPKI PEM."),
+    });
+  }
+  const bytes = der.success.slice(ed25519SpkiPrefix.length);
+  return { bytes, thumbprint: ed25519Thumbprint(bytes) };
+});
+
 /** Verifies compact Ed25519 signatures in clients without SubtleCrypto. */
 export const verifyCompactRelaySignature = Effect.fn("relayJwt.verifyCompactSignature")(function* (
   token: Redacted.Redacted<string>,
-  key: Jwk.PublicKey,
+  publicKey: Uint8Array,
   expectedType: string,
 ) {
   const { protectedHeader } = yield* Jwt.decodeUnverified(token);
-  const { jwk } = key;
-  if (
-    protectedHeader.typ !== expectedType ||
-    protectedHeader.alg !== "EdDSA" ||
-    jwk.kty !== "OKP" ||
-    jwk.crv !== "Ed25519"
-  ) {
-    return false;
-  }
+  if (protectedHeader.typ !== expectedType || protectedHeader.alg !== "EdDSA") return false;
   const parts = Redacted.value(token).split(".");
   const [header, payload, encodedSignature] = parts;
   if (parts.length !== 3 || !header || !payload || !encodedSignature) return false;
   const signature = yield* Effect.fromResult(Base64Url.decode(encodedSignature));
-  const bytes = yield* Effect.fromResult(Base64Url.decode(jwk.x));
   const message = new TextEncoder().encode(`${header}.${payload}`);
   const { ed25519 } = yield* Effect.tryPromise({
     try: () => import("@noble/curves/ed25519.js"),
     catch: compactVerificationError,
   });
   return yield* Effect.try({
-    try: () => ed25519.verify(signature, message, bytes, { zip215: false }),
+    try: () => ed25519.verify(signature, message, publicKey, { zip215: false }),
     catch: compactVerificationError,
   });
 }, Effect.mapError(compactVerificationError));

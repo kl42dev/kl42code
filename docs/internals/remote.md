@@ -175,8 +175,8 @@ follower's terminal report. The worker releases both the lock and the writer
 before sending.
 
 The feedback stream exposes one command to its originating session and
-rechecks the live grant on each wake. Trusted Team Host operators get a coarse
-result for their original monotonic lease. The managed policy is fixed for
+rechecks the live grant on each wake. Team Host members receive the same
+feedback while their session remains valid across renewals. The managed policy is fixed for
 the life of a server process. Applying a new policy via restart closes those
 streams and reconciles pending sender rows before admission resumes.
 

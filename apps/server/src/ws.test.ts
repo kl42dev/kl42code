@@ -22,7 +22,9 @@ import * as Ops from "@t3tools/contracts/skillOperations";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import { assert, it } from "@effect/vitest";
 import {
+  AuthTeamHostClientScopes,
   AuthAccessReadScope,
+  AuthEnvironmentMaintainScope,
   AuthFilesystemReadScope,
   AuthOrchestrationOperateScope,
   AuthOrchestrationReadScope,
@@ -74,7 +76,6 @@ import {
   type ServerProvider,
   type ThreadTasksFrameV1,
 } from "@t3tools/contracts";
-import { TEAM_HOST_PERMISSIONS } from "@t3tools/contracts/teamHostAccess";
 import { SOCKET_FRAME_PARTS_QUERY_PARAM } from "@t3tools/shared/socketFrameParts";
 import * as Deferred from "effect/Deferred";
 import type { ProviderInstance } from "@t3tools/provider-core/server/driver";
@@ -531,7 +532,7 @@ it.effect("refreshes the policy on an empty direct replay after a project edit",
   }).pipe(Effect.scoped, Effect.provide(ReplayTestLayer)),
 );
 
-it.effect("streams the owning project's context policy in a Team Host view", () =>
+it.effect("streams the owning project's context policy after a project change", () =>
   Effect.gen(function* () {
     const settings = yield* ServerSettings.ServerSettingsService;
     const threadId = ThreadId.make("thread:team-policy");
@@ -546,10 +547,11 @@ it.effect("streams the owning project's context policy in a Team Host view", () 
       ...original,
       effectiveContextPolicy: { key: { source: "baseline" } },
     } as const;
-    const stream = yield* subscribeOrchestrationV2Thread(
-      { threadId, acceptBoundedSnapshot: true, requestCompletionMarker: true },
-      true,
-    ).pipe(
+    const stream = yield* subscribeOrchestrationV2Thread({
+      threadId,
+      acceptBoundedSnapshot: true,
+      requestCompletionMarker: true,
+    }).pipe(
       Effect.provide(
         Layer.mock(ThreadManagement.ThreadManagementService)({
           ensureLegacyTranscript: () => Effect.void,
@@ -2838,7 +2840,7 @@ it.effect.each(["expiry", "unlink", "standalone session revoke", "link detach"] 
           relayIssuer: TEAM_RELAY_ISSUER,
           relaySigningPublicKey: relay.relaySigningPublicKey,
           origins: [TEAM_HOST_ORIGIN],
-          ...(end === "expiry" ? { profile: "trusted-operator" } : {}),
+          profile: "trusted-operator",
         },
         adminScopes,
       );
@@ -2849,11 +2851,20 @@ it.effect.each(["expiry", "unlink", "standalone session revoke", "link detach"] 
             enrollmentId: TEAM_ENROLLMENT_ID,
             teamId: TEAM_LINK_TEAM_ID,
             teamName: TEAM_LINK_TEAM_NAME,
-            profile: "viewer",
+            profile: "trusted-operator",
           },
           adminScopes,
         );
       }
+      yield* teamAccess.confirm(
+        {
+          enrollmentId: TEAM_ENROLLMENT_ID,
+          ...(end === "link detach"
+            ? { teamId: TEAM_LINK_TEAM_ID, approvalId: "link-approval-1" }
+            : { teamId: "test-team" }),
+        },
+        adminScopes,
+      );
       const key = makeDpopKey();
       const signed = (method: "GET" | "POST", url: string, token?: string) =>
         DateTime.now.pipe(
@@ -2881,16 +2892,7 @@ it.effect.each(["expiry", "unlink", "standalone session revoke", "link detach"] 
         assertion:
           end === "link detach"
             ? yield* relay.scopedAssertion("socket-link-grant", key.thumbprint)
-            : yield* relay.assertion(
-                "socket-grant",
-                key.thumbprint,
-                end === "expiry"
-                  ? {
-                      profile: "trusted-operator",
-                      permissions: TEAM_HOST_PERMISSIONS["trusted-operator"],
-                    }
-                  : {},
-              ),
+            : yield* relay.assertion("socket-grant", key.thumbprint),
         request: yield* exchangeRequest,
         client: { deviceType: "desktop" },
       });
@@ -2962,18 +2964,11 @@ it.effect.each(["expiry", "unlink", "standalone session revoke", "link detach"] 
         decodeSocketExit(yield* rpc("probe", WS_METHODS.serverProbe)).exit._tag,
         "Success",
       );
-      const config = decodeSocketExit(yield* rpc("config", WS_METHODS.serverGetConfig)).exit;
-      assert.nestedPropertyVal(config, "value.environment.capabilities.teamHostAccess", 1);
-      assert.nestedPropertyVal(config, "value.environment.capabilities.teamHostLinkApproval", 1);
-      assert.nestedPropertyVal(config, "value.environment.capabilities.teamHostForegroundStop", 1);
-      assert.nestedPropertyVal(config, "value.environment.capabilities.threadToolsReadVersion", 1);
-      assert.notNestedProperty(config, "value.environment.capabilities.threadInstructionsRead");
-      assert.notNestedProperty(config, "value.environment.capabilities.threadContextFilesList");
-      assert.notNestedProperty(config, "value.directEndpoints");
-      assert.notNestedProperty(config, "value.settings.providerInstances.codex.env");
-      assert.equal(
-        decodeSocketExit(yield* rpc("preview", WS_METHODS.previewList)).exit._tag,
-        "Failure",
+      const update = yield* rpc("owner", WS_METHODS.serverUpdateServer, { targetVersion: "1.2.3" });
+      assert.nestedPropertyVal(
+        update,
+        "exit.cause[0].error.requiredPermission",
+        AuthEnvironmentMaintainScope,
       );
       const tool = decodeSocketExit(
         yield* rpc("work-item", ORCHESTRATION_V2_WS_METHODS.getTurnItem, {
@@ -2982,7 +2977,7 @@ it.effect.each(["expiry", "unlink", "standalone session revoke", "link detach"] 
         }),
       ).exit;
       assert.equal(tool._tag, "Success");
-      assert.isFalse(encodeSocketFrame(tool.value).includes(FIXTURE_UPLOAD_URL));
+      assert.isTrue(encodeSocketFrame(tool.value).includes(FIXTURE_UPLOAD_URL));
       const closed = new Promise<number>((resolve) => socket.once("close", resolve));
       const personal = yield* sessions.issue({
         method: "dpop-access-token",
@@ -2992,13 +2987,19 @@ it.effect.each(["expiry", "unlink", "standalone session revoke", "link detach"] 
       switch (end) {
         case "expiry": {
           yield* TestClock.adjust("4 minutes");
-          const downgrade = yield* teamAccess.exchangeAssertion({
-            assertion: yield* relay.assertion("downgraded-socket-grant", key.thumbprint),
+          const renewed = yield* teamAccess.exchangeAssertion({
+            assertion: yield* relay.assertion("renewed-socket-grant", key.thumbprint),
             request: yield* exchangeRequest,
             client: { deviceType: "desktop" },
           });
-          assert.equal(downgrade.scope, "orchestration:read");
+          assert.equal((yield* sessions.verify(renewed.access_token)).sessionId, session.sessionId);
           yield* TestClock.adjust("1 minute");
+          assert.isFalse(yield* Effect.isSuccess(sessions.verify(authToken.access_token)));
+          assert.equal(
+            decodeSocketExit(yield* rpc("renewed", WS_METHODS.serverProbe)).exit._tag,
+            "Success",
+          );
+          yield* TestClock.adjust("4 minutes");
           break;
         }
         case "unlink":
@@ -4431,21 +4432,18 @@ it.effect("subscribeOrchestrationV2Thread emits text-deltas only when opted in",
         payload: makeReplyItem("Hello!", false, later),
       }),
     ];
-    const collect = (acceptTextDeltas: boolean, events = liveEvents, teamHost = false) =>
-      subscribeOrchestrationV2Thread(
-        {
-          threadId,
-          afterSequence: 0,
-          acceptDedupedBodies: true,
-          ...(acceptTextDeltas ? { acceptTextDeltas: true } : {}),
-        },
-        teamHost,
-      ).pipe(
+    const collect = (acceptTextDeltas: boolean) =>
+      subscribeOrchestrationV2Thread({
+        threadId,
+        afterSequence: 0,
+        acceptDedupedBodies: true,
+        ...(acceptTextDeltas ? { acceptTextDeltas: true } : {}),
+      }).pipe(
         Effect.flatMap(Stream.runCollect),
         Effect.map((items) => Array.from(items)),
         Effect.provideService(ThreadManagement.ThreadManagementService, {
           ensureLegacyTranscript: () => Effect.void,
-          streamStoredEventsFrom: () => Stream.fromIterable(events),
+          streamStoredEventsFrom: () => Stream.fromIterable(liveEvents),
         } as unknown as ThreadManagement.ThreadManagementService["Service"]),
       );
 
@@ -4488,29 +4486,6 @@ it.effect("subscribeOrchestrationV2Thread emits text-deltas only when opted in",
       occurredAt: later,
       done: true,
     });
-
-    // A guest link split across two updates: neither frame holds a whole URL to redact.
-    const texts = ["See https://host/guest#", "See https://host/guest#s3cret-token now"];
-    const teamItems = yield* collect(
-      true,
-      texts.flatMap((text, index) => [
-        stored(index * 2 + 1, {
-          type: "turn-item.updated",
-          occurredAt: now,
-          payload: makeReplyItem(text, true, now),
-        }),
-        stored(index * 2 + 2, {
-          type: "turn-item.updated",
-          occurredAt: now,
-          payload: makeToolItem(`item:team-tool-${index}`, index + 2),
-        }),
-      ]),
-      true,
-    );
-    assert.deepEqual(
-      teamItems.flatMap((item) => (item.kind === "text-delta" ? [item.chunk] : [])),
-      ["redacted now"],
-    );
   }).pipe(Effect.scoped, Effect.provide(ReplayTestLayer)),
 );
 
@@ -4828,34 +4803,6 @@ it.effect(
       );
       assert.equal(afterResume.sequence, replayEndSequence + 2);
       assert.deepEqual(afterResume.projection, legacyFinal.projection);
-
-      // A team viewer catching up: a guest link split across two stored updates.
-      for (const [index, text] of [
-        "See https://host/guest#",
-        "See https://host/guest#s3cret-token now",
-      ].entries()) {
-        yield* persistEvent({
-          type: "turn-item.updated",
-          occurredAt: t4,
-          payload: makeReplyItem(text, true, t4),
-        });
-        yield* persistEvent({
-          type: "turn-item.updated",
-          occurredAt: t4,
-          payload: makeToolItem(`item:resume-team-tool-${index}`, index + 5, t4),
-        });
-      }
-      const teamItems = yield* subscribeOrchestrationV2Thread(
-        { threadId, afterSequence: replayEndSequence, acceptTextDeltas: true },
-        true,
-      ).pipe(
-        Effect.flatMap(Stream.runCollect),
-        Effect.provideService(ThreadManagement.ThreadManagementService, makeLiveTailService([])),
-      );
-      assert.deepEqual(
-        Array.from(teamItems).flatMap((item) => (item.kind === "text-delta" ? [item.chunk] : [])),
-        ["redacted now"],
-      );
     }).pipe(Effect.scoped, Effect.provide(ReplayTestLayer)),
 );
 
@@ -5940,270 +5887,197 @@ it.effect(
     ),
 );
 
-it.effect(
-  "propagates Team Host profile into config and lifecycle (welcome/ready) descriptors and wires Tasks WS read/relay while keeping write stubs unavailable",
-  () =>
-    Effect.gen(function* () {
-      const envId = EnvironmentId.make("env:team-host-tasks");
-      const threadId = ThreadId.make("thread:ws-tasks");
-      const epoch = "00000000-0000-4000-8000-000000000042";
-      const observedAuthorities: Array<ThreadTasksService.ThreadTasksAuthority> = [];
-      const hostDescriptor = {
-        environmentId: envId,
-        label: "Team Host",
-        serverVersion: "0.0.0-test",
-        platform: { os: "linux" as const, arch: "x64" as const },
-        capabilities: {
-          repositoryIdentity: true as const,
-          threadTasksV1: true as const,
-          peerThreadTasksRelayV1: true as const,
-          linkThreadTasksReadV1: true as const,
-          // Verify Addendum P3-3 gating when WP2a/WP2d later enable action flags on the host descriptor.
-          threadTaskActionsV1: true as const,
-          remoteComposerStopReadV1: true as const,
-        },
-      };
-      const lifecycleEvents = [
-        {
-          version: 1 as const,
-          sequence: 1,
-          type: "welcome" as const,
-          payload: { environment: hostDescriptor, cwd: "/secret/host/path", projectName: "demo" },
-        },
-        {
-          version: 1 as const,
-          sequence: 2,
-          type: "ready" as const,
-          payload: { environment: hostDescriptor, at: "2026-11-24T00:00:00.000Z" },
-        },
-      ];
-      const opened: boolean[] = [];
-      const forwarded: Array<boolean | undefined> = [];
-      const makeClient = (profile: "viewer" | "trusted-operator" | undefined) => {
-        const scopes =
-          profile === undefined ? AuthStandardClientScopes : [...TEAM_HOST_PERMISSIONS[profile]];
-        const dependencies = Layer.mergeAll(
-          layerSocketFixture,
-          Layer.mock(SkillOperationExecutor.SkillOperationExecutor)({
-            isAdmissionOpen: () => true,
-          }),
-          Layer.mock(EnvironmentAuth.EnvironmentAuth)({
-            getDescriptor: () =>
-              Effect.succeed({
-                mode: "token" as const,
-                bootstrapMethods: [],
-                sessionMethods: ["dpop-access-token" as const],
-              } as never),
-          }),
-          Layer.mock(ServerEnvironment.ServerEnvironment)({
-            getEnvironmentId: Effect.succeed(envId),
-            getDescriptor: Effect.succeed(hostDescriptor),
-          }),
-          Layer.mock(ServerLifecycleEvents.ServerLifecycleEvents)({
-            snapshot: Effect.succeed({ sequence: 2, events: lifecycleEvents }),
-            stream: Stream.empty,
-          }),
-          Layer.mock(ThreadTasksService.ThreadTasksService)({
-            subscribe: ({ authority }) => {
-              observedAuthorities.push(authority);
-              return Stream.make(
-                {
-                  version: 1 as const,
-                  epoch,
-                  revision: 1,
-                  kind: "reset" as const,
-                  totalCount: 0,
-                  ownerAvailability: "complete" as const,
-                },
-                {
-                  version: 1 as const,
-                  epoch,
-                  revision: 1,
-                  kind: "ready" as const,
-                  totalCount: 0,
-                  finalChunkIndex: null,
-                },
-              );
-            },
-          }),
-          Layer.mock(PeerThreadRelay.PeerThreadRelay)({
-            subscribe: (input) => {
-              forwarded.push(input.acceptTextDeltas);
-              return Stream.suspend(() => {
-                opened.push(true);
-                return Stream.empty;
-              });
-            },
-            subscribeTasks: () =>
-              Stream.make(
-                {
-                  version: 1 as const,
-                  epoch,
-                  revision: 1,
-                  kind: "reset" as const,
-                  totalCount: 0,
-                  ownerAvailability: "complete" as const,
-                },
-                {
-                  version: 1 as const,
-                  epoch,
-                  revision: 1,
-                  kind: "ready" as const,
-                  totalCount: 0,
-                  finalChunkIndex: null,
-                },
-              ),
-          }),
-        );
-        return RpcTest.makeClient(WsRpcGroup).pipe(
-          Effect.provide(
-            layerWsRpc(
+it.effect("gives shared sessions ordinary Tasks and lifecycle capabilities", () =>
+  Effect.gen(function* () {
+    const envId = EnvironmentId.make("env:team-host-tasks");
+    const threadId = ThreadId.make("thread:ws-tasks");
+    const epoch = "00000000-0000-4000-8000-000000000042";
+    const observedAuthorities: Array<ThreadTasksService.ThreadTasksAuthority> = [];
+    const hostDescriptor = {
+      environmentId: envId,
+      label: "Team Host",
+      serverVersion: "0.0.0-test",
+      platform: { os: "linux" as const, arch: "x64" as const },
+      capabilities: {
+        repositoryIdentity: true as const,
+        threadTasksV1: true as const,
+        peerThreadTasksRelayV1: true as const,
+        linkThreadTasksReadV1: true as const,
+        // Verify Addendum P3-3 gating when WP2a/WP2d later enable action flags on the host descriptor.
+        threadTaskActionsV1: true as const,
+        remoteComposerStopReadV1: true as const,
+      },
+    };
+    const lifecycleEvents = [
+      {
+        version: 1 as const,
+        sequence: 1,
+        type: "welcome" as const,
+        payload: { environment: hostDescriptor, cwd: "/secret/host/path", projectName: "demo" },
+      },
+      {
+        version: 1 as const,
+        sequence: 2,
+        type: "ready" as const,
+        payload: { environment: hostDescriptor, at: "2026-11-24T00:00:00.000Z" },
+      },
+    ];
+    const makeClient = (profile: "trusted-operator" | undefined) => {
+      const scopes = profile === undefined ? AuthStandardClientScopes : AuthTeamHostClientScopes;
+      const dependencies = Layer.mergeAll(
+        layerSocketFixture,
+        Layer.mock(SkillOperationExecutor.SkillOperationExecutor)({
+          isAdmissionOpen: () => true,
+        }),
+        Layer.mock(EnvironmentAuth.EnvironmentAuth)({
+          getDescriptor: () =>
+            Effect.succeed({
+              mode: "token" as const,
+              bootstrapMethods: [],
+              sessionMethods: ["dpop-access-token" as const],
+            } as never),
+        }),
+        Layer.mock(ServerEnvironment.ServerEnvironment)({
+          getEnvironmentId: Effect.succeed(envId),
+          getDescriptor: Effect.succeed(hostDescriptor),
+        }),
+        Layer.mock(ServerLifecycleEvents.ServerLifecycleEvents)({
+          snapshot: Effect.succeed({ sequence: 2, events: lifecycleEvents }),
+          stream: Stream.empty,
+        }),
+        Layer.mock(ThreadTasksService.ThreadTasksService)({
+          subscribe: ({ authority }) => {
+            observedAuthorities.push(authority);
+            return Stream.make(
               {
-                sessionId: AuthSessionId.make(`session:${profile ?? "ordinary"}`),
-                subject: profile ?? "ordinary",
-                method: "dpop-access-token",
-                scopes,
-                ...(profile === undefined
-                  ? {}
-                  : {
-                      teamHost: {
-                        enrollmentId: TEAM_ENROLLMENT_ID,
-                        profile,
-                        deadlineNanos: BigInt(Number.MAX_SAFE_INTEGER),
-                      },
-                    }),
+                version: 1 as const,
+                epoch,
+                revision: 1,
+                kind: "reset" as const,
+                totalCount: 0,
+                ownerAvailability: "complete" as const,
               },
-              {},
-              ServerBrowser.ServerBrowser.of({} as never),
-              () => Effect.void,
-              { secretReferences: true },
-            ).pipe(
-              Layer.provide(dependencies),
-              Layer.merge(
-                RpcAuthorization.layer(
-                  scopes,
-                  undefined,
-                  profile === undefined ? undefined : { profile, isActive: Effect.succeed(true) },
-                ),
+              {
+                version: 1 as const,
+                epoch,
+                revision: 1,
+                kind: "ready" as const,
+                totalCount: 0,
+                finalChunkIndex: null,
+              },
+            );
+          },
+        }),
+        Layer.mock(PeerThreadRelay.PeerThreadRelay)({
+          subscribeTasks: () =>
+            Stream.make(
+              {
+                version: 1 as const,
+                epoch,
+                revision: 1,
+                kind: "reset" as const,
+                totalCount: 0,
+                ownerAvailability: "complete" as const,
+              },
+              {
+                version: 1 as const,
+                epoch,
+                revision: 1,
+                kind: "ready" as const,
+                totalCount: 0,
+                finalChunkIndex: null,
+              },
+            ),
+        }),
+      );
+      return RpcTest.makeClient(WsRpcGroup).pipe(
+        Effect.provide(
+          layerWsRpc(
+            {
+              sessionId: AuthSessionId.make(`session:${profile ?? "ordinary"}`),
+              subject: profile ?? "ordinary",
+              method: "dpop-access-token",
+              scopes,
+              ...(profile === undefined
+                ? {}
+                : {
+                    teamHost: {
+                      enrollmentId: TEAM_ENROLLMENT_ID,
+                      profile,
+                      deadlineNanos: BigInt(Number.MAX_SAFE_INTEGER),
+                    },
+                  }),
+            },
+            {},
+            ServerBrowser.ServerBrowser.of({} as never),
+            () => Effect.void,
+            { secretReferences: true },
+          ).pipe(
+            Layer.provide(dependencies),
+            Layer.merge(
+              RpcAuthorization.layer(
+                scopes,
+                undefined,
+                profile === undefined ? undefined : { isActive: Effect.succeed(true) },
               ),
             ),
           ),
-        );
-      };
-
-      // Viewer: sees threadTasksV1, NEVER threadTaskActionsV1 or remoteComposerStopReadV1 (config + welcome + ready)
-      const viewer = yield* makeClient("viewer");
-      const viewerConfig = yield* viewer[WS_METHODS.serverGetConfig]({});
-      assert.isUndefined(viewerConfig.librarySkillSummaries);
-      assert.isUndefined(viewerConfig.libraryCheckoutThreadInspect);
-      assert.notProperty(viewerConfig, "skillPlacementOps");
-      const viewerInitialConfig = Option.getOrThrow(
-        yield* Stream.runHead(viewer[WS_METHODS.subscribeServerConfig]({})),
-      );
-      if (viewerInitialConfig.type !== "snapshot")
-        throw new Error("Missing Team Host config snapshot");
-      assert.notProperty(viewerInitialConfig.config, "skillPlacementOps");
-      assert.isTrue(viewerConfig.environment.capabilities.threadTasksV1);
-      assert.isUndefined(viewerConfig.environment.capabilities.threadTaskActionsV1);
-      assert.isUndefined(viewerConfig.environment.capabilities.remoteComposerStopReadV1);
-      const viewerLife = yield* viewer[WS_METHODS.subscribeServerLifecycle]({}).pipe(
-        Stream.take(2),
-        Stream.runCollect,
-      );
-      for (const ev of viewerLife) {
-        if (ev.type === "welcome" || ev.type === "ready") {
-          assert.isTrue(ev.payload.environment.capabilities.threadTasksV1);
-          assert.isUndefined(ev.payload.environment.capabilities.threadTaskActionsV1);
-          assert.isUndefined(ev.payload.environment.capabilities.remoteComposerStopReadV1);
-        }
-      }
-      const viewerTasks = yield* viewer[ORCHESTRATION_V2_WS_METHODS.subscribeThreadTasks]({
-        threadId,
-      }).pipe(Stream.runCollect);
-      assert.deepEqual(
-        viewerTasks.map((f) => f.kind),
-        ["reset", "ready"],
-      );
-
-      // Trusted-operator: sees threadTasksV1 AND allowlisted action flags when present on host descriptor (config + welcome + ready)
-      const operator = yield* makeClient("trusted-operator");
-      const operatorConfig = yield* operator[WS_METHODS.serverGetConfig]({});
-      assert.isUndefined(operatorConfig.librarySkillSummaries);
-      assert.isUndefined(operatorConfig.libraryCheckoutThreadInspect);
-      assert.notProperty(operatorConfig, "skillPlacementOps");
-      const operatorInitialConfig = Option.getOrThrow(
-        yield* Stream.runHead(operator[WS_METHODS.subscribeServerConfig]({})),
-      );
-      if (operatorInitialConfig.type !== "snapshot")
-        throw new Error("Missing Team Host config snapshot");
-      assert.notProperty(operatorInitialConfig.config, "skillPlacementOps");
-      assert.isTrue(operatorConfig.environment.capabilities.threadTasksV1);
-      assert.isTrue(operatorConfig.environment.capabilities.threadTaskActionsV1);
-      assert.isTrue(operatorConfig.environment.capabilities.remoteComposerStopReadV1);
-      const operatorLife = yield* operator[WS_METHODS.subscribeServerLifecycle]({}).pipe(
-        Stream.take(2),
-        Stream.runCollect,
-      );
-      for (const ev of operatorLife) {
-        if (ev.type === "welcome" || ev.type === "ready") {
-          assert.isTrue(ev.payload.environment.capabilities.threadTasksV1);
-          assert.isTrue(ev.payload.environment.capabilities.threadTaskActionsV1);
-          assert.isTrue(ev.payload.environment.capabilities.remoteComposerStopReadV1);
-        }
-      }
-      yield* operator[ORCHESTRATION_V2_WS_METHODS.subscribeThreadTasks]({ threadId }).pipe(
-        Stream.runCollect,
-      );
-
-      // Ordinary client: direct Tasks subscribe + peer relay subscribe work, write/stop stubs stay unavailable.
-      const ordinary = yield* makeClient(undefined);
-      yield* ordinary[ORCHESTRATION_V2_WS_METHODS.subscribeThreadTasks]({ threadId }).pipe(
-        Stream.runCollect,
-      );
-      const watch = (client: typeof ordinary) =>
-        client[WS_METHODS.peerLinksSubscribeThread]({
-          environmentId: envId,
-          threadId,
-          acceptTextDeltas: true,
-        }).pipe(Stream.runCollect);
-      for (const client of [viewer, operator]) {
-        assert.isTrue(Exit.isFailure(yield* Effect.exit(watch(client))));
-      }
-      assert.deepEqual(opened, []);
-      yield* watch(ordinary);
-      assert.deepEqual(opened, [true]);
-      assert.deepEqual(forwarded, [undefined, undefined, true]);
-      const relayed = yield* ordinary[WS_METHODS.peerLinksSubscribeThreadTasks]({
-        environmentId: envId,
-        threadId,
-      }).pipe(Stream.runCollect);
-      assert.deepEqual(
-        relayed.map((f) => f.kind),
-        ["reset", "ready"],
-      );
-      const stopReadExit = yield* ordinary[ORCHESTRATION_V2_WS_METHODS.getThreadTaskStop]({
-        threadId,
-        page: { kind: "history" },
-      }).pipe(Effect.exit);
-      assert.isTrue(Exit.isFailure(stopReadExit));
-      const applyExit = yield* ordinary[ORCHESTRATION_V2_WS_METHODS.applyThreadTaskAction]({
-        threadId,
-        requestId: epoch,
-        selection: { kind: "all", actionSetStamp: "0".repeat(64) },
-      }).pipe(Effect.exit);
-      assert.isTrue(Exit.isFailure(applyExit));
-
-      assert.deepEqual(
-        observedAuthorities.map((a) => a.audience),
-        ["viewer", "trusted-operator", "ordinary"],
-      );
-    }).pipe(
-      Effect.provide(
-        Layer.mergeAll(
-          Layer.fresh(layerConfigSources),
-          Layer.mock(PreviewAutomationBroker.PreviewAutomationBroker)({}),
-          Layer.mock(ServerBrowser.ServerBrowser)({}),
         ),
+      );
+    };
+
+    const operator = yield* makeClient("trusted-operator");
+    const operatorLife = yield* operator[WS_METHODS.subscribeServerLifecycle]({}).pipe(
+      Stream.take(2),
+      Stream.runCollect,
+    );
+    for (const ev of operatorLife) {
+      if (ev.type === "welcome" || ev.type === "ready") {
+        assert.isTrue(ev.payload.environment.capabilities.threadTasksV1);
+        assert.isTrue(ev.payload.environment.capabilities.threadTaskActionsV1);
+        assert.isTrue(ev.payload.environment.capabilities.remoteComposerStopReadV1);
+      }
+    }
+    yield* operator[ORCHESTRATION_V2_WS_METHODS.subscribeThreadTasks]({ threadId }).pipe(
+      Stream.runCollect,
+    );
+
+    // Ordinary client: direct Tasks subscribe + peer relay subscribe work, write/stop stubs stay unavailable.
+    const ordinary = yield* makeClient(undefined);
+    yield* ordinary[ORCHESTRATION_V2_WS_METHODS.subscribeThreadTasks]({ threadId }).pipe(
+      Stream.runCollect,
+    );
+    const relayed = yield* ordinary[WS_METHODS.peerLinksSubscribeThreadTasks]({
+      environmentId: envId,
+      threadId,
+    }).pipe(Stream.runCollect);
+    assert.deepEqual(
+      relayed.map((f) => f.kind),
+      ["reset", "ready"],
+    );
+    const stopReadExit = yield* ordinary[ORCHESTRATION_V2_WS_METHODS.getThreadTaskStop]({
+      threadId,
+      page: { kind: "history" },
+    }).pipe(Effect.exit);
+    assert.isTrue(Exit.isFailure(stopReadExit));
+    const applyExit = yield* ordinary[ORCHESTRATION_V2_WS_METHODS.applyThreadTaskAction]({
+      threadId,
+      requestId: epoch,
+      selection: { kind: "all", actionSetStamp: "0".repeat(64) },
+    }).pipe(Effect.exit);
+    assert.isTrue(Exit.isFailure(applyExit));
+
+    assert.deepEqual(
+      observedAuthorities.map((a) => a.audience),
+      ["ordinary", "ordinary"],
+    );
+  }).pipe(
+    Effect.provide(
+      Layer.mergeAll(
+        Layer.fresh(layerConfigSources),
+        Layer.mock(PreviewAutomationBroker.PreviewAutomationBroker)({}),
+        Layer.mock(ServerBrowser.ServerBrowser)({}),
       ),
     ),
+  ),
 );

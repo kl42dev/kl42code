@@ -14,14 +14,17 @@ import {
 } from "@t3tools/client-runtime/state/project-grouping";
 import { useProjects } from "../state/entities";
 import { useEnvironments, usePrimaryEnvironmentId } from "../state/environments";
+import { useTeamScope } from "../state/teamScope";
 import { useClientSettings } from "./useSettings";
 
+/** The machines a project can run on in the sidebar's team scope, and always the one it is on. */
 export function useLogicalProjectEnvironments(
   activeProject: EnvironmentProject | null,
   scratchDraft: boolean,
 ): readonly EnvironmentOption[] {
   const { environments } = useEnvironments();
   const allProjects = useProjects();
+  const scope = useTeamScope();
   const primaryEnvironmentId = usePrimaryEnvironmentId();
   const projectGroupingSettings = useClientSettings(selectProjectGroupingSettings);
 
@@ -29,6 +32,8 @@ export function useLogicalProjectEnvironments(
   const environmentById = new Map(
     environments.map((environment) => [environment.environmentId, environment]),
   );
+  const offers = (environmentId: EnvironmentId) =>
+    environmentId === activeProject.environmentId || scope.includes(environmentId);
   const envs: EnvironmentOption[] = [];
   const pushEnvironment = (environmentId: EnvironmentId, projectId: ProjectId | null) => {
     const environment = environmentById.get(environmentId) ?? null;
@@ -42,6 +47,7 @@ export function useLogicalProjectEnvironments(
   };
   if (scratchDraft) {
     for (const environment of environments) {
+      if (!offers(environment.environmentId)) continue;
       const scratchRoot = availableScratchWorkspaceRoot(
         environment.connection.phase,
         environment.serverConfig,
@@ -61,7 +67,7 @@ export function useLogicalProjectEnvironments(
     const logicalKey = deriveLogicalProjectKeyFromSettings(activeProject, projectGroupingSettings);
     const seen = new Set<string>();
     for (const p of allProjects) {
-      if (seen.has(p.environmentId)) continue;
+      if (seen.has(p.environmentId) || !offers(p.environmentId)) continue;
       if (deriveLogicalProjectKeyFromSettings(p, projectGroupingSettings) !== logicalKey) continue;
       seen.add(p.environmentId);
       pushEnvironment(p.environmentId, p.id);

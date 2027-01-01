@@ -24,9 +24,7 @@ import * as ProjectionStore from "./ProjectionStore.ts";
 import * as ProviderSessionManager from "./ProviderSessionManager.ts";
 
 type Session = EnvironmentAuth.AuthenticatedSession;
-type Audience = Pick<Session, "scopes"> & {
-  readonly teamHost?: Pick<NonNullable<Session["teamHost"]>, "profile">;
-};
+type Audience = Pick<Session, "scopes">;
 
 export class ThreadToolsService extends Context.Service<
   ThreadToolsService,
@@ -170,9 +168,7 @@ const make = Effect.gen(function* () {
         .pipe(Effect.mapError(() => new ThreadToolsReadError({ threadId, reason: "unavailable" })));
       if (thread === null)
         return yield* new ThreadToolsReadError({ threadId, reason: "not_found" });
-      const owner =
-        audience.teamHost === undefined &&
-        AuthStandardClientScopes.every((scope) => audience.scopes.includes(scope));
+      const owner = AuthStandardClientScopes.every((scope) => audience.scopes.includes(scope));
       const [peeked, access, device] = yield* Effect.all([
         sessions.peekThreadToolsAttachment({
           providerSessionId: thread.providerSessionId,
