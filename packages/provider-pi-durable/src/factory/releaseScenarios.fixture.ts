@@ -1284,14 +1284,21 @@ export async function releasedStop(files: Files, name: keyof typeof RELEASE_CASE
     : await receipt(worker, exclusionRequestId("release", run.taskId));
   await worker.exit();
 
-  let crossInstance: Outcome | undefined;
+  let crossInstance: { misrouted: Outcome; relabeled: Outcome } | undefined;
   let foreignFailure: { parked: string[]; admits: boolean } | undefined;
   if (name === "never-open" || name === "empty") {
     const instanceId = "other-instance";
     await t3(files.intake, "establish", "second", instanceId);
     await using foreign = await startWorker(files, instanceId);
     await open(foreign, { conversations });
-    crossInstance = await release(foreign, { ...permission, instanceId });
+    crossInstance = {
+      misrouted: await release(foreign, { ...permission, instanceId }),
+      relabeled: await release(foreign, {
+        ...permission,
+        instanceId,
+        interrupted: { ...permission.interrupted, instanceId },
+      }),
+    };
     if (name === "empty") {
       foreignFailure = {
         parked: (await recover(foreign)).parked.map((item) => item.reason),

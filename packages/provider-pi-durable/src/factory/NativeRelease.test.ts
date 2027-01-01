@@ -604,7 +604,12 @@ it.skipIf(!hostSupported).each(Object.keys(RELEASE_CASES) as Array<keyof typeof 
     };
     const refusedState = state(queued, [], "paused");
     expect(await releasedStop(files, name)).toEqual({
-      ...((name === "never-open" || empty) && { crossInstance: refused("changed-identity") }),
+      ...((name === "never-open" || empty) && {
+        crossInstance: {
+          misrouted: refused("wrong-store"),
+          relabeled: refused("changed-identity"),
+        },
+      }),
       ...(empty && { foreignFailure: { parked: ["ambiguous-release"], admits: false } }),
       ...(name.endsWith("-held") &&
         reason !== undefined && { untouched: { calls: [], exclusion: null } }),
