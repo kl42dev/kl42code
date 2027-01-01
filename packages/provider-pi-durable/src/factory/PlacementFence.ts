@@ -102,6 +102,23 @@ export interface PlacementBinding {
 export type PlacementControl = ReturnType<typeof openPlacementControl>;
 const controls = new WeakSet<PlacementControl>();
 
+// Capture the caller's evidence before a lease callback can replace it or a getter can run under SQLite.
+function snapshotBinding(binding: PlacementBinding) {
+  try {
+    const { observed, floor, ...options } = binding;
+    return {
+      ...options,
+      observed:
+        typeof observed === "object" && observed !== null && !Array.isArray(observed)
+          ? { ...observed }
+          : null,
+      floor: floor === undefined ? undefined : Array.isArray(floor) ? null : { ...floor },
+    };
+  } catch (cause) {
+    throw refuse("invalid-control", cause);
+  }
+}
+
 /**
  * Opens T3's existing intake file for short exclusive reads; never creates, migrates or writes it. It returns only after
  * one read proves the whole history `observed` marks is still the file's prefix, then this owner; a hold refuses only
@@ -119,7 +136,44 @@ export function openPlacementControl(binding: PlacementBinding) {
     observed,
     historyLimit,
     floor,
-  } = binding;
+  } = snapshotBinding(binding);
+  const requireLease = () => {
+    let held;
+    try {
+      held = lease.check();
+    } catch (cause) {
+      throw refuse("lease-lost", cause);
+    }
+    if (held !== "held") throw refuse("lease-lost");
+  };
+  requireLease();
+  if (
+    observed === null ||
+    floor === null ||
+    ![instanceId, storeIncarnation, ownerEpoch].every(isText) ||
+    !isCount(ownerOrdinal) ||
+    ownerOrdinal === 0 ||
+    !isCount(bound) ||
+    !isCount(historyLimit) ||
+    historyLimit === 0
+  )
+    throw refuse("invalid-control");
+  // The highest state this handle has seen; a lower one later means the file went back.
+  const highest = { generation: bound, releasedGeneration: 0, ownerOrdinal, lastSequence: 0 };
+  const marks = Object.keys(highest) as Array<keyof typeof highest>;
+  if (floor !== undefined) {
+    for (const mark of marks) {
+      const value = floor[mark];
+      if (!isCount(value)) throw refuse("invalid-control");
+      highest[mark] = Math.max(highest[mark], value);
+    }
+    if (
+      floor.releasedGeneration > floor.generation ||
+      floor.ownerOrdinal > floor.lastSequence ||
+      floor.generation > floor.lastSequence
+    )
+      throw refuse("invalid-control");
+  }
   let file: OpenedFile;
   let db: NodeSqlite.DatabaseSync;
   try {
@@ -138,23 +192,6 @@ export function openPlacementControl(binding: PlacementBinding) {
   const { controlOf, continuityOf } = controlProof(db, storeIncarnation);
   // Bound once to this handle; it reads only inside this control's own transactions.
   const { reservationProof } = reservationReader(db, controlPath, file);
-  // The highest state this handle has seen; a lower one later means the file went back.
-  const highest = { generation: bound, releasedGeneration: 0, ownerOrdinal, lastSequence: 0 };
-  const marks = Object.keys(highest) as Array<keyof typeof highest>;
-  let floored = true;
-  for (const mark of marks) {
-    const value = floor === undefined ? 0 : floor?.[mark];
-    floored &&= isCount(value);
-    highest[mark] = Math.max(highest[mark], Number(value));
-  }
-  const valid =
-    [instanceId, storeIncarnation, ownerEpoch].every(isText) &&
-    isCount(ownerOrdinal) &&
-    ownerOrdinal > 0 &&
-    isCount(bound) &&
-    typeof observed === "object" &&
-    observed !== null &&
-    floored;
   // Missing or replaced, busy, or anything else this file cannot prove, including a corrupt file.
   const unproven = (cause: unknown) =>
     refuse(
@@ -167,6 +204,7 @@ export function openPlacementControl(binding: PlacementBinding) {
     );
   // Set once the file went back or forked; nothing on this handle proceeds after it.
   let broken: "regressed" | "forked" | undefined;
+  let opened: PlacementObservation | undefined;
 
   // A release claims this exact owner and bound generation: open before any Stop, else the bound Stop's release.
   const exact = (claim: unknown, released: unknown) => {
@@ -204,7 +242,7 @@ export function openPlacementControl(binding: PlacementBinding) {
     } catch (cause) {
       throw unproven(cause);
     }
-    if (control.ownerOrdinal === 0) throw refuse("not-established");
+    if (!opened && control.ownerOrdinal === 0) throw refuse("not-established");
     if (marks.some((mark) => control[mark] < highest[mark])) throw refuse((broken = "regressed"));
     for (const mark of marks) highest[mark] = control[mark];
     if (control.ownerOrdinal !== ownerOrdinal || control.ownerEpoch !== ownerEpoch)
@@ -217,14 +255,7 @@ export function openPlacementControl(binding: PlacementBinding) {
 
   const inside = <A>(begin: string, body: () => A): A => {
     if (broken !== undefined) throw refuse(broken);
-    let held;
-    try {
-      held = lease.check();
-    } catch (cause) {
-      throw refuse("lease-lost", cause);
-    }
-    if (held !== "held") throw refuse("lease-lost");
-    if (!valid) throw refuse("invalid-control");
+    if (opened) requireLease();
     try {
       db.exec(begin);
     } catch (cause) {
@@ -264,7 +295,6 @@ export function openPlacementControl(binding: PlacementBinding) {
       anchor = seen.latest;
       return Object.freeze(seen);
     });
-  let opened: PlacementObservation;
   try {
     opened = prove();
   } catch (error) {

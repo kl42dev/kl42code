@@ -718,6 +718,19 @@ export async function controlMatrix(files: Files) {
       { historyLimit: 0 },
       { floor: null },
       { floor: { ...zeroFloor, lastSequence: -1 } },
+      { floor: { ...zeroFloor, releasedGeneration: 1 } },
+      { floor: { ...zeroFloor, ownerOrdinal: 1 } },
+      { floor: { ...zeroFloor, generation: 1 } },
+      { floor: Object.assign([], zeroFloor) },
+      { floor: { ...zeroFloor, lastSequence: Symbol("invalid") } },
+      {
+        floor: {
+          ...zeroFloor,
+          get lastSequence(): number {
+            throw new Error("Unreadable floor");
+          },
+        },
+      },
     ].map((binding) => attempt("invalid", binding as Partial<PlacementBinding>)),
     mutatedAfterOpen: (() => {
       opened.admit(() => admitted.push("mutatedAfterOpen"));
@@ -904,6 +917,12 @@ export async function controlMatrix(files: Files) {
   result.watcherAfterDelete = watcher.check();
   watcher.close();
   result.absent = attempt("absent", current);
+  result.absentWithoutLease = attempt("absentLost", { lease: { check: () => "lost" } });
+  result.absentWithInvalidOwner = attempt("absentInvalid", { ownerOrdinal: 0 });
+  result.absentWithoutAuthority = attempt("absentBoth", {
+    lease: { check: () => "lost" },
+    observed: Object.assign([], first.observed),
+  });
   result.absentStillAbsent = !NodeFS.existsSync(files.intake);
   result.directory = attempt("directory", { controlPath: files.dir });
   const foreign = new NodeSqlite.DatabaseSync(files.intake);
@@ -1297,6 +1316,19 @@ export async function reopenMatrix(files: Files) {
     }
     sameTail &&= JSON.stringify(summary(path)) === tail;
     result[kind] = [first, use(bound(path, 2, observed))];
+    if (kind === "stopFork") {
+      const prior = { ...observed };
+      const replacement = markOf(path);
+      result.swappedDuringLease = use({
+        ...bound(path, 2, prior),
+        lease: {
+          check: () => {
+            Object.assign(prior, replacement);
+            return "held";
+          },
+        },
+      });
+    }
   }
   result.sameTail = sameTail;
 
@@ -1384,6 +1416,16 @@ export async function observations(files: Files) {
     Object.values(seen).every((value) => typeof value !== "object" || Object.isFrozen(value)) &&
     Object.isFrozen(seen);
   const supplied = bindingOf(files.intake);
+  const watcher = openPlacementControl(supplied);
+  const db = new NodeSqlite.DatabaseSync(files.intake);
+  db.exec(`DELETE FROM factory_intake_owner;
+    UPDATE factory_intake_instance SET owner_ordinal = 0, owner_epoch = NULL, last_sequence = 1`);
+  db.close();
+  const ownerLost = [watcher.check()];
+  await t3(files.intake, "adopt", "epoch-1");
+  ownerLost.push(watcher.check());
+  watcher.close();
+
   const input = { ...supplied, observed: { ...supplied.observed }, floor: { ...zeroFloor } };
   const control = openPlacementControl(input);
   Object.assign(input, { instanceId: "unowned", historyLimit: 0 });
@@ -1466,5 +1508,5 @@ export async function observations(files: Files) {
     rebound.check() ?? "admits",
   );
   rebound.close();
-  return { underStop, observed, expected, budget, rebind, fork };
+  return { ownerLost, underStop, observed, expected, budget, rebind, fork };
 }

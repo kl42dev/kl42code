@@ -41,7 +41,7 @@ it.skipIf(!hostSupported)(
       invalidGeneration: [invalid, invalid, invalid],
       invalidOwner: [invalid, invalid, invalid, invalid],
       aliasedInstance: invalid,
-      invalidProof: [invalid, invalid, invalid, invalid, invalid, invalid],
+      invalidProof: Array.from({ length: 12 }, () => invalid),
       mutatedAfterOpen: "admitted",
       checkLost: "lease-lost",
       checkThrows: "lease-lost",
@@ -96,6 +96,9 @@ it.skipIf(!hostSupported)(
       watcherAfterReplace: "control-unavailable",
       watcherAfterDelete: "control-unavailable",
       absent: "control-unavailable",
+      absentWithoutLease: "lease-lost",
+      absentWithInvalidOwner: invalid,
+      absentWithoutAuthority: "lease-lost",
       absentStillAbsent: true,
       directory: "control-unavailable",
       foreign: invalid,
@@ -485,6 +488,7 @@ it.skipIf(!hostSupported)(
       actorFork: [released, ["forked"]],
       releaseFork: [released, ["forked"]],
       stopFork: [released, ["forked"]],
+      swappedDuringLease: ["forked"],
       heldActorFork: [held, ["forked"]],
       heldIdFork: [held, ["forked"]],
       sameTail: true,
@@ -509,6 +513,7 @@ it.skipIf(!hostSupported)(
     using files = fixtureFiles();
     const result = await observations(files);
     expect(result).toEqual({
+      ownerLost: ["regressed", "regressed"],
       underStop: ["admitted", "held"],
       observed: {
         ...result.expected,
