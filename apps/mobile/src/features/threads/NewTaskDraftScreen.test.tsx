@@ -23,7 +23,7 @@ vi.mock("@react-navigation/native", () => ({
   CommonActions: { navigate: (name: string) => ({ name }) },
   StackActions: {},
   useIsFocused: () => mocks.isFocused,
-  useNavigation: () => ({ dispatch: mocks.dispatch }),
+  useNavigation: () => ({ dispatch: mocks.dispatch, isFocused: () => mocks.isFocused }),
   usePreventRemove: mocks.preventRemove,
   useRoute: () => ({ key: "draft", name: "Thread" }),
 }));
