@@ -24,6 +24,7 @@ import { assert, it } from "@effect/vitest";
 import {
   AuthTeamHostClientScopes,
   AuthAccessReadScope,
+  AuthEnvironmentMaintainScope,
   AuthFilesystemReadScope,
   AuthOrchestrationOperateScope,
   AuthOrchestrationReadScope,
@@ -2958,9 +2959,11 @@ it.effect.each(["expiry", "unlink", "standalone session revoke", "link detach"] 
         decodeSocketExit(yield* rpc("probe", WS_METHODS.serverProbe)).exit._tag,
         "Success",
       );
-      assert.equal(
-        decodeSocketExit(yield* rpc("owner", WS_METHODS.serverUpdateServer)).exit._tag,
-        "Failure",
+      const update = yield* rpc("owner", WS_METHODS.serverUpdateServer, { targetVersion: "1.2.3" });
+      assert.nestedPropertyVal(
+        update,
+        "exit.cause[0].error.requiredPermission",
+        AuthEnvironmentMaintainScope,
       );
       const tool = decodeSocketExit(
         yield* rpc("work-item", ORCHESTRATION_V2_WS_METHODS.getTurnItem, {
