@@ -98,7 +98,7 @@ const decodeVerdict = Schema.decodeUnknownOption(
       latest: Mark,
       claimed: Schema.Boolean,
     }),
-    Schema.Struct({ outcome: Schema.Literals(["regressed", "forked", "exhausted"]) }),
+    Schema.Struct({ outcome: Schema.Literals(["regressed", "forked"]), checked: Mark }),
   ]),
 );
 
@@ -546,31 +546,36 @@ const markKey = (mark: ControlMark) =>
   ]);
 const sameMark = (a: ControlMark | null, b: ControlMark | null) =>
   a !== null && b !== null && markKey(a) === markKey(b);
-/** `to` is `from` itself, or a later position whose owner neither moved back nor changed at the same ordinal. */
+/** Each adoption consumes a sequence and a lease epoch that T3 cannot adopt again. */
 const follows = (from: ControlMark, to: ControlMark) =>
   to.sequence === from.sequence
     ? sameMark(from, to)
     : to.sequence > from.sequence &&
-      (to.ownerOrdinal > from.ownerOrdinal ||
-        (to.ownerOrdinal === from.ownerOrdinal && to.ownerEpoch === from.ownerEpoch));
+      to.ownerOrdinal - from.ownerOrdinal <= to.sequence - from.sequence &&
+      (to.ownerOrdinal === from.ownerOrdinal
+        ? to.ownerEpoch === from.ownerEpoch
+        : to.ownerOrdinal > from.ownerOrdinal && to.ownerEpoch !== from.ownerEpoch);
 
 /** Reads a verdict's facts once. Only a well-formed continuous verdict in this scope proves anything. */
 function verdictOf(input: unknown, instanceId: string, intakeIncarnation: string) {
   const verdict = Option.getOrUndefined(decodeVerdict(input));
-  if (verdict?.outcome === "regressed") throw catalogError("control-rewound");
-  if (verdict?.outcome === "forked") throw catalogError("control-forked");
-  if (verdict?.outcome !== "continuous") throw catalogError("control-unproven");
   const valid = (mark: ControlMark) =>
     mark.storeIncarnation === intakeIncarnation &&
     mark.instanceId === instanceId &&
     mark.ownerOrdinal <= mark.sequence &&
     (mark.ownerOrdinal === 0) === (mark.ownerEpoch === null);
-  const { checked, latest } = verdict;
-  if (!valid(latest) || (checked !== null && (!valid(checked) || !follows(checked, latest)))) {
+  if (verdict === undefined || (verdict.checked !== null && !valid(verdict.checked))) {
     throw catalogError("control-unproven");
   }
+  if (verdict.outcome !== "continuous") {
+    throw catalogError(verdict.outcome === "regressed" ? "control-rewound" : "control-forked");
+  }
+  if (!valid(verdict.latest)) throw catalogError("control-unproven");
   return verdict;
 }
+
+const continues = (prior: ControlMark, seen: ReturnType<typeof verdictOf>) =>
+  sameMark(prior, seen.checked) && follows(prior, seen.latest);
 
 function readMeta(connection: NodeSqlite.DatabaseSync) {
   const rows = connection.prepare("SELECT * FROM factory_catalog_meta LIMIT 2").all();
@@ -658,7 +663,7 @@ export function readFactoryCatalogMark(options: {
     throw new Error("Invalid Factory catalog options");
   }
   const leased = () => {
-    if (!holdsLease()) throw catalogError("stale-owner");
+    if (!holdsLease.call(options)) throw catalogError("stale-owner");
   };
   leased();
   const stat = checkPath(path);
@@ -721,17 +726,14 @@ export function openFactoryCatalog(options: {
     mark.ownerOrdinal === self.epoch && mark.ownerEpoch === self.leaseEpoch;
   const mark = post.latest;
   // The second observation continues the first and names this owner, adopted by T3 at most once in between.
-  if (
-    !sameMark(post.checked, pre.latest) ||
-    !names(mark) ||
-    mark.ownerOrdinal > pre.latest.ownerOrdinal + 1
-  ) {
+  if (!names(mark) || mark.ownerOrdinal > pre.latest.ownerOrdinal + 1) {
     throw catalogError("control-unproven");
   }
   /** The first observation began at the stored mark and, for a new owner, before its adoption. */
   const requireStored = (stored: ControlMark | null) => {
     if (
-      (stored === null ? pre.checked !== null : !sameMark(stored, pre.checked)) ||
+      (stored === null ? pre.checked !== null : !continues(stored, pre)) ||
+      !continues(pre.latest, post) ||
       (names(pre.latest) && !(stored !== null && names(stored)))
     ) {
       throw catalogError("control-unproven");
@@ -1559,7 +1561,7 @@ export function openFactoryCatalog(options: {
     return transaction(() => {
       if (!owns()) throw new FactoryCatalogError({ code: "stale-owner" });
       const stored = storedMark(readMeta(db)!);
-      if (!sameMark(stored, seen.checked)) throw catalogError("control-unproven");
+      if (!continues(stored, seen)) throw catalogError("control-unproven");
       // T3 adopted a later owner after this mark.
       if (!names(seen.latest)) throw new FactoryCatalogError({ code: "stale-owner" });
       if (sameMark(stored, seen.latest)) return { outcome: "unchanged" as const, mark: stored };

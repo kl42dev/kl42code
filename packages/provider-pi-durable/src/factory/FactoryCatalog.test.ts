@@ -812,6 +812,12 @@ it("adopts an existing catalog only across two continuous observations and keeps
       { outcome: "regressed", checked: stored },
       continuous(held, adopted),
     ],
+    [
+      "control-unproven",
+      second,
+      { outcome: "forked", checked: { ...stored, instanceId: "another" } },
+      continuous(held, adopted),
+    ],
     ["control-forked", second, { outcome: "forked", checked: stored }, continuous(held, adopted)],
     ["control-forked", second, continuous(stored, held), { outcome: "forked", checked: held }],
     [
@@ -901,6 +907,22 @@ it("adopts an existing catalog only across two continuous observations and keeps
   const at = version();
   world.open(third, writer, { pre: continuous(taken, taken), post: continuous(taken, taken) });
   expect(version()).toBe(at);
+
+  const reused = markOf(third, 5, 4, third.leaseEpoch);
+  expect(() =>
+    world.open(lease(5), writer, {
+      pre: continuous(taken, reused),
+      post: continuous(reused, markOf(lease(5), 6)),
+    }),
+  ).toThrow(expect.objectContaining({ code: "control-unproven" }));
+  const skipped = markOf(lease(5), 5);
+  expect(() =>
+    world.open(lease(6), writer, {
+      pre: continuous(taken, skipped),
+      post: continuous(skipped, markOf(lease(6), 6)),
+    }),
+  ).toThrow(expect.objectContaining({ code: "control-unproven" }));
+  expect(version()).toBe(at);
 });
 
 it("creates a catalog only with new-instance authority over unclaimed history, checked before any file", () => {
@@ -910,6 +932,7 @@ it("creates a catalog only with new-instance authority over unclaimed history, c
   // Two failed boots and some ownerless history came first.
   const booted = markOf(owner, 7, EPOCH_2, "lease-2");
   const adopted = markOf(owner, 8);
+  const reused = markOf(owner, 7, EPOCH_2, owner.leaseEpoch);
   const create = (
     path: string,
     pre: ControlContinuity,
@@ -938,6 +961,7 @@ it("creates a catalog only with new-instance authority over unclaimed history, c
     ["control-unproven", continuous(null, booted), continuous(null, adopted)],
     // Observed only after T3 adopted this owner.
     ["control-unproven", continuous(null, adopted), continuous(adopted, adopted)],
+    ["control-unproven", continuous(null, reused), continuous(reused, adopted)],
     // Positions no history has: an owner without its epoch, and an ordinal beyond its sequence.
     [
       "control-unproven",
@@ -1011,6 +1035,8 @@ it("advances its own mark only from the stored mark and never behind a supersedi
     ],
     ["control-unproven", continuous(stop, stored)],
     ["control-unproven", continuous(stop, { ...stop, digest: sha("other") })],
+    ["control-unproven", { outcome: "regressed" } as ControlContinuity],
+    ["control-unproven", { outcome: "regressed", checked: { ...stop, ownerOrdinal: 3 } }],
     ["control-rewound", { outcome: "regressed", checked: stop }],
     ["control-forked", { outcome: "forked", checked: stop }],
     ["control-unproven", { outcome: "exhausted", checked: stop }],
@@ -1058,6 +1084,16 @@ it("reads the stored mark passively under the lease and tells a missing catalog 
 
   const catalog = world.open(lease(EPOCH_1), writer);
   expect(world.peek()).toEqual(FIRST.post.latest);
+  expect(
+    readFactoryCatalogMark({
+      path: world.catalogPath,
+      instanceId,
+      intakeIncarnation: INCARNATION,
+      holdsLease() {
+        return this.path === world.catalogPath;
+      },
+    }),
+  ).toEqual(FIRST.post.latest);
   expect(() =>
     readFactoryCatalogMark({
       path: world.catalogPath,
