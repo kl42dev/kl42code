@@ -205,7 +205,7 @@ const bindController = Effect.fn("TestComposerStop.bindController")(function* (
   });
   const bind = createRemoteComposerStop(runtime, {
     quietThreadAtom: () => quiet,
-    server: { composerStopCapabilitiesAtom: () => caps },
+    server: { sessionCapabilitiesAtom: () => caps },
     interruptTurn: { label: "legacy", run: () => Effect.die("unexpected ordinary Stop") },
   });
   return {
