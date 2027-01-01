@@ -15,6 +15,8 @@ import {
   isText,
   requireOpenedFile,
   reservationReader,
+  type ControlContinuity,
+  type ControlMark,
   type OpenedFile,
 } from "./FactoryControlProof.ts";
 
@@ -34,6 +36,8 @@ const Reason = Schema.Literals([
   "generation-changed",
   "owner-changed",
   "regressed",
+  "forked",
+  "history-unproven",
   "not-established",
   "invalid-control",
   "control-unavailable",
@@ -60,6 +64,17 @@ export interface PlacementLease {
   readonly check: () => "held" | "lost";
 }
 
+/** The highest counters one handle saw on its file. */
+export interface PlacementFloor {
+  readonly generation: number;
+  readonly releasedGeneration: number;
+  readonly ownerOrdinal: number;
+  readonly lastSequence: number;
+}
+
+/** A proven observation: `latest` marks the whole current history, of which `checked` was a prefix. */
+export type PlacementObservation = Readonly<Extract<ControlContinuity, { outcome: "continuous" }>>;
+
 /** What T3's v2 intake file must still say: its store, this exact owner, and the generation the writer bound. */
 export interface PlacementBinding {
   readonly controlPath: string;
@@ -70,12 +85,28 @@ export interface PlacementBinding {
   /** Admitted only while it is the latest Stop generation and released, or 0 before any Stop. */
   readonly generation: number;
   readonly lease: PlacementLease;
+  /**
+   * This process's newest verified observation: the last `observe()`, or the proof before a new adoption, which may
+   * name an earlier owner or none. Never an older mark after `forked` or `regressed`, and never a fresh read.
+   */
+  readonly observed: ControlMark;
+  /** The most history rows one proof may read; a longer history refuses `history-unproven`. */
+  readonly historyLimit: number;
+  /**
+   * The previous handle's `highest()`. It catches only counters that went back after its last observation: a history
+   * refilled to equal counters passes, so observe before closing a handle.
+   */
+  readonly floor?: PlacementFloor;
 }
 
 export type PlacementControl = ReturnType<typeof openPlacementControl>;
 const controls = new WeakSet<PlacementControl>();
 
-/** Opens T3's existing intake file for short exclusive reads. Never creates, migrates or writes it. */
+/**
+ * Opens T3's existing intake file for short exclusive reads; never creates, migrates or writes it. It returns only after
+ * one read proves the whole history `observed` marks is still the file's prefix, then this owner; a hold refuses only
+ * placement. A live in-place overwrite, a restore of every store at once, rows after the mark and claims stay unseen.
+ */
 export function openPlacementControl(binding: PlacementBinding) {
   const {
     controlPath,
@@ -85,6 +116,9 @@ export function openPlacementControl(binding: PlacementBinding) {
     ownerOrdinal,
     generation: bound,
     lease,
+    observed,
+    historyLimit,
+    floor,
   } = binding;
   let file: OpenedFile;
   let db: NodeSqlite.DatabaseSync;
@@ -101,14 +135,26 @@ export function openPlacementControl(binding: PlacementBinding) {
   } catch (cause) {
     throw refuse("control-unavailable", cause);
   }
-  const { controlOf } = controlProof(db, storeIncarnation);
+  const { controlOf, continuityOf } = controlProof(db, storeIncarnation);
   // Bound once to this handle; it reads only inside this control's own transactions.
   const { reservationProof } = reservationReader(db, controlPath, file);
+  // The highest state this handle has seen; a lower one later means the file went back.
+  const highest = { generation: bound, releasedGeneration: 0, ownerOrdinal, lastSequence: 0 };
+  const marks = Object.keys(highest) as Array<keyof typeof highest>;
+  let floored = true;
+  for (const mark of marks) {
+    const value = floor === undefined ? 0 : floor?.[mark];
+    floored &&= isCount(value);
+    highest[mark] = Math.max(highest[mark], Number(value));
+  }
   const valid =
     [instanceId, storeIncarnation, ownerEpoch].every(isText) &&
     isCount(ownerOrdinal) &&
     ownerOrdinal > 0 &&
-    isCount(bound);
+    isCount(bound) &&
+    typeof observed === "object" &&
+    observed !== null &&
+    floored;
   // Missing or replaced, busy, or anything else this file cannot prove, including a corrupt file.
   const unproven = (cause: unknown) =>
     refuse(
@@ -119,8 +165,8 @@ export function openPlacementControl(binding: PlacementBinding) {
           : "invalid-control",
       cause,
     );
-  // The highest state this handle has seen; a lower one later means the file went back.
-  const highest = { generation: bound, releasedGeneration: 0, ownerOrdinal, lastSequence: 0 };
+  // Set once the file went back or forked; nothing on this handle proceeds after it.
+  let broken: "regressed" | "forked" | undefined;
 
   // A release claims this exact owner and bound generation: open before any Stop, else the bound Stop's release.
   const exact = (claim: unknown, released: unknown) => {
@@ -159,8 +205,7 @@ export function openPlacementControl(binding: PlacementBinding) {
       throw unproven(cause);
     }
     if (control.ownerOrdinal === 0) throw refuse("not-established");
-    const marks = Object.keys(highest) as Array<keyof typeof highest>;
-    if (marks.some((mark) => control[mark] < highest[mark])) throw refuse("regressed");
+    if (marks.some((mark) => control[mark] < highest[mark])) throw refuse((broken = "regressed"));
     for (const mark of marks) highest[mark] = control[mark];
     if (control.ownerOrdinal !== ownerOrdinal || control.ownerEpoch !== ownerEpoch)
       throw refuse("owner-changed");
@@ -171,6 +216,7 @@ export function openPlacementControl(binding: PlacementBinding) {
   };
 
   const inside = <A>(begin: string, body: () => A): A => {
+    if (broken !== undefined) throw refuse(broken);
     let held;
     try {
       held = lease.check();
@@ -201,6 +247,31 @@ export function openPlacementControl(binding: PlacementBinding) {
     return result;
   };
 
+  // One snapshot: the whole prefix `anchor` marks, then the owner and counters, as settlement requires.
+  let anchor = observed;
+  const prove = (): PlacementObservation =>
+    inside("BEGIN", () => {
+      let seen;
+      try {
+        requireOpenedFile(db, controlPath, file);
+        seen = continuityOf(instanceId, anchor, historyLimit);
+      } catch (cause) {
+        throw unproven(cause);
+      }
+      if (seen.outcome === "exhausted") throw refuse("history-unproven");
+      if (seen.outcome !== "continuous") throw refuse((broken = seen.outcome));
+      verdict(false);
+      anchor = seen.latest;
+      return Object.freeze(seen);
+    });
+  let opened: PlacementObservation;
+  try {
+    opened = prove();
+  } catch (error) {
+    db.close();
+    throw error;
+  }
+
   let writable = false;
   const exclusive =
     (place: boolean, claims?: ReadonlyArray<unknown>): Admit =>
@@ -223,6 +294,12 @@ export function openPlacementControl(binding: PlacementBinding) {
   const control = Object.freeze({
     instanceId,
     ownerEpoch,
+    /** The proof this handle opened with; `checked` is the caller's mark. */
+    opened,
+    /** Proves the history since the last observation and keeps the newer one; call before evidence, rebind or close. */
+    observe: prove,
+    /** The floor for this instance's next handle. */
+    highest: (): PlacementFloor => Object.freeze({ ...highest }),
     /** The generation this control was bound at, the only one `admit` ever admits. */
     generation: bound,
     /** Runs `commit` only while T3's Stop writer is excluded and this exact owner's bound generation is open. */

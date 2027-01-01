@@ -10,6 +10,7 @@ import { defineDoc, Harness, type Storage } from "@earendil-works/pi-durable";
 import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/node";
 
 import { offlineRuntime } from "../testkit/nativeFixture.ts";
+import { controlProof } from "./FactoryControlProof.ts";
 import { admitsFreshInput } from "./NativeRelease.ts";
 import {
   openFencedHarness,
@@ -55,7 +56,9 @@ if (process.env.T3_NO_WAIT) {
 }
 const { open } = await import(url);
 const Effect = await import("effect/Effect");
-const actor = { kind: "person", id: "person-1" };
+// A resolve takes its settled task IDs; a stop or resume may name another actor, session or release.
+const extras = JSON.parse(extra || "[]");
+const actor = { kind: "person", id: extras.actorId ?? "person-1" };
 const result = await Effect.runPromise(Effect.scoped(Effect.gen(function* () {
   const store = yield* open(path);
   const accept = () => store.accept({ environmentId: "env", sourceNamespace: "source", requestId: key, instanceId,
@@ -63,7 +66,7 @@ const result = await Effect.runPromise(Effect.scoped(Effect.gen(function* () {
     body: key, attachments: [], actor });
   const control = yield* store.inspect(instanceId);
   const generation = control.stops.find((stop) => stop.stopId === key)?.generation;
-  const tasks = JSON.parse(extra || "[]");
+  const tasks = Array.isArray(extras) ? extras : [];
   switch (op) {
     case "stop":
       return yield* store.stop(instanceId, key, actor);
@@ -77,8 +80,8 @@ const result = await Effect.runPromise(Effect.scoped(Effect.gen(function* () {
         ? { kind: "settled", owner: control.owner, stopId: key, generation, settledTaskIds: tasks }
         : { kind: "absent", owner: control.owner, stopId: key, generation });
     case "resume":
-      return yield* store.resume({ instanceId, stopId: key, generation, releaseId: "release-" + key,
-        authority: { kind: "person", actorId: "person-1", sessionId: "session-1" } });
+      return yield* store.resume({ instanceId, stopId: key, generation, releaseId: extras.releaseId ?? "release-" + key,
+        authority: { kind: "person", actorId: actor.id, sessionId: extras.sessionId ?? "session-1" } });
     default:
       return yield* accept();
   }
@@ -129,7 +132,27 @@ export function t3Sync(intake: string, op: T3Op, key: string, instanceId = INSTA
   return JSON.parse(stdout) as T3Result;
 }
 
-/** The binding a writer takes from T3's adoption: the store incarnation and the instance's current owner. */
+export const HISTORY_LIMIT = 10_000;
+
+/** The instance's whole current history, observed as the daemon would persist it. Test-only: never a proof of itself. */
+export function markOf(intake: string, instanceId = INSTANCE) {
+  const db = new NodeSqlite.DatabaseSync(intake, { readOnly: true });
+  try {
+    db.exec("BEGIN");
+    const store = db.prepare("SELECT store_incarnation FROM factory_intake_meta").get();
+    const seen = controlProof(db, String(store?.store_incarnation)).continuityOf(
+      instanceId,
+      null,
+      HISTORY_LIMIT,
+    );
+    if (seen.outcome !== "continuous") throw new Error(`Unobservable fixture: ${seen.outcome}`);
+    return seen.latest;
+  } finally {
+    db.close();
+  }
+}
+
+/** The binding a writer takes from T3's adoption: the store incarnation, the instance's current owner and history. */
 export function bindingOf(
   intake: string,
   instanceId = INSTANCE,
@@ -153,6 +176,8 @@ export function bindingOf(
       ownerOrdinal: Number(owner?.owner_ordinal),
       generation,
       lease,
+      observed: markOf(intake, instanceId),
+      historyLimit: HISTORY_LIMIT,
     };
   } finally {
     db.close();
@@ -626,6 +651,8 @@ export async function compactionAfterStop(files: Files) {
   };
 }
 
+const zeroFloor = { generation: 0, releasedGeneration: 0, ownerOrdinal: 0, lastSequence: 0 };
+
 /** Admission decisions of the control boundary alone, over T3-written and deliberately damaged intake files. */
 export async function controlMatrix(files: Files) {
   await t3(files.intake, "establish", "established");
@@ -649,9 +676,11 @@ export async function controlMatrix(files: Files) {
     }
   };
   const rows = controlRows(files.intake);
-  const mutable = { ...first };
+  const mutable = { ...first, observed: { ...first.observed }, floor: { ...zeroFloor } };
   const opened = openPlacementControl(mutable);
   Object.assign(mutable, { instanceId: "unowned", ownerEpoch: "epoch-9", generation: 7 });
+  Object.assign(mutable, { historyLimit: 0, floor: { ...zeroFloor, lastSequence: 99 } });
+  Object.assign(mutable.observed, { sequence: 99, digest: "0".repeat(64) });
   const result: Record<string, unknown> = {
     open: attempt("open"),
     leaseLost: attempt("leaseLost", { lease: { check: () => "lost" } }),
@@ -662,8 +691,14 @@ export async function controlMatrix(files: Files) {
         },
       },
     }),
-    notEstablished: attempt("notEstablished", { instanceId: "unknown-instance" }),
-    noOwner: attempt("noOwner", { instanceId: "unowned" }),
+    notEstablished: attempt("notEstablished", {
+      instanceId: "unknown-instance",
+      observed: markOf(files.intake, "unknown-instance"),
+    }),
+    noOwner: attempt("noOwner", {
+      instanceId: "unowned",
+      observed: markOf(files.intake, "unowned"),
+    }),
     boundAhead: attempt("boundAhead", { generation: 1 }),
     ownerAhead: attempt("ownerAhead", { ownerOrdinal: 2 }),
     otherEpoch: attempt("otherEpoch", { ownerEpoch: "epoch-2" }),
@@ -676,6 +711,14 @@ export async function controlMatrix(files: Files) {
       { storeIncarnation: "" },
     ].map((binding) => attempt("invalid", binding)),
     aliasedInstance: attempt("alias", { instanceId: "inst-\ud800" }),
+    invalidProof: [
+      { observed: null },
+      { observed: { ...first.observed, digest: "not-a-digest" } },
+      { observed: markOf(files.intake, "unowned") },
+      { historyLimit: 0 },
+      { floor: null },
+      { floor: { ...zeroFloor, lastSequence: -1 } },
+    ].map((binding) => attempt("invalid", binding as Partial<PlacementBinding>)),
     mutatedAfterOpen: (() => {
       opened.admit(() => admitted.push("mutatedAfterOpen"));
       opened.close();
@@ -774,10 +817,12 @@ export async function controlMatrix(files: Files) {
   };
 
   // Each handle remembers the highest generation, release, owner and sequence it saw on its file.
+  // A fresh handle on the older file fails its history proof; a handle that saw the regression stays refused.
   const regressed = async (
     name: string,
     older: string,
     before?: (path: string) => Promise<unknown>,
+    after?: string,
   ) => {
     const path = copy(name);
     const handle = openPlacementControl({ ...first, ...current, controlPath: path });
@@ -788,6 +833,10 @@ export async function controlMatrix(files: Files) {
     }
     write(path, older);
     seen.push(handle.check() ?? "admits", attempt(name, { ...current, controlPath: path }));
+    if (after !== undefined) {
+      write(path, after);
+      seen.push(handle.check() ?? "admits");
+    }
     handle.close();
     return seen;
   };
@@ -808,6 +857,8 @@ export async function controlMatrix(files: Files) {
     sequence: await regressed(
       "olderSequence",
       "UPDATE factory_intake_instance SET last_sequence = last_sequence - 1",
+      undefined,
+      "UPDATE factory_intake_instance SET last_sequence = last_sequence + 1",
     ),
   };
   raw.close();
@@ -1029,15 +1080,22 @@ export async function storageBinding(files: Files) {
       raw.close();
     }
     let leaseChecks = 0;
-    const control = openPlacementControl({
-      ...bindingOf(files.intake, instanceId, 0, {
-        check: () => {
-          leaseChecks++;
-          return "held";
-        },
-      }),
-      ...binding,
-    });
+    let control;
+    try {
+      control = openPlacementControl({
+        ...bindingOf(files.intake, instanceId, 0, {
+          check: () => {
+            leaseChecks++;
+            return "held";
+          },
+        }),
+        ...binding,
+      });
+    } catch (error) {
+      // A refused open returns no control, so native storage is never opened or committed.
+      if (!isPlacementRefusal(error)) throw error;
+      return { reads: [], stored: null, refused: error.reason, received: [], leaseChecks };
+    }
     const storage = await openFencedSqliteStorage(path, control);
     const received: number[] = [];
     const before = storage.document(1 as never, "current", context);
@@ -1114,6 +1172,9 @@ export async function storageBinding(files: Files) {
       placement.filter((write) => write.type === "entry" || write.type === "task"),
     ]),
     mixed: await run("mixed", "stopped-instance", [[], placement]),
+    forked: await run("forked", INSTANCE, [placement], undefined, {
+      observed: { ...markOf(files.intake), digest: "0".repeat(64) },
+    }),
     prefixThenNativeRefusal: await run("open", INSTANCE, [placement, placement]),
     stagingFailure: await run(
       "failing",
@@ -1122,4 +1183,288 @@ export async function storageBinding(files: Files) {
       "CREATE TRIGGER reject BEFORE INSERT ON submissions BEGIN SELECT RAISE(ABORT, 'synthetic I/O'); END",
     ),
   };
+}
+
+type Fork = {
+  stopId?: string;
+  stopActor?: string;
+  tasks?: string[];
+  resume?: { actorId?: string; sessionId?: string; releaseId?: string };
+};
+
+/**
+ * Handles reopened over closed restores of the same inode followed only by legal T3 calls. Each case carries the
+ * observation a handle made before it closed into the next handle: [open, settle, place], stopping at the first refusal.
+ */
+export async function reopenMatrix(files: Files) {
+  await t3(files.intake, "establish", "established");
+  const start = markOf(files.intake);
+  // Every SQLite handle closed: the last writable close removes the sidecars read-only readers leave, so the main
+  // file alone is the whole database.
+  const closed = (path: string) => {
+    const db = new NodeSqlite.DatabaseSync(path);
+    db.exec("SELECT count(*) FROM sqlite_schema");
+    db.close();
+    for (const suffix of ["-wal", "-shm", "-journal"])
+      if (NodeFS.existsSync(path + suffix)) throw new Error(`Open handle on ${path}`);
+    return path;
+  };
+  const copy = (from: string, name: string) => {
+    const path = NodePath.join(files.dir, `${name}.sqlite`);
+    NodeFS.copyFileSync(closed(from), path);
+    return path;
+  };
+  const restore = (snapshot: string, path: string) => {
+    const inode = NodeFS.statSync(closed(path)).ino;
+    NodeFS.writeFileSync(path, NodeFS.readFileSync(snapshot));
+    if (NodeFS.statSync(path).ino !== inode) throw new Error("Restore changed the inode");
+  };
+  const summary = (path: string) => {
+    const db = new NodeSqlite.DatabaseSync(path, { readOnly: true });
+    try {
+      return db
+        .prepare("SELECT * FROM factory_intake_instance WHERE instance_id = ?")
+        .get(INSTANCE);
+    } finally {
+      db.close();
+    }
+  };
+  let untouched = true;
+  const use = (binding: PlacementBinding) => {
+    const rows = controlRows(binding.controlPath);
+    const seen: string[] = [];
+    try {
+      const control = openPlacementControl(binding);
+      seen.push("open");
+      try {
+        control.settle(() => seen.push("settled"));
+        control.admit(() => seen.push("placed"));
+      } finally {
+        control.close();
+      }
+    } catch (error) {
+      if (!isPlacementRefusal(error)) throw error;
+      seen.push(error.reason);
+    }
+    untouched &&=
+      controlRows(binding.controlPath) === rows && controlLock(binding.controlPath) === "free";
+    return seen;
+  };
+  const stop = (path: string, id: string, actorId?: string) =>
+    t3(path, "stop", id, INSTANCE, actorId === undefined ? undefined : JSON.stringify({ actorId }));
+  const release = async (path: string, id: string, fork: Fork = {}) => {
+    await t3(path, "resolve", id, INSTANCE, JSON.stringify(fork.tasks ?? []));
+    await t3(path, "resume", id, INSTANCE, JSON.stringify(fork.resume ?? {}));
+  };
+  // Two Stops, each released unless held; a fork changes only facts before the final Stop.
+  const history = async (path: string, held: boolean, fork: Fork = {}) => {
+    const first = fork.stopId ?? "stop-1";
+    await stop(path, first, fork.stopActor);
+    if (!held) await release(path, first, fork);
+    await stop(path, "final");
+    if (!held) await release(path, "final");
+  };
+  const bound = (path: string, generation: number, observed = start) => ({
+    ...bindingOf(path, INSTANCE, generation),
+    observed,
+  });
+
+  // [kind, held, fork]: undefined keeps the file; a fork restores the start and writes that history instead.
+  const tails: Array<[string, boolean, Fork | undefined]> = [
+    ["clean", false, undefined],
+    ["heldOriginal", true, undefined],
+    ["identicalReplay", false, {}],
+    ["resolutionFork", false, { tasks: ["task-1"] }],
+    ["sessionFork", false, { resume: { sessionId: "session-2" } }],
+    ["actorFork", false, { resume: { actorId: "person-2" } }],
+    ["releaseFork", false, { resume: { releaseId: "release-other" } }],
+    ["stopFork", false, { stopId: "stop-other" }],
+    ["heldActorFork", true, { stopActor: "person-2" }],
+    ["heldIdFork", true, { stopId: "stop-other" }],
+  ];
+  const origin = copy(files.intake, "origin");
+  const result: Record<string, unknown> = {};
+  let sameTail = true;
+  for (const [kind, held, fork] of tails) {
+    const path = copy(origin, kind);
+    await history(path, held);
+    const first = use(bound(path, 2));
+    const observed = markOf(path);
+    const tail = JSON.stringify(summary(path));
+    if (fork !== undefined) {
+      restore(origin, path);
+      await history(path, held, fork);
+    }
+    sameTail &&= JSON.stringify(summary(path)) === tail;
+    result[kind] = [first, use(bound(path, 2, observed))];
+  }
+  result.sameTail = sameTail;
+
+  // A person's Stop lost by a restore to before it, then refilled by another Stop at the same position.
+  const lost = copy(origin, "lost");
+  await stop(lost, "stop-1");
+  await release(lost, "stop-1");
+  const released = copy(lost, "released");
+  await stop(lost, "stop-2");
+  const heldMark = markOf(lost);
+  const beforeLoss = use(bound(lost, 1));
+  restore(released, lost);
+  const lostStop = use(bound(lost, 1, heldMark));
+  const renamed = copy(lost, "renamed");
+  await stop(lost, "stop-2x");
+  result.lostStop = [beforeLoss, lostStop];
+  result.lostHeldStop = use(bound(lost, 1, heldMark));
+  await release(lost, "stop-2x");
+  result.placedOverLostStop = use(bound(lost, 2, heldMark));
+  // The same older file at a new inode: the proof is about content, not identity.
+  NodeFS.renameSync(renamed, lost);
+  result.newInode = use(bound(lost, 1, heldMark));
+
+  // The same epoch adopted again after a restore to before its adoption, then an equal receipt and Stop.
+  const readopted = copy(origin, "readopted");
+  await t3(readopted, "adopt", "epoch-2");
+  await t3(readopted, "accept", "receipt-1");
+  await stop(readopted, "stop-1");
+  const adoptedMark = markOf(readopted);
+  const beforeReadoption = use(bound(readopted, 0));
+  restore(origin, readopted);
+  const again = (await t3(readopted, "adopt", "epoch-2")).outcome;
+  await t3(readopted, "accept", "receipt-1");
+  await stop(readopted, "stop-1");
+  result.reAdopted = [beforeReadoption, again, use(bound(readopted, 0, adoptedMark))];
+
+  // Receipts a handle saw after its last observation: only its floor remembers them.
+  const floored = copy(origin, "floored");
+  await t3(floored, "accept", "receipt-1");
+  const observedOnce = copy(floored, "observed-once");
+  const watcher = openPlacementControl(bound(floored, 0));
+  const lastObserved = markOf(floored);
+  await t3(floored, "accept", "receipt-2");
+  watcher.settle(() => undefined);
+  const floor = {
+    ...zeroFloor,
+    ownerOrdinal: 1,
+    lastSequence: Number(summary(floored)?.last_sequence),
+  };
+  watcher.close();
+  restore(observedOnce, floored);
+  result.floor = {
+    unfloored: use(bound(floored, 0, lastObserved)),
+    floored: use({ ...bound(floored, 0, lastObserved), floor }),
+  };
+
+  // Legal growth since the observation, a budget smaller than the history, and an owner T3 moved since.
+  const grown = copy(origin, "grown");
+  await t3(grown, "accept", "receipt-1");
+  await stop(grown, "stop-3");
+  result.appended = use(bound(grown, 0));
+  result.exhausted = use({ ...bound(grown, 0), historyLimit: 1 });
+  await t3(grown, "adopt", "epoch-2");
+  result.ownerMoved = use({ ...bound(grown, 1), ownerEpoch: "epoch-1", ownerOrdinal: 1 });
+  result.untouched = untouched;
+  return result;
+}
+
+/**
+ * One handle's observations: the anchor it keeps whatever its caller mutates, no history read on any hot path, a
+ * rebind from its last observation and floor, and a fork it detects that nothing on that handle may get past.
+ */
+export async function observations(files: Files) {
+  await t3(files.intake, "establish", "established");
+  const reason = (run: () => unknown) => {
+    try {
+      run();
+      return "admitted";
+    } catch (error) {
+      if (isPlacementRefusal(error)) return error.reason;
+      throw error;
+    }
+  };
+  const frozen = (seen: object) =>
+    Object.values(seen).every((value) => typeof value !== "object" || Object.isFrozen(value)) &&
+    Object.isFrozen(seen);
+  const supplied = bindingOf(files.intake);
+  const input = { ...supplied, observed: { ...supplied.observed }, floor: { ...zeroFloor } };
+  const control = openPlacementControl(input);
+  Object.assign(input, { instanceId: "unowned", historyLimit: 0 });
+  Object.assign(input.observed, { sequence: 0, digest: "f".repeat(64) });
+  Object.assign(input.floor, { lastSequence: 99 });
+  const { opened } = control;
+  const atOpen = markOf(files.intake);
+  await t3(files.intake, "stop", "stop-2");
+  const rows = controlRows(files.intake);
+  const underStop = [
+    reason(() => control.settle(() => undefined)),
+    reason(() => control.admit(() => undefined)),
+  ];
+  const first = control.observe();
+  const again = control.observe();
+  const observed = {
+    opened: [opened.checked, opened.latest],
+    first: [first.checked, first.latest, first.generation, first.releasedGeneration],
+    again: [again.checked, again.latest],
+    highest: control.highest(),
+    frozen: [opened, first, again, control.highest()].every(frozen),
+    nested: reason(() => control.settle(() => control.observe())),
+    rowsUnchanged: controlRows(files.intake) === rows,
+  };
+  const expected = {
+    opened: [supplied.observed, atOpen],
+    first: [atOpen, markOf(files.intake), 1, 0],
+    again: [first.latest, first.latest],
+  };
+
+  // A budget that the history outgrows while the handle is open: hot paths never read it, observe() refuses.
+  const narrow = openPlacementControl({
+    ...bindingOf(files.intake),
+    historyLimit: first.latest.sequence,
+  });
+  await t3(files.intake, "accept", "receipt-1");
+  await t3(files.intake, "accept", "receipt-2");
+  const budget = [
+    reason(() => narrow.settle(() => undefined)),
+    narrow.check(),
+    reason(() => narrow.observe()),
+    reason(() => narrow.settle(() => undefined)),
+    narrow.highest().lastSequence,
+  ];
+  narrow.close();
+
+  // A person's Resume: the old handle settles but cannot place; its successor opens from its last observation.
+  await t3(files.intake, "resolve", "stop-2");
+  await t3(files.intake, "resume", "stop-2");
+  const handoff = control.observe();
+  const placed: string[] = [];
+  const rebound = openPlacementControl({
+    ...bindingOf(files.intake, INSTANCE, 1),
+    observed: handoff.latest,
+    floor: control.highest(),
+  });
+  const rebind = [
+    reason(() => control.admit(() => placed.push("old"))),
+    reason(() => control.settle(() => undefined)),
+    reason(() => rebound.admit(() => placed.push("rebound"))),
+    placed,
+  ];
+  control.close();
+
+  // A changed fact below the anchor: the handle refuses from then on, even after the fact is put back.
+  const surgery = (requestId: string, to: string) => {
+    const db = new NodeSqlite.DatabaseSync(files.intake);
+    db.prepare("UPDATE factory_intake_receipt SET request_id = ? WHERE request_id = ?").run(
+      to,
+      requestId,
+    );
+    db.close();
+  };
+  surgery("receipt-1", "receipt-9");
+  const fork = [rebound.check() ?? "admits", reason(() => rebound.observe())];
+  surgery("receipt-9", "receipt-1");
+  fork.push(
+    reason(() => rebound.observe()),
+    reason(() => rebound.settle(() => undefined)),
+    rebound.check() ?? "admits",
+  );
+  rebound.close();
+  return { underStop, observed, expected, budget, rebind, fork };
 }

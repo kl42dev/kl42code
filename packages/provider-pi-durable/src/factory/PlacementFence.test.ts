@@ -8,6 +8,8 @@ import {
   lockWindow,
   passiveAfterStop,
   promotionBeforeStop,
+  observations,
+  reopenMatrix,
   resumeAfterStop,
   stopBeforePromotion,
   storageBinding,
@@ -39,6 +41,7 @@ it.skipIf(!hostSupported)(
       invalidGeneration: [invalid, invalid, invalid],
       invalidOwner: [invalid, invalid, invalid, invalid],
       aliasedInstance: invalid,
+      invalidProof: [invalid, invalid, invalid, invalid, invalid, invalid],
       mutatedAfterOpen: "admitted",
       checkLost: "lease-lost",
       checkThrows: "lease-lost",
@@ -73,12 +76,12 @@ it.skipIf(!hostSupported)(
         notDatabase: invalid,
         otherStore: invalid,
       },
-      // The last entry is a fresh handle on the older file: only persisted marks (F5) can refuse it.
+      // A fresh handle on the older file fails its history proof at open; the old handle stays refused.
       regressed: {
-        generation: ["admits", "held", "regressed", "admitted"],
-        release: ["admits", "regressed", "held"],
-        owner: ["admits", "regressed", "regressed"],
-        sequence: ["admits", "regressed", "admitted"],
+        generation: ["admits", "held", "regressed", invalid],
+        release: ["admits", "regressed", invalid],
+        owner: ["admits", "regressed", invalid],
+        sequence: ["admits", "regressed", invalid, "regressed"],
       },
       contended: {
         stopInAdmit: { outcome: "failed", errcode: 5 },
@@ -103,8 +106,6 @@ it.skipIf(!hostSupported)(
         "releasedExactBinding",
         "adopted",
         "exactCopy",
-        "olderGeneration",
-        "olderSequence",
         "contended",
       ],
     });
@@ -116,12 +117,13 @@ it.skipIf(!hostSupported)(
   async () => {
     using files = fixtureFiles();
     const reads = ["fulfilled", "fulfilled"];
+    // The open's history proof checks the lease once, before the commit checks it again.
     const refused = {
       reads,
       stored: 0,
       refused: "held",
       received: [],
-      leaseChecks: 1,
+      leaseChecks: 2,
       submissions: 0,
     };
     expect(await storageBinding(files)).toEqual({
@@ -156,12 +158,13 @@ it.skipIf(!hostSupported)(
       queuedOnly: refused,
       continuation: refused,
       mixed: refused,
+      forked: { reads: [], stored: null, refused: "forked", received: [], leaseChecks: 1 },
       prefixThenNativeRefusal: {
         reads,
         stored: 1,
         refused: "native",
         received: [0],
-        leaseChecks: 1,
+        leaseChecks: 2,
         submissions: 1,
       },
       stagingFailure: {
@@ -169,7 +172,7 @@ it.skipIf(!hostSupported)(
         stored: null,
         refused: "rejected: Error: synthetic I/O",
         received: [],
-        leaseChecks: 0,
+        leaseChecks: 1,
         submissions: 0,
       },
     });
@@ -464,5 +467,60 @@ it.skipIf(!hostSupported).each([
   async ({ kind, expected }) => {
     using files = fixtureFiles();
     expect(await passiveAfterStop(files, kind)).toEqual(expected);
+  },
+);
+
+it.skipIf(!hostSupported)(
+  "opens a handle only while the whole observed history is still T3's prefix",
+  async () => {
+    using files = fixtureFiles();
+    const released = ["open", "settled", "placed"];
+    const held = ["open", "settled", "held"];
+    expect(await reopenMatrix(files)).toEqual({
+      clean: [released, released],
+      heldOriginal: [held, held],
+      identicalReplay: [released, released],
+      resolutionFork: [released, ["forked"]],
+      sessionFork: [released, ["forked"]],
+      actorFork: [released, ["forked"]],
+      releaseFork: [released, ["forked"]],
+      stopFork: [released, ["forked"]],
+      heldActorFork: [held, ["forked"]],
+      heldIdFork: [held, ["forked"]],
+      sameTail: true,
+      lostStop: [held, ["regressed"]],
+      lostHeldStop: ["forked"],
+      placedOverLostStop: ["forked"],
+      newInode: ["regressed"],
+      reAdopted: [held, "adopted", ["forked"]],
+      // A floor catches only counters a handle saw after its last observation; equal counters pass.
+      floor: { unfloored: released, floored: ["regressed"] },
+      appended: held,
+      exhausted: ["history-unproven"],
+      ownerMoved: ["owner-changed"],
+      untouched: true,
+    });
+  },
+);
+
+it.skipIf(!hostSupported)(
+  "keeps each handle's last observation and never reads history on a hot path",
+  async () => {
+    using files = fixtureFiles();
+    const result = await observations(files);
+    expect(result).toEqual({
+      underStop: ["admitted", "held"],
+      observed: {
+        ...result.expected,
+        highest: { generation: 1, releasedGeneration: 0, ownerOrdinal: 1, lastSequence: 3 },
+        frozen: true,
+        nested: "invalid-control",
+        rowsUnchanged: true,
+      },
+      expected: result.expected,
+      budget: ["admitted", "held", "history-unproven", "admitted", 5],
+      rebind: ["generation-changed", "admitted", "admitted", ["rebound"]],
+      fork: ["admits", "forked", "forked", "forked", "forked"],
+    });
   },
 );

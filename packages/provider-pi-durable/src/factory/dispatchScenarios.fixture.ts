@@ -442,6 +442,15 @@ export function authorityMatrix(files: Files) {
  */
 function takeover(files: Files, writes: ReturnType<typeof t3Writes>) {
   const before = bindingOf(files.intake, "takeover");
+  // A handle bound before the takeover is opened before it, as a running writer's was; a later open would refuse.
+  const early = new Map(
+    ["stream", "complete", "tool"].flatMap((entry) =>
+      ["oldHandle", "nextAuthorization"].map((name) => [
+        `${entry}-${name}`,
+        openPlacementControl(before),
+      ]),
+    ),
+  );
   writes.adopt("epoch-2", "takeover");
   const after = bindingOf(files.intake, "takeover");
   const pairs = {
@@ -457,7 +466,7 @@ function takeover(files: Files, writes: ReturnType<typeof t3Writes>) {
       const sent = attempt(id, entry === "tool" ? "tool" : "model");
       const owner = { ...OWNER, epoch: by.ownerEpoch, storeId: id };
       const granted = grantOf(sent, { ...owner, instanceId: "takeover" });
-      const control = openPlacementControl(bound);
+      const control = early.get(id) ?? openPlacementControl(bound);
       const consumed = consumptionStore(dispatchFile(files.dir, "takeover", id));
       let reads = 0;
       let starts = 0;
