@@ -878,17 +878,18 @@ function ThreadRouteContent({
       return;
     }
     clearPendingThreadCreationOutcome(routeThreadIdentity);
-    navigation.dispatch(
-      StackActions.replace("Thread", {
-        // Existing draft: reopen the composer recovered from the failed send.
+    selectDetail({
+      name: "Thread",
+      params: {
         draft: {
+          // Existing draft: reopen the composer recovered from the failed send.
           draftId: restoredNewTaskDraftKey(creation.messageId),
           environmentId: String(creation.environmentId),
           projectId: String(creation.creation.projectId),
           ...(selectedThreadProject ? { title: selectedThreadProject.title } : {}),
         },
-      }),
-    );
+      },
+    });
   };
   const setupTurnStartedAt = composer.selectedThreadActivityRun?.startedAt ?? null;
   const { visible: worktreeSetup } = useWorktreeSetup({

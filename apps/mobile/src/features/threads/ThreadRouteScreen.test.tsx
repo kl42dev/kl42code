@@ -19,6 +19,7 @@ import {
   AuthOrchestrationOperateScope,
   CommandId,
   EnvironmentId,
+  MessageId,
   NodeId,
   ORCHESTRATION_V2_WS_METHODS,
   ProjectId,
@@ -73,6 +74,7 @@ import {
 import { ThreadSnapshotLoader } from "../../../../../packages/client-runtime/src/state/threadSnapshotHttp.ts";
 import wireFixture from "../../../../../packages/contracts/src/__fixtures__/remoteComposerStop.json";
 import type { PendingUserInput } from "../../lib/threadActivity";
+import type { PendingThreadCreation } from "../../state/pending-thread-creation";
 import { NativeWorkspaceTabActivityContext } from "../../native/v5-workspace-context";
 import {
   EMPTY_COMPOSER_STOP_SNAPSHOT,
@@ -108,6 +110,8 @@ const { Slot, mocks } = vi.hoisted(() => ({
   Slot: ({ children }: { children?: ReactNode }) => children,
   mocks: {
     navigate: vi.fn(),
+    selectDetail: vi.fn(),
+    recoverFailedThreadDraft: vi.fn(),
     transition: {} as Record<string, (event: { data: { closing: boolean } }) => void>,
     draftRouteAppeared: false,
     alert: vi.fn(),
@@ -140,6 +144,7 @@ const { Slot, mocks } = vi.hoisted(() => ({
       readonly kind: "command" | "subagent";
       readonly label: string;
     }>,
+    selectedThreadCreation: null as PendingThreadCreation | null,
     selectedThreadRef: {
       environmentId: "env-local" as EnvironmentId,
       threadId: "thread-1" as ThreadId,
@@ -468,7 +473,7 @@ vi.mock("../layout/workspace/useAndroidWorkspaceNavigation", () => ({
   useWorkspaceBackNavigation: () => () => {},
 }));
 vi.mock("../layout/workspace/useSelectWorkspaceDetail", () => ({
-  useSelectWorkspaceDetail: () => vi.fn(),
+  useSelectWorkspaceDetail: () => mocks.selectDetail,
 }));
 vi.mock("../layout/workspace/useSystemWorkspaceTabBar", () => ({
   useSidebarWorkspaceTabs: () => "none",
@@ -518,7 +523,9 @@ vi.mock("../../state/entities", () => ({
   useThreadReportedModelSelection: () => null,
   useThreadShell: () => null,
 }));
-vi.mock("../../state/new-task-draft-key", () => ({ restoredNewTaskDraftKey: () => null }));
+vi.mock("../../state/new-task-draft-key", () => ({
+  restoredNewTaskDraftKey: (messageId: string) => `new-task:restored-${messageId}`,
+}));
 vi.mock("../../state/orchestration", () => ({
   orchestrationEnvironment: {
     forceStopThread: {
@@ -537,7 +544,7 @@ vi.mock("../../state/preferences", () => ({ mobilePreferencesAtom: { key: "prefe
 vi.mock("../../state/preview", () => ({ useThreadServerBrowserTabs: () => ({ tabs: [] }) }));
 vi.mock("../../state/query", () => ({ useEnvironmentQuery: () => ({ data: null }) }));
 vi.mock("../../state/recover-failed-thread-draft", () => ({
-  recoverFailedThreadDraft: () => {},
+  recoverFailedThreadDraft: mocks.recoverFailedThreadDraft,
 }));
 vi.mock("../../state/presentation", () => ({ useIsTeamShare: () => false }));
 vi.mock("../../state/session", () => ({
@@ -745,7 +752,7 @@ vi.mock("../../state/use-thread-selection", () => ({
     const selectedThread = makeSelectedThread(ref);
     return {
       selectedThread,
-      selectedThreadCreation: null,
+      selectedThreadCreation: mocks.selectedThreadCreation,
       selectedThreadDetailRef: mocks.detailRefReady ? ref : null,
       selectedThreadProject: {
         environmentId: ref.environmentId,
@@ -834,7 +841,13 @@ vi.mock("./ThreadComposer", () => ({
     );
   },
 }));
-vi.mock("./ThreadCreationFailedCard", () => ({ ThreadCreationFailedCard: () => null }));
+vi.mock("./ThreadCreationFailedCard", () => ({
+  ThreadCreationFailedCard: (props: { readonly onEditTask: () => void }) => (
+    <button type="button" data-testid="edit-failed-creation" onClick={props.onEditTask}>
+      Edit task
+    </button>
+  ),
+}));
 vi.mock("./thread-work-log", () => ({ ShimmeringWorkContent: () => null }));
 vi.mock("./ThreadFeed", () => ({
   ThreadFeed: (props: {
@@ -931,6 +944,8 @@ beforeEach(() => {
   container = document.createElement("div");
   root = createRoot(container);
   mocks.navigate.mockReset();
+  mocks.selectDetail.mockReset();
+  mocks.recoverFailedThreadDraft.mockReset();
   mocks.alert.mockReset();
   mocks.confirm.mockReset();
   mocks.openDirectThread.mockReset();
@@ -952,6 +967,7 @@ beforeEach(() => {
   mocks.canResume = false;
   mocks.queueHeld = false;
   mocks.pendingBackgroundTasks = [];
+  mocks.selectedThreadCreation = null;
   mocks.selectedThreadRef = {
     environmentId: EnvironmentId.make("env-local"),
     threadId: ThreadId.make("thread-1"),
@@ -1194,6 +1210,47 @@ describe("ThreadComposerStopFeedback presentation fixture coverage", () => {
       );
     });
     expect(mocks.announceForAccessibilityWithOptions).toHaveBeenCalledTimes(2);
+  });
+});
+
+it("opens a failed creation as one restored draft selection", async () => {
+  const { environmentId, threadId } = mocks.selectedThreadRef;
+  const message = {
+    environmentId,
+    threadId,
+    messageId: MessageId.make("message-failed"),
+    commandId: CommandId.make("command-failed"),
+    text: "Restore this prompt",
+    attachments: [],
+    creation: {
+      projectId: ProjectId.make("project-1"),
+      workspaceMode: "local" as const,
+      branch: null,
+      worktreePath: null,
+    },
+    createdAt: "2027-01-01T20:00:00.000Z",
+  };
+  mocks.selectedThreadCreation = {
+    message,
+    outcome: { kind: "failed", message, reason: "Model unavailable" },
+  };
+  act(() => root.render(<ThreadRouteScreen route={{ params: { environmentId, threadId } }} />));
+
+  await act(async () =>
+    container.querySelector<HTMLButtonElement>('[data-testid="edit-failed-creation"]')!.click(),
+  );
+
+  expect(mocks.recoverFailedThreadDraft).toHaveBeenCalledExactlyOnceWith(message);
+  expect(mocks.selectDetail).toHaveBeenCalledExactlyOnceWith({
+    name: "Thread",
+    params: {
+      draft: {
+        draftId: "new-task:restored-message-failed",
+        environmentId: String(environmentId),
+        projectId: "project-1",
+        title: "Project",
+      },
+    },
   });
 });
 
