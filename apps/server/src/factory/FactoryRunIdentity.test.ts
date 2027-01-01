@@ -217,6 +217,7 @@ const history = Effect.gen(function* () {
             generation: control.generation,
             releasedGeneration: control.releasedGeneration,
             hold: control.holdGeneration,
+            resolved: control.stops.at(-1)?.status === "resolved",
           },
           coverage,
           runs,
@@ -421,6 +422,34 @@ it.effect(
       });
       const s1 = keep(identitiesOf(s1Result));
 
+      const restored = structuredClone(s1);
+      const refusal = compareRunPass(restored, neverHeld);
+      assert.isFalse(Object.isFrozen(restored.runs[0]!.key));
+      (restored.runs[0]!.key as { taskId: number }).taskId = 99;
+      assert.deepStrictEqual(refusal, omitted(KEY_A));
+      assert.isTrue(deepFrozen(refusal));
+
+      // Only a queued receipt supplies the target when the interrupted input is keyless.
+      const nativeOnly = (queue: "kept" | "drained") =>
+        f.observe(owner2, [{ ...f.runA(queue), interrupted: [keyless(13, "unanswered")] }]);
+      const withQueue = yield* nativeOnly("kept");
+      const withoutQueue = yield* nativeOnly("drained");
+      assert.deepStrictEqual(withQueue.runs[0]!.target, TARGET);
+      assert.isNull(withoutQueue.runs[0]!.target);
+      const keylessIdentity = identitiesOf(compareRunPass(null, withQueue));
+      assert.deepStrictEqual(compareRunPass(keylessIdentity, withoutQueue), {
+        outcome: "compared",
+        coverage: "complete",
+        runs: [{ key: KEY_A, status: "replayed" }],
+        identities: keylessIdentity,
+      });
+      assert.isNull(keylessIdentity.runs[0]!.core.target);
+      const initiallyDrained = identitiesOf(compareRunPass(null, withoutQueue));
+      assert.deepStrictEqual(
+        identitiesOf(compareRunPass(initiallyDrained, withQueue)),
+        keylessIdentity,
+      );
+
       // Under that hold no release can explain an absence, however the pass is complete.
       assert.deepStrictEqual(compareRunPass(s1, neverHeld), omitted(KEY_A));
       assert.deepStrictEqual(compareRunPass(s1, yield* f.observe(owner2, [], "partial")), {
@@ -467,6 +496,8 @@ it.effect(
       });
       assert.strictEqual(resumed.outcome, "released");
       const resumedPass = yield* f.observe(owner2, []);
+      const observedOpen = yield* f.observe(owner2, [f.runA()]);
+      assert.deepStrictEqual(identitiesOf(compareRunPass(s2, observedOpen)).runs, s2.runs);
       // Seen under Stop 2 itself: Resume 2 is the release that may have let it go.
       assert.deepStrictEqual(compareRunPass(s2, resumedPass), {
         outcome: "compared",
@@ -719,6 +750,22 @@ const rows: ReadonlyArray<Row> = [
     expected: () => ({ outcome: "contradiction", reason: "receipt-moved", key: KEY_X }),
   },
   {
+    name: "one receipt queued in two runs of one pass",
+    reports: (f) => [
+      f.runA(),
+      edited(
+        runX(f, [keyless(31, "unanswered")], [item(f.receipts.c, 32)]),
+        (r) => (r.run.conversationId = 8),
+      ),
+    ],
+    alone: true,
+    expected: () => ({
+      outcome: "contradiction",
+      reason: "receipt-moved",
+      key: { ...KEY_X, conversationId: 8 },
+    }),
+  },
+  {
     name: "one receipt interrupted in two runs of one pass",
     reports: (f) => [f.runA(), runX(f, [item(f.receipts.b2, 32, 40)])],
     alone: true,
@@ -838,7 +885,9 @@ it.effect("refuses changed interrupted facts and never replaces the recorded run
     const snapshot = structuredClone(recorded);
     for (const row of rows) {
       const pass = yield* f.observe(owner2, row.reports(f), "complete", row.storageId);
-      assert.deepStrictEqual(compareRunPass(recorded, pass), row.expected(f), row.name);
+      const result = compareRunPass(recorded, pass);
+      assert.deepStrictEqual(result, row.expected(f), row.name);
+      assert.isTrue(deepFrozen(result), row.name);
       if (row.alone) assert.deepStrictEqual(compareRunPass(null, pass), row.expected(f), row.name);
       assert.deepStrictEqual(recorded, snapshot, row.name);
     }
@@ -872,7 +921,47 @@ it.effect("refuses a pass outside the recorded scope, observation or chronology"
       },
     });
 
+    for (const bad of ["", "  ", "\ud800"]) {
+      for (const field of ["storageId", "storeIncarnation", "instanceId"] as const) {
+        const scope = { ...held.scope, [field]: bad };
+        const reporter = {
+          ...owner2,
+          instanceId: scope.instanceId,
+          storeIncarnation: scope.storeIncarnation,
+        };
+        assert.deepStrictEqual(
+          compareRunPass(null, { ...held, scope, reporter, runs: [] }),
+          { outcome: "invalid", reason: "scope" },
+          field,
+        );
+      }
+      assert.deepStrictEqual(
+        compareRunPass(null, { ...held, reporter: { ...owner2, epoch: bad }, runs: [] }),
+        { outcome: "invalid", reason: "control" },
+      );
+    }
+
+    const resolution = yield* f.intake.resolveStop(INSTANCE, {
+      kind: "absent",
+      owner: owner2,
+      stopId: "stop-1",
+      generation: 1,
+    });
+    assert.strictEqual(resolution.outcome, "resolved");
+    const resolved = yield* f.observe(owner2, [runX(f, [keyless(31, "unanswered")])]);
+    assert.isTrue(resolved.control.resolved);
     const cases: ReadonlyArray<readonly [string, FactoryRunPass, Invalid]> = [
+      [
+        "a run from before resolution in a resolved pass",
+        { ...resolved, runs: [...resolved.runs, ...held.runs] },
+        "observation",
+      ],
+      ["a resolved run in a pending pass", { ...held, runs: resolved.runs }, "observation"],
+      [
+        "a resolution without a hold",
+        { ...open, control: { ...open.control, resolved: true }, runs: [] },
+        "control",
+      ],
       ["another instance", elsewhere, "scope"],
       [
         "another file incarnation",
@@ -896,12 +985,16 @@ it.effect("refuses a pass outside the recorded scope, observation or chronology"
       ],
       [
         "a released generation beyond the current one",
-        { ...held, control: { generation: 1, releasedGeneration: 2, hold: null }, runs: [] },
+        {
+          ...held,
+          control: { ...held.control, generation: 1, releasedGeneration: 2, hold: null },
+          runs: [],
+        },
         "control",
       ],
       [
         "a run checked under another control",
-        { ...held, control: { generation: 2, releasedGeneration: 0, hold: 2 } },
+        { ...held, control: { ...held.control, generation: 2, releasedGeneration: 0, hold: 2 } },
         "observation",
       ],
       ["a run checked for another reporter", { ...held, runs: open.runs }, "observation"],
@@ -909,7 +1002,9 @@ it.effect("refuses a pass outside the recorded scope, observation or chronology"
       ["an earlier owner", { ...held, reporter: f.owner1, runs: [] }, "chronology"],
     ];
     for (const [name, pass, reason] of cases) {
-      assert.deepStrictEqual(compareRunPass(recorded, pass), { outcome: "invalid", reason }, name);
+      const result = compareRunPass(recorded, pass);
+      assert.deepStrictEqual(result, { outcome: "invalid", reason }, name);
+      assert.isTrue(deepFrozen(result), name);
       assert.deepStrictEqual(recorded, snapshot, name);
     }
   }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),

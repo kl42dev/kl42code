@@ -52,11 +52,7 @@ export interface FactoryRunIdentities {
   readonly runs: ReadonlyArray<FactoryRecordedRun>;
 }
 
-export interface FactoryRunControl {
-  readonly generation: number;
-  readonly releasedGeneration: number;
-  readonly hold: number | null;
-}
+export type FactoryRunControl = FactoryCheckedRun["control"];
 
 /**
  * One observation of one store by the current owner, every run checked in one T3 transaction
@@ -203,6 +199,8 @@ const copyOf = ({ key, core, heldGeneration }: FactoryRecordedRun): FactoryRecor
 const receiptsOf = (items: ReadonlyArray<FactoryRunEvidenceItem | FactoryInterruptedInput>) =>
   items.flatMap((input) => (input.kind === "receipt" ? [input.receiptId] : []));
 
+const isIdentity = (value: string) =>
+  typeof value === "string" && value.trim() !== "" && value.isWellFormed();
 const isCount = (value: number) => Number.isSafeInteger(value) && value >= 0;
 
 const freeze = <A>(value: A): A => {
@@ -229,11 +227,17 @@ export function compareRunPass(
     control.releasedGeneration > control.generation ||
     control.hold !==
       (control.generation > control.releasedGeneration ? control.generation : null) ||
+    typeof control.resolved !== "boolean" ||
+    (control.resolved && control.hold === null) ||
+    !isIdentity(reporter.epoch) ||
     !Number.isSafeInteger(reporter.ordinal) ||
     reporter.ordinal < 1
   )
-    return { outcome: "invalid", reason: "control" };
+    return freeze({ outcome: "invalid", reason: "control" });
   if (
+    !isIdentity(scope.storeIncarnation) ||
+    !isIdentity(scope.instanceId) ||
+    !isIdentity(scope.storageId) ||
     reporter.storeIncarnation !== scope.storeIncarnation ||
     reporter.instanceId !== scope.instanceId ||
     (previous !== null &&
@@ -246,7 +250,7 @@ export function compareRunPass(
         run.storageId !== scope.storageId,
     )
   )
-    return { outcome: "invalid", reason: "scope" };
+    return freeze({ outcome: "invalid", reason: "scope" });
   if (
     pass.runs.some(
       (checked) =>
@@ -256,17 +260,18 @@ export function compareRunPass(
         checked.reporter.ordinal !== reporter.ordinal ||
         checked.control.generation !== control.generation ||
         checked.control.releasedGeneration !== control.releasedGeneration ||
-        checked.control.hold !== control.hold,
+        checked.control.hold !== control.hold ||
+        checked.control.resolved !== control.resolved,
     )
   )
-    return { outcome: "invalid", reason: "observation" };
+    return freeze({ outcome: "invalid", reason: "observation" });
   if (
     previous !== null &&
     (control.generation < previous.observed.generation ||
       control.releasedGeneration < previous.observed.releasedGeneration ||
       reporter.ordinal < previous.observed.ordinal)
   )
-    return { outcome: "invalid", reason: "chronology" };
+    return freeze({ outcome: "invalid", reason: "chronology" });
 
   const seen = pass.runs.map(({ run, target, interrupted, queued, effects }) => ({
     queued,
@@ -275,7 +280,7 @@ export function compareRunPass(
       core: {
         reason: run.reason,
         last: run.last,
-        target,
+        target: interrupted.some((input) => input.kind === "receipt") ? target : null,
         interrupted,
         toolCalls: run.toolCalls,
         effects,
@@ -284,7 +289,7 @@ export function compareRunPass(
     }),
   }));
   const seenKeys = new Set(seen.map(({ key }) => keyOf(key)));
-  if (seenKeys.size !== seen.length) return { outcome: "invalid", reason: "duplicate" };
+  if (seenKeys.size !== seen.length) return freeze({ outcome: "invalid", reason: "duplicate" });
 
   const recorded = previous?.runs ?? [];
   const byKey = new Map(recorded.map((run) => [keyOf(run.key), run]));
@@ -295,18 +300,24 @@ export function compareRunPass(
   for (const { key, core } of seen) {
     const stored = byKey.get(keyOf(key));
     if (stored !== undefined && encodeCore(stored.core) !== encodeCore(core))
-      return { outcome: "contradiction", reason: "run-changed", key };
+      return freeze({ outcome: "contradiction", reason: "run-changed", key });
   }
   for (const { key, core } of seen)
     for (const receiptId of receiptsOf(core.interrupted)) {
       const owner = owners.get(receiptId);
       if (owner !== undefined && owner !== keyOf(key))
-        return { outcome: "contradiction", reason: "receipt-moved", key };
+        return freeze({ outcome: "contradiction", reason: "receipt-moved", key });
       owners.set(receiptId, keyOf(key));
     }
-  for (const { key, queued } of seen)
-    if (receiptsOf(queued).some((receiptId) => owners.has(receiptId)))
-      return { outcome: "contradiction", reason: "receipt-moved", key };
+  // A queued receipt can appear in only one run now, but may be interrupted in a later pass.
+  for (const { key, queued } of seen) {
+    const runKey = keyOf(key);
+    for (const receiptId of receiptsOf(queued)) {
+      if (owners.has(receiptId))
+        return freeze({ outcome: "contradiction", reason: "receipt-moved", key });
+      owners.set(receiptId, runKey);
+    }
+  }
 
   const unseen = recorded.filter(
     (run) => run.key.storageId === scope.storageId && !seenKeys.has(keyOf(run.key)),
@@ -315,7 +326,8 @@ export function compareRunPass(
     const held = unseen.find(
       (run) => run.heldGeneration !== null && run.heldGeneration > control.releasedGeneration,
     );
-    if (held !== undefined) return { outcome: "contradiction", reason: "omitted", key: held.key };
+    if (held !== undefined)
+      return freeze({ outcome: "contradiction", reason: "omitted", key: keyCopy(held.key) });
   }
 
   const sighting = (run: FactoryRecordedRun): FactoryRecordedRun => ({
