@@ -517,7 +517,7 @@ export function controlProof(db: NodeSqlite.DatabaseSync, storeIncarnation: stri
     if (row === undefined) {
       // A missing summary is a fresh instance only while nothing else names it.
       const named = get(
-        `SELECT 1 WHERE ${["receipt", "stop", "owner", "resolution", "release"]
+        `SELECT 1 WHERE ${["receipt", "stop", "owner", "resolution", "release", "readiness"]
           .map((table) => `EXISTS (SELECT 1 FROM factory_intake_${table} WHERE instance_id = ?1)`)
           .join(" OR ")}`,
         instanceId,
@@ -558,6 +558,7 @@ export function controlProof(db: NodeSqlite.DatabaseSync, storeIncarnation: stri
       !(releasedGeneration <= generation) ||
       (ownerOrdinal === 0) !== (ownerEpoch === null) ||
       beyond("owner", "ordinal", ownerOrdinal) ||
+      beyond("readiness", "owner_ordinal", ownerOrdinal) ||
       beyond("stop", "generation", generation) ||
       beyond("release", "generation", releasedGeneration)
     )

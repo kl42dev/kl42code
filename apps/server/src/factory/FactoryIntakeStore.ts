@@ -731,6 +731,9 @@ export const open = Effect.fn("FactoryIntakeStore.open")(function* (dbPath: stri
     return result.receipt;
   };
 
+  // SQLite length(trim(storage_id)) stops at the first NUL. Keep embedded NULs distinct.
+  const isStorageId = (id: unknown): id is string => isText(id) && !id.trimStart().startsWith("\0");
+
   /** The store the owner's recorded comparison covered, or `undefined` before it is recorded. */
   const readinessOf = (instanceId: string, ordinal: number) => {
     const row = db
@@ -739,11 +742,9 @@ export const open = Effect.fn("FactoryIntakeStore.open")(function* (dbPath: stri
       )
       .get(instanceId, ordinal);
     if (row === undefined) return undefined;
-    if (!isText(row.storage_id)) throw new Error("Inconsistent Factory readiness");
+    if (!isStorageId(row.storage_id)) throw new Error("Inconsistent Factory readiness");
     return row.storage_id;
   };
-  const unready = (instanceId: string, control: Control) =>
-    readinessOf(instanceId, control.ownerOrdinal) === undefined;
 
   /** The exact saved receipt, its proven control and claim, and whether `proof` is its owner now. */
   const custody = (input: FactoryIntakeReceipt, proof: FactoryOwnerProof) => {
@@ -1000,7 +1001,8 @@ export const open = Effect.fn("FactoryIntakeStore.open")(function* (dbPath: stri
           const limits = decodeLimits(bounds);
           const { receipt, owner, control, row, current } = custody(input, proof);
           if (!current) return { outcome: "stale", reason: "owner" } as const;
-          if (unready(receipt.instanceId, control)) return { outcome: "unready" } as const;
+          const storageId = readinessOf(receipt.instanceId, control.ownerOrdinal);
+          if (storageId === undefined) return { outcome: "unready" } as const;
           if (row !== undefined && row.state !== "claimed")
             return claimed("replayed", receipt, control, row);
           const hold = holdOf(control);
@@ -1017,7 +1019,7 @@ export const open = Effect.fn("FactoryIntakeStore.open")(function* (dbPath: stri
               : ({ outcome: "blocked" } as const);
           if (state !== "candidate" && state !== "unsupported")
             return { outcome: "blocked" } as const;
-          return { outcome: "fresh", receipt, owner } as const;
+          return { outcome: "fresh", receipt, owner, storageId } as const;
         }, "BEGIN");
         if (proven.outcome !== "fresh") return proven;
         // Receipts only append and settlements are final, so the snapshot's head stays the head
@@ -1025,7 +1027,8 @@ export const open = Effect.fn("FactoryIntakeStore.open")(function* (dbPath: stri
         return guarded(() => {
           const { receipt, control, row, current } = custody(proven.receipt, proven.owner);
           if (!current) return { outcome: "stale", reason: "owner" };
-          if (unready(receipt.instanceId, control)) return { outcome: "unready" };
+          if (readinessOf(receipt.instanceId, control.ownerOrdinal) !== proven.storageId)
+            return { outcome: "unready" };
           if (row !== undefined) return claimed("replayed", receipt, control, row);
           const hold = holdOf(control);
           if (hold !== null) return { outcome: "held", holdGeneration: hold };
@@ -1051,7 +1054,8 @@ export const open = Effect.fn("FactoryIntakeStore.open")(function* (dbPath: stri
       const { receipt, control, row, current } = custody(input, proof);
       const terminal = terminalOf(receipt, decodeReply(reply));
       if (!current) return { outcome: "stale", reason: "owner" };
-      if (unready(receipt.instanceId, control)) return { outcome: "unready" };
+      if (readinessOf(receipt.instanceId, control.ownerOrdinal) === undefined)
+        return { outcome: "unready" };
       if (row === undefined) return { outcome: "unclaimed" };
       const disposition = dispositionOf(receipt, control, row);
       if (terminal === null) return { outcome: "waiting", disposition };
@@ -1238,7 +1242,9 @@ export const open = Effect.fn("FactoryIntakeStore.open")(function* (dbPath: stri
   const custodyScope = (request: FactoryCustodyRequest) => {
     const owner = { ...decodeOwner(request.owner) };
     const { instanceId, storageId, facts } = request;
-    requireIdentity(instanceId, storageId, owner.storeIncarnation, owner.instanceId, owner.epoch);
+    if (!isText(instanceId) || !isStorageId(storageId))
+      throw new Error("Invalid Factory custody scope");
+    requireIdentity(owner.storeIncarnation, owner.instanceId, owner.epoch);
     const limits = decodeLimits(request.limits);
     if (!Array.isArray(facts)) throw new Error("Missing Factory delivery facts");
     return { instanceId, storageId, owner, limits, facts: facts as ReadonlyArray<unknown> };

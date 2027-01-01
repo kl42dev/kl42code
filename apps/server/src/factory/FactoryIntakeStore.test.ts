@@ -192,11 +192,15 @@ const legacyReady = (dbPath: string, owner: FactoryIntakeStore.FactoryOwnerProof
     db.close();
   }
 };
-// Readiness is insert-only; only damage removes a record, which a claim's writer phase must notice.
-const dropReadiness = (dbPath: string) => {
+// Only damage can remove or replace the store an owner recorded during a claim's read phase.
+const damageReadiness = (dbPath: string, action: "delete" | "replace") => {
   const db = new NodeSqlite.DatabaseSync(dbPath);
   try {
-    db.exec("DELETE FROM factory_intake_readiness");
+    db.exec(
+      action === "delete"
+        ? "DELETE FROM factory_intake_readiness"
+        : "UPDATE factory_intake_readiness SET storage_id = 'storage-2'",
+    );
   } finally {
     db.close();
   }
@@ -982,6 +986,7 @@ it.effect("refuses corrupt control rows instead of reporting contradictory holds
       "UPDATE factory_intake_instance SET released_generation = 3",
       "UPDATE factory_intake_instance SET owner_ordinal = 4, owner_epoch = 'forged'",
       "INSERT INTO factory_intake_owner VALUES ('instance-1', 4, 'epoch-4', 15)",
+      "INSERT INTO factory_intake_readiness VALUES ('instance-1', 4, 'storage-1')",
       "UPDATE factory_intake_owner SET epoch = 'forged' WHERE ordinal = 3",
       // The summary must agree with the latest actual Stop and release.
       "UPDATE factory_intake_instance SET released_generation = 1",
@@ -997,6 +1002,7 @@ it.effect("refuses corrupt control rows instead of reporting contradictory holds
       without("owner"),
       without("resolution"),
       without("release"),
+      `${without()} INSERT INTO factory_intake_readiness VALUES ('instance-1', 1, 'storage-1')`,
       // A release needs its Stop, its owner's resolution and a person, in that order.
       "UPDATE factory_intake_release SET stop_id = 'stop-3' WHERE generation = 2; UPDATE factory_intake_resolution SET stop_id = 'stop-3' WHERE owner_ordinal = 2",
       "DELETE FROM factory_intake_resolution WHERE owner_ordinal = 2",
@@ -1039,7 +1045,7 @@ it.effect("refuses corrupt control rows instead of reporting contradictory holds
       "UPDATE factory_intake_owner SET sequence = 14 WHERE ordinal = 3; UPDATE factory_intake_receipt SET sequence = 11 WHERE request_id = 'r2'",
     ];
     const rows = (path: string) =>
-      ["receipt", "stop", "owner", "resolution", "release", "instance"].map((table) =>
+      ["receipt", "stop", "owner", "resolution", "release", "readiness", "instance"].map((table) =>
         readRows(path, `SELECT * FROM factory_intake_${table}`),
       );
     const damaged = (index: number, sql: string) => {
@@ -4492,6 +4498,18 @@ it.effect(
               JSON.stringify(change),
             );
           assert.isTrue(yield* fails(a.recordDeliveryReadiness(null as never)));
+          for (const invalid of [
+            "\0storage-1",
+            "  \0storage-1",
+            Object(storageId),
+            { isWellFormed: () => true, trim: () => storageId },
+          ]) {
+            const change = { storageId: invalid };
+            assert.isTrue(yield* fails(a.deliveryCustody(request(e1, [], change))));
+            assert.isTrue(
+              yield* fails(a.recordDeliveryReadiness(request({ ...e1, ordinal: 2 }, [], change))),
+            );
+          }
           for (const other of [
             { ...e1, epoch: "epoch-0" },
             { ...e1, ordinal: 2 },
@@ -4549,7 +4567,7 @@ it.effect(
           );
           assert.isTrue(scans(recorded.statements));
           assert.isFalse(recorded.statements.some((sql) => sql.includes("factory_accounting")));
-          // Under the writer: the file, the owner's control, the record and the insert, 15 in all.
+          // Under the writer: the file, the owner's control, the record and the insert, 16 in all.
           const locked = underWriter(recorded.statements);
           assert.isFalse(locked.some((sql) => /factory_intake_(receipt|delivery)\b/.test(sql)));
           assert.deepStrictEqual(locked.slice(-3), [
@@ -4557,7 +4575,7 @@ it.effect(
             "INSERT INTO factory_intake_readiness VALUES (?, ?, ?)",
             "COMMIT",
           ]);
-          assert.strictEqual(locked.length, 15, locked.join("\n"));
+          assert.strictEqual(locked.length, 16, locked.join("\n"));
 
           // A repeat on either handle reads the record back: nothing compared, nothing written.
           for (const store of [a, b])
@@ -4572,6 +4590,13 @@ it.effect(
             { outcome: "wrong-store" },
           );
           assert.deepStrictEqual(readiness(), [recordOf(e1)]);
+
+          assert.deepStrictEqual(
+            yield* answer(
+              b.recordDeliveryReadiness(request(e1, [], { storageId: "storage-1\0b" })),
+            ),
+            { outcome: "wrong-store" },
+          );
 
           // Ready, the owner follows the ordinary rules.
           assert.deepStrictEqual(yield* answer(a.claim(first, e1, everyReceipt)), {
@@ -5376,11 +5401,19 @@ it.effect("proves a claim in a read snapshot and holds the writer only to rechec
       },
       {
         event: "readiness-lost",
-        act: (w) => dropReadiness(w.path),
+        act: (w) => damageReadiness(w.path, "delete"),
         answer: "unready",
         rows: [],
         later: "unready",
         again: "unready",
+      },
+      {
+        event: "readiness-replaced",
+        act: (w) => damageReadiness(w.path, "replace"),
+        answer: "unready",
+        rows: [],
+        later: "blocked",
+        again: "claimed",
       },
       {
         event: "changed-input",
