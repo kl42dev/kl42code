@@ -70,6 +70,7 @@ export interface PendingUserInputCardProps {
     questionId: string,
     customAnswer: string,
   ) => void;
+  readonly errorMessage?: string | null;
   readonly onSubmit: () => Promise<unknown>;
   readonly onDismiss: () => Promise<unknown>;
 }
@@ -410,6 +411,11 @@ export function PendingUserInputCard(props: PendingUserInputCardProps) {
           );
         })}
       </ScrollView>
+      {props.errorMessage && (
+        <Text accessibilityLiveRegion="polite" className="text-sm text-destructive">
+          {props.errorMessage}
+        </Text>
+      )}
       <Button
         label={gt("Submit answers")}
         fullWidth

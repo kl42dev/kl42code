@@ -34,7 +34,7 @@ import {
 } from "../connection/model.ts";
 import * as EnvironmentSupervisor from "../connection/supervisor.ts";
 import type { RpcSession } from "../rpc/session.ts";
-import { createThreadEnvironmentAtoms } from "./threadCommands.ts";
+import { createThreadEnvironmentAtoms, readThreadAccessMode } from "./threadCommands.ts";
 import * as ThreadHistoryController from "./threadHistoryController.ts";
 
 const ENVIRONMENT_ID = EnvironmentId.make("remote");
@@ -177,6 +177,97 @@ const makeHarness = Effect.fn("TestThreadCommands.makeHarness")(function* (optio
     connectionFollowed,
   };
 });
+
+it.effect.each(["immediate", "failed", "observed"] as const)(
+  "uses the local access pick only until it is resolved (%s)",
+  (scenario) =>
+    Effect.gen(function* () {
+      const h = yield* makeHarness();
+      const source = h.snapshotAtom(ENVIRONMENT_ID);
+      const setMode = (runtimeMode: "approval-required" | "full-access") =>
+        h.registry.set(source, {
+          ...SNAPSHOT,
+          threads: [{ ...SNAPSHOT.threads[0]!, runtimeMode }],
+        });
+      const readMode = () =>
+        readThreadAccessMode({
+          ...h.registry.get(source)!.threads[0]!,
+          environmentId: ENVIRONMENT_ID,
+        });
+      const originalMode = scenario === "observed" ? "full-access" : "approval-required";
+      const chosenMode = scenario === "observed" ? "approval-required" : "full-access";
+      setMode(originalMode);
+      const pick = yield* Effect.forkChild(
+        Effect.exit(
+          h.commands.setRuntimeMode.run(h.registry, {
+            environmentId: ENVIRONMENT_ID,
+            input: { threadId: THREAD_ID, runtimeMode: chosenMode, apply: "when-idle" },
+          }),
+        ),
+        { startImmediately: true },
+      );
+      const request = yield* Queue.take(h.requests);
+      expect(readMode()).toBe(chosenMode);
+      const immediateMode = scenario === "immediate" ? readMode() : undefined;
+      if (scenario === "failed") {
+        yield* Deferred.fail(request.reply, new Error("Permission change refused"));
+        yield* Fiber.join(pick);
+        expect(readMode()).toBe(originalMode);
+      } else if (scenario === "observed") {
+        yield* Deferred.succeed(request.reply, { sequence: 2 });
+        yield* Fiber.join(pick);
+        h.registry.set(source, {
+          ...SNAPSHOT,
+          threads: [
+            {
+              ...SNAPSHOT.threads[0]!,
+              runtimeMode: originalMode,
+              runtimeModeChange: {
+                requestId: CommandId.make("observed"),
+                status: "waiting",
+                requestedMode: chosenMode,
+              },
+            },
+          ],
+        });
+        expect(readMode()).toBe(chosenMode);
+        setMode(chosenMode);
+        setMode(originalMode);
+        expect(readMode()).toBe(originalMode);
+      }
+      const send = yield* Effect.forkChild(
+        Effect.exit(
+          h.commands.startTurn.run(h.registry, {
+            environmentId: ENVIRONMENT_ID,
+            input: {
+              threadId: THREAD_ID,
+              message: {
+                messageId: MessageId.make("message:mode"),
+                role: "user",
+                text: "Send now",
+                attachments: [],
+              },
+              runtimeMode: "approval-required",
+              expectedRuntimeMode: immediateMode ?? readMode(),
+              interactionMode: "default",
+            },
+          }),
+        ),
+        { startImmediately: true },
+      );
+      if (scenario === "immediate") {
+        yield* Deferred.succeed(request.reply, { sequence: 2 });
+        yield* Fiber.join(pick);
+      }
+      const message = yield* Queue.take(h.requests);
+      expect(message.command).toMatchObject({
+        type: "message.dispatch",
+        expectedRuntimeMode: scenario === "immediate" ? chosenMode : originalMode,
+      });
+      yield* Deferred.succeed(message.reply, { sequence: 3 });
+      yield* Fiber.join(send);
+    }),
+);
 
 describe("history loading", () => {
   it.effect("sends a message on the thread while earlier history is loading", () =>

@@ -1,3 +1,4 @@
+import { readThreadAccessMode as getThreadAccessMode } from "@t3tools/client-runtime/operations";
 import { showThreadAccessRefusal } from "./thread-composer-error";
 import { squashAtomCommandFailure } from "@t3tools/client-runtime/state/runtime";
 import * as Dialog from "../components/ui/Dialog";
@@ -34,7 +35,6 @@ import {
 
 import {
   type EnvironmentId,
-  getThreadAccessMode,
   type ProviderApprovalDecision,
   type RuntimeRequestId,
   type ThreadId,

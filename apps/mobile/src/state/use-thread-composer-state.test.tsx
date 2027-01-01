@@ -413,6 +413,23 @@ describe("useThreadComposerState stopPending Send guard", () => {
     },
   );
 
+  it.each(["/goal resume", "/goal clear"])("queues %s with the known access", async (command) => {
+    let composer: ComposerState | undefined;
+    act(() =>
+      root.render(
+        <Harness
+          onState={(state) => {
+            composer = state;
+          }}
+        />,
+      ),
+    );
+    expect(await composer!.onSendCommand(command)).not.toBeNull();
+    expect(mocks.enqueueThreadOutboxMessage).toHaveBeenCalledWith(
+      expect.objectContaining({ text: command, expectedRuntimeMode: "full-access" }),
+    );
+  });
+
   it("derives stopPending solely from snapshot.phase when handlesPress is true and from legacyStopPending when handlesPress is false at the Send boundary", async () => {
     let latestState: ComposerState | null = null;
     const render = () => {

@@ -1,3 +1,4 @@
+import { readThreadAccessMode } from "@t3tools/client-runtime/operations";
 import { msg, useGT, useMessages } from "gt-react";
 import { errorDisplayMessage, thrownErrorMessage } from "@t3tools/client-runtime/errors";
 import { m } from "~/i18n/messages";
@@ -578,6 +579,7 @@ export function useThreadLifecycle(input: ThreadLifecycleInput) {
     const context = composerRef.current?.getSendContext();
     if (!context?.providerAvailable) return;
 
+    const expectedRuntimeMode = readThreadAccessMode(activeThread);
     const threadId = activeThread.id;
     const messageId = newMessageId();
     const createdAt = new Date().toISOString();
@@ -613,6 +615,7 @@ export function useThreadLifecycle(input: ThreadLifecycleInput) {
               threadId,
               message: { messageId, role: "user", text, attachments: [] },
               modelSelection: context.selectedModelSelection,
+              expectedRuntimeMode,
               runtimeMode,
               interactionMode: context.interactionMode,
               createdAt,

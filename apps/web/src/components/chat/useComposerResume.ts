@@ -1,8 +1,8 @@
+import { readThreadAccessMode as getThreadAccessMode } from "@t3tools/client-runtime/operations";
 import { msg } from "gt-react";
 import { thrownErrorMessage } from "@t3tools/client-runtime/errors";
 import { m } from "~/i18n/messages";
 import {
-  getThreadAccessMode,
   type EnvironmentId,
   type ProviderInteractionMode,
   type RunId,

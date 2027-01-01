@@ -142,7 +142,7 @@ export function ThreadGuestPendingMessage(props: {
   readonly renderAttachments: (attachments: ReadonlyArray<ChatAttachment>) => ReactNode;
 }) {
   const { threadRef, guestName, message } = props;
-  const expectedRuntimeMode = useThreadAccessMode(useQuietThreadShell(threadRef), threadRef);
+  const readAccessAtTap = useThreadAccessMode(useQuietThreadShell(threadRef), threadRef);
   const gt = useGT();
   const canOperate = useEnvironmentScope(threadRef.environmentId, AuthOrchestrationOperateScope);
   const resolveGuestMessage = useAtomCommand(
@@ -159,7 +159,7 @@ export function ThreadGuestPendingMessage(props: {
       environmentId: threadRef.environmentId,
       input: {
         threadId: threadRef.threadId,
-        expectedRuntimeMode,
+        expectedRuntimeMode: readAccessAtTap(),
         guestMessageId: message.id,
         decision,
         creationSource: "mobile",

@@ -6,7 +6,7 @@ import type {
   StartThreadTurnInput,
 } from "@t3tools/client-runtime/operations";
 import type { AtomCommandResult } from "@t3tools/client-runtime/state/runtime";
-import { getThreadAccessMode } from "@t3tools/contracts";
+import { readThreadAccessMode as getThreadAccessMode } from "@t3tools/client-runtime/operations";
 import type {
   EnvironmentId,
   MessageId,

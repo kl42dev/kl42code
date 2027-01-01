@@ -160,7 +160,7 @@ export function ThreadQueueSheet({ route }: StaticScreenProps<QueueTarget>) {
   const m = useMessages();
   const baseWorkflow = useThreadQueueWorkflow(target);
   const threadKey = scopedThreadKey(target.environmentId, target.threadId);
-  const expectedRuntimeMode = useThreadAccessMode(useQuietThreadShell(target), target);
+  const readAccessAtTap = useThreadAccessMode(useQuietThreadShell(target), target);
   const commandError = useAtomValue(threadComposerErrorsAtom)[threadKey]?.message;
   const editing = useQueuedRunEdit(threadKey);
   const pendingRequests = useAtomValue(environmentThreadDetails.pendingRequestsAtom(target));
@@ -249,7 +249,7 @@ export function ThreadQueueSheet({ route }: StaticScreenProps<QueueTarget>) {
     busyRef.current = true;
     setBusyRunId(runId);
     void Haptics.selectionAsync();
-    const input = { threadId: target.threadId, expectedRuntimeMode };
+    const input = { threadId: target.threadId, expectedRuntimeMode: readAccessAtTap() };
     const result =
       action === "remove"
         ? await cancel(buildCancelQueuedRunCommand({ ...target, runId }))
@@ -308,7 +308,7 @@ export function ThreadQueueSheet({ route }: StaticScreenProps<QueueTarget>) {
               setResuming(true);
               const result = await resumeHeldQueue({
                 ...target,
-                input: { threadId: target.threadId, expectedRuntimeMode },
+                input: { threadId: target.threadId, expectedRuntimeMode: readAccessAtTap() },
               });
               busyRef.current = false;
               setResuming(false);

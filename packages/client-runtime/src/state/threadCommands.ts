@@ -4,11 +4,16 @@ import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import { AsyncResult, Atom, type AtomRegistry } from "effect/reactivity";
 import {
+  getThreadAccessMode,
   WS_METHODS,
   type EnvironmentId,
   type OrchestrationV2ShellSnapshot,
+  type RuntimeMode,
+  type ScopedThreadRef,
 } from "@t3tools/contracts";
 
+import type { EnvironmentThreadStructure } from "./models.ts";
+import { scopedThreadKey } from "../environment/scoped.ts";
 import { createOptimisticThreadLifecycle } from "./threadLifecycle.ts";
 import * as DateTime from "effect/DateTime";
 
@@ -46,6 +51,7 @@ import {
   revertThreadCheckpoint,
   setThreadActivePrompts,
   setThreadInteractionMode,
+  type SetThreadRuntimeModeInput,
   setThreadRuntimeMode,
   pinThread,
   reorderPinnedThread,
@@ -70,6 +76,16 @@ import type { EnvironmentRegistry } from "../connection/registry.ts";
 import * as EnvironmentSupervisor from "../connection/supervisor.ts";
 import * as ThreadHistoryController from "./threadHistoryController.ts";
 
+type ThreadAccess = Parameters<typeof getThreadAccessMode>[0] & {
+  readonly environmentId: EnvironmentId;
+  readonly id: ThreadId;
+};
+const pendingAccess = new Map<string, { mode: RuntimeMode; clear: () => void }>();
+
+export const readThreadAccessMode = (thread: ThreadAccess) =>
+  pendingAccess.get(scopedThreadKey({ environmentId: thread.environmentId, threadId: thread.id }))
+    ?.mode ?? getThreadAccessMode(thread);
+
 export type LoadEarlierThreadHistoryInput = {
   readonly threadId: ThreadId;
   readonly throughEntryId?: string;
@@ -79,6 +95,7 @@ export type LoadEarlierThreadHistoryInput = {
 export function createThreadEnvironmentAtoms<R, E>(
   runtime: Atom.AtomRuntime<EnvironmentRegistry | SecureRandom.SecureRandom | R, E>,
   snapshotAtom: (environmentId: EnvironmentId) => Atom.Atom<OrchestrationV2ShellSnapshot | null>,
+  detailAtom?: (ref: ScopedThreadRef) => Atom.Atom<EnvironmentThreadStructure | null>,
 ) {
   const scheduler = createAtomCommandScheduler();
   const concurrency = {
@@ -341,7 +358,41 @@ export function createThreadEnvironmentAtoms<R, E>(
     }),
     setRuntimeMode: createEnvironmentCommand(runtime, {
       label: "environment-data:commands:thread:set-runtime-mode",
-      execute: setThreadRuntimeMode,
+      execute: Effect.fn("ThreadCommands.setRuntimeMode")(
+        (
+          input: SetThreadRuntimeModeInput,
+          registry: AtomRegistry.AtomRegistry,
+          environmentId: EnvironmentId,
+        ) => {
+          const ref = { environmentId, threadId: input.threadId };
+          const key = scopedThreadKey(ref);
+          pendingAccess.get(key)?.clear();
+          const change = setThreadRuntimeMode(input);
+          if (input.apply === "cancel") return change;
+
+          const connectionAtom = environmentConnectionAtom(runtime, environmentId);
+          const source = Atom.make((get) => {
+            const connection = Option.getOrNull(AsyncResult.value(get(connectionAtom)));
+            if (connection && Option.isNone(connection[1])) return null;
+            const thread =
+              get(snapshotAtom(environmentId))?.threads.find(({ id }) => id === input.threadId) ??
+              (detailAtom && get(detailAtom(ref))?.projection.thread);
+            return JSON.stringify([thread?.runtimeMode, thread?.runtimeModeChange]);
+          });
+          const baseline = registry.get(source);
+          if (baseline === null) return change;
+          const clear = () => {
+            if (pendingAccess.get(key)?.clear !== clear) return;
+            pendingAccess.delete(key);
+            stop();
+          };
+          const stop = registry.subscribe(source, (next) => {
+            if (next !== baseline) clear();
+          });
+          pendingAccess.set(key, { mode: input.runtimeMode, clear });
+          return change.pipe(Effect.onError(() => Effect.sync(clear)));
+        },
+      ),
       scheduler,
       concurrency,
     }),

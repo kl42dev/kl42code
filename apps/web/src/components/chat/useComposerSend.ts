@@ -1,3 +1,4 @@
+import { readThreadAccessMode as getThreadAccessMode } from "@t3tools/client-runtime/operations";
 import { msg } from "gt-react";
 import { captureNewThreadGroupFocus } from "../../sidebarGroupFocus";
 import { thrownErrorMessage } from "@t3tools/client-runtime/errors";
@@ -25,7 +26,6 @@ import { isUsageLimitsCommand } from "@t3tools/shared/usageLimits";
 import {
   AuthOrchestrationOperateScope,
   DEFAULT_MODEL,
-  getThreadAccessMode,
   type EnvironmentId,
   type ModelSelection,
   type PreviewAnnotationPayload,

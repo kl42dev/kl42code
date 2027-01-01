@@ -1,3 +1,4 @@
+import { readThreadAccessMode as getThreadAccessMode } from "@t3tools/client-runtime/operations";
 import { useComposerAttachmentActions } from "./use-composer-attachment-actions";
 import {
   gatewayImageBlockReason,
@@ -44,7 +45,6 @@ import {
   type ModelSelection,
   type ProviderInteractionMode,
   type RunId,
-  getThreadAccessMode,
   type RuntimeMode,
   type ScopedThreadRef,
   type ThreadId,
@@ -1170,6 +1170,7 @@ export function useThreadComposerState(input: {
       restoreToDraft: false,
       attachments: [],
       modelSelection,
+      expectedRuntimeMode: getThreadAccessMode(thread),
       runtimeMode: thread.runtimeMode,
       interactionMode: DEFAULT_PROVIDER_INTERACTION_MODE,
       createdAt: metadata.createdAt,

@@ -1,3 +1,4 @@
+import { readThreadAccessMode as getThreadAccessMode } from "@t3tools/client-runtime/operations";
 import {
   agentPanelCompactionBlocked,
   agentPanelMatchesSelection,
@@ -78,7 +79,6 @@ import { useChatShortcuts } from "./chat/useChatShortcuts";
 import { ChatBannerLane } from "./chat/ChatBannerLane";
 import * as Schema from "effect/Schema";
 import {
-  getThreadAccessMode,
   AuthOrchestrationOperateScope,
   AuthSourceControlWriteScope,
   AuthPreviewOperateScope,
@@ -2143,6 +2143,7 @@ export default function ChatView(props: ChatViewProps) {
         message: { messageId: newMessageId(), role: "user", text, attachments: [] },
         runtimeMode,
         interactionMode,
+        expectedRuntimeMode: readThreadAccessMode(),
         dispatchMode: "queue",
       },
     });
