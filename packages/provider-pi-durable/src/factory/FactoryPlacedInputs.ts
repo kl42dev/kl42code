@@ -161,29 +161,28 @@ function admissionOf(
   return Object.freeze({ ...fields, requestKey, claim: Object.freeze(claim) });
 }
 
-/**
- * The placed inputs of one native commit, derived from the writes it is about to store, with the digest of each
- * placed text, and each admission whose proof entry, input and ledger write one atomic batch carries together.
- */
+/** A proof entry, input and ledger write must belong to the same atomic batch. */
 function planOf(
-  batches: Parameters<Storage["commit"]>[0],
+  batch: Parameters<Storage["commit"]>[0][number],
   scope: { readonly instanceId: string; readonly storageId: string },
 ) {
-  const writes = batches.flat();
   // The digest of each appended entry's single user text, never the text itself.
   const entries = new Map<number, { conversationId: number; text: string | undefined }>();
-  for (const write of writes) {
+  for (const write of batch) {
     if (write.type !== "entry") continue;
     const [message, ...rest] = write.value.model ?? [];
     entries.set(write.value.id, {
       conversationId: write.value.conversationId,
       text:
-        rest.length === 0 && message?.role === "user" && typeof message.content === "string"
+        rest.length === 0 &&
+        message?.role === "user" &&
+        typeof message.content === "string" &&
+        message.content.isWellFormed()
           ? bodyDigestOf(message.content)
           : undefined,
     });
   }
-  const placed = writes.flatMap((write) => {
+  const placed = batch.flatMap((write) => {
     if (write.type !== "submission") return [];
     const { id, type, status, conversationId, requestId } = write.value;
     if (type !== "input" || status !== "placed") return [];
@@ -193,46 +192,44 @@ function planOf(
   });
   const proofs = new Map<string, Admission>();
   let ambiguous = false;
-  for (const batch of batches) {
-    for (const write of batch) {
-      if (write.type !== "entry" || write.value.kind !== PROOF_KIND) continue;
-      const data = Option.getOrUndefined(decodeProof(write.value.data));
-      if (data === undefined) continue;
-      const ledger = write.value.conversationId;
-      const paired = (kind: "input" | "ledger") =>
-        batch.filter(
-          (other) =>
-            other.type === "submission" &&
-            (kind === "input"
-              ? other.value.type === "input" &&
-                other.value.id === data.nativeSubmissionId &&
-                other.value.conversationId === data.nativeConversationId &&
-                other.value.requestId === data.requestKey
-              : other.value.type === "write" &&
-                other.value.status === "done" &&
-                other.value.conversationId === ledger &&
-                other.value.entry === write.value.id &&
-                other.value.requestId === PROOF_PREFIX + data.requestKey),
-        ).length === 1;
-      const admission =
-        ledger !== data.nativeConversationId && paired("input") && paired("ledger")
-          ? admissionOf(
-              {
-                nativeConversationId: data.nativeConversationId,
-                nativeSubmissionId: data.nativeSubmissionId,
-                bodySha256: data.bodySha256,
-              },
-              data.requestKey,
-              data.proof,
-              scope,
-            )
-          : undefined;
-      if (admission === undefined) continue;
-      if (proofs.has(admission.requestKey)) ambiguous = true;
-      proofs.set(admission.requestKey, admission);
-    }
+  for (const write of batch) {
+    if (write.type !== "entry" || write.value.kind !== PROOF_KIND) continue;
+    const data = Option.getOrUndefined(decodeProof(write.value.data));
+    if (data === undefined) continue;
+    const ledger = write.value.conversationId;
+    const paired = (kind: "input" | "ledger") =>
+      batch.filter(
+        (other) =>
+          other.type === "submission" &&
+          (kind === "input"
+            ? other.value.type === "input" &&
+              other.value.id === data.nativeSubmissionId &&
+              other.value.conversationId === data.nativeConversationId &&
+              other.value.requestId === data.requestKey
+            : other.value.type === "write" &&
+              other.value.status === "done" &&
+              other.value.conversationId === ledger &&
+              other.value.entry === write.value.id &&
+              other.value.requestId === PROOF_PREFIX + data.requestKey),
+      ).length === 1;
+    const admission =
+      ledger !== data.nativeConversationId && paired("input") && paired("ledger")
+        ? admissionOf(
+            {
+              nativeConversationId: data.nativeConversationId,
+              nativeSubmissionId: data.nativeSubmissionId,
+              bodySha256: data.bodySha256,
+            },
+            data.requestKey,
+            data.proof,
+            scope,
+          )
+        : undefined;
+    if (admission === undefined) continue;
+    if (proofs.has(admission.requestKey)) ambiguous = true;
+    proofs.set(admission.requestKey, admission);
   }
-  const submissions = writes.flatMap((write) =>
+  const submissions = batch.flatMap((write) =>
     write.type === "submission" &&
     write.value.type === "input" &&
     isFactoryKey(write.value.requestId)
@@ -246,10 +243,10 @@ type Plan = ReturnType<typeof planOf>;
 /** Under the placement lock: T3's verdict on one admission, as this exact store's control reads it. */
 export type ReceiptVerdict = (admission: Admission, storageId: string) => InputRefusal | undefined;
 
-/** One commit's inputs, checked under the control's lock before the native COMMIT and learned only after it. */
+/** Check under the control lock, learn only from each batch Pi confirms durable. */
 export interface InputGate {
   readonly check: (verdict: ReceiptVerdict) => InputRefusal | undefined;
-  readonly committed: () => void;
+  readonly committed: (index: number) => void;
 }
 
 /**
@@ -274,31 +271,39 @@ export function placedInputs(scope: { readonly instanceId: string; readonly stor
   };
 
   return {
-    /** Reads one commit's writes now; its checks and its learning run later, under the lock. */
     gate(batches: Parameters<Storage["commit"]>[0]): InputGate {
-      commits++;
-      const plan = planOf(batches, scope);
+      const plans = batches.map((batch) => planOf(batch, scope));
       return {
         check: (verdict) => {
-          if (plan.ambiguous || [...plan.proofs.keys()].some((key) => pending.has(key)))
-            return "input-unproven";
-          for (const { id, conversationId, requestId, text } of plan.placed) {
-            if (!isFactoryKey(requestId)) return "input-keyless";
-            const admission = plan.proofs.get(requestId) ?? pending.get(requestId);
-            if (
-              admission === undefined ||
-              admission.nativeSubmissionId !== id ||
-              admission.nativeConversationId !== conversationId ||
-              text === undefined
-            )
-              return "input-unproven";
-            if (text !== admission.bodySha256) return "input-mismatch";
-            const refused = verdict(admission, scope.storageId);
-            if (refused !== undefined) return refused;
+          // A refused suffix must never supply evidence for an earlier placement.
+          const proofs = new Map<string, Admission>();
+          for (const plan of plans) {
+            if (plan.ambiguous) return "input-unproven";
+            for (const [key, admission] of plan.proofs) {
+              if (proofs.has(key) || pending.has(key)) return "input-unproven";
+              proofs.set(key, admission);
+            }
+            for (const { id, conversationId, requestId, text } of plan.placed) {
+              if (!isFactoryKey(requestId)) return "input-keyless";
+              const admission = proofs.get(requestId) ?? pending.get(requestId);
+              if (
+                admission === undefined ||
+                admission.nativeSubmissionId !== id ||
+                admission.nativeConversationId !== conversationId ||
+                text === undefined
+              )
+                return "input-unproven";
+              if (text !== admission.bodySha256) return "input-mismatch";
+              const refused = verdict(admission, scope.storageId);
+              if (refused !== undefined) return refused;
+            }
           }
           return undefined;
         },
-        committed: () => learn(plan),
+        committed: (index) => {
+          commits++;
+          learn(plans[index]!);
+        },
       };
     },
     /** Opens a survey window: the returned recorder keeps a copy of what the paired writer verified. */

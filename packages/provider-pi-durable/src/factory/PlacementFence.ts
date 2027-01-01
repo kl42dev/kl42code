@@ -377,8 +377,6 @@ export function openPlacementControl(binding: PlacementBinding) {
       const refused = place ? inputs?.check(receiptVerdict) : undefined;
       if (refused !== undefined) throw refuse(refused);
       commit();
-      // Synchronously after the native COMMIT, before any later commit of the same storage can run.
-      inputs?.committed();
     });
   const admit = exclusive(true);
   const control = Object.freeze({
@@ -573,7 +571,17 @@ export async function openFencedSqliteStorage(
           : foreignRelease
         : exclusive(batches.some(advancesWork), undefined, gate),
     );
-    const result = commit(batches, receive, context);
+    // Pi may commit only a prefix. It acknowledges each stored batch in order before the next commit.
+    const result = commit(
+      batches,
+      gate === undefined
+        ? receive
+        : (index, seq) => {
+            gate.committed(index);
+            receive(index, seq);
+          },
+      context,
+    );
     database.bindNext(undefined);
     try {
       return await result;

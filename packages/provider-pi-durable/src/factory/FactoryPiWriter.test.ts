@@ -11,6 +11,7 @@ import {
   InboxDoc,
   LiveDoc,
   type ConversationId,
+  type DocumentId,
   type HarnessOptions,
   type JsonObject,
   type Storage,
@@ -4289,6 +4290,80 @@ it.each(["seeded", "unseeded", "late", "refused"] as const)(
   },
 );
 
+it.each(["before", "after"] as const)(
+  "learns the queued input only from durable batches when storage refuses %s it",
+  async (point) => {
+    const ready = Promise.withResolvers<void>();
+    const seen: string[][] = [];
+    const step: Script[number] = async (ctx) => {
+      const users = sentUsers(ctx);
+      seen.push(users);
+      if (users.at(-1) === "A") await ready.promise;
+      return "done";
+    };
+    await using world = await makeWorld([step, step], { followUpMode: "all" }, "receipts");
+    const native = await world.openNative();
+    const catalog = world.catalog(native.writer);
+    define(catalog);
+    await admit(world, catalog, "A");
+    const { storage } = native;
+    const commit = storage.commit.bind(storage);
+    const received: number[] = [];
+    const missing = {
+      type: "document.change",
+      id: Number.MAX_SAFE_INTEGER as DocumentId,
+      content: { kind: "base", version: 1, value: {} },
+    } as const;
+    storage.commit = async (batches, receive, context) => {
+      const batch = batches[0]!;
+      const queued = batch.find((w) => w.type === "submission" && w.value.status === "queued");
+      if (
+        queued?.type !== "submission" ||
+        queued.value.type !== "input" ||
+        queued.value.status !== "queued"
+      )
+        return commit(batches, receive, context);
+      expect(batches).toHaveLength(1);
+      const refused = await commit(
+        point === "before"
+          ? [[...batch, missing]]
+          : [
+              batch,
+              [
+                {
+                  type: "submission",
+                  value: { ...queued.value, status: "unanswered", reason: "cancelled" },
+                },
+                missing,
+              ],
+            ],
+        (index, seq) => {
+          received.push(index);
+          receive(index, seq);
+        },
+        context,
+      );
+      expect(refused.refused).toBeInstanceOf(Error);
+      expect(refused.stored).toBe(point === "before" ? 0 : 1);
+      expect((await storage.submission(queued.value.id, context))?.status).toBe(
+        point === "before" ? undefined : "queued",
+      );
+      if (point === "before") return commit(batches, receive, context);
+      // The extra refused batch was ours. The Harness submitted only the durable prefix.
+      return { stored: refused.stored };
+    };
+    try {
+      await admit(world, catalog, "B");
+    } finally {
+      storage.commit = commit;
+      ready.resolve();
+    }
+    expect(received).toEqual(point === "before" ? [] : [0]);
+    expect(await attempt(() => native.harness.waitForIdle(world.context))).toBe("ok");
+    expect(seen).toEqual([["A"], ["A", "B"]]);
+  },
+);
+
 const ForgedProof = defineEntry<JsonObject>("t3.factory.proof");
 it.each([
   { row: "keyless", reason: "input-keyless" },
@@ -4301,6 +4376,8 @@ it.each([
   { row: "collision", reason: "input-unproven" },
   { row: "duplicate", reason: "input-unproven" },
   { row: "changed-text", reason: "input-mismatch" },
+  { row: "lone surrogate", reason: "input-unproven" },
+  { row: "duplicate within one commit", reason: "input-unproven" },
 ] as const)(
   "refuses a placed input no exact admission of this store proves ($row)",
   async ({ row, reason }) => {
@@ -4326,6 +4403,33 @@ it.each([
         { ownership: { kind: "ownerless" }, agent: { model: world.runtime.model } },
         context,
       );
+    const writeProof = async (
+      tx: Tx,
+      conversationId: ConversationId,
+      id: SubmissionId,
+      requestId: string,
+      content: string,
+      proof: JsonObject,
+    ) => {
+      const ledger = await tx.createConversation({ ownership: { kind: "ownerless" } });
+      const entry = await tx.appendEntry(ForgedProof, ledger.id, {
+        data: {
+          version: 1,
+          nativeConversationId: conversationId,
+          nativeSubmissionId: id,
+          requestKey: requestId,
+          bodySha256: sha(content),
+          proof,
+        },
+      });
+      await tx.createSubmission({
+        type: "write",
+        status: "done",
+        conversationId: ledger.id,
+        requestId: `t3f:proof:${requestId}`,
+        entry: entry.id,
+      });
+    };
     const raw = async (
       conversation: Awaited<ReturnType<typeof fresh>>,
       requestId: string | undefined,
@@ -4341,25 +4445,8 @@ it.each([
           whenBusy: "followUp",
           onAbort: "keep",
         });
-        if (proof === undefined) return;
-        const ledger = await tx.createConversation({ ownership: { kind: "ownerless" } });
-        const entry = await tx.appendEntry(ForgedProof, ledger.id, {
-          data: {
-            version: 1,
-            nativeConversationId: conversation.id,
-            nativeSubmissionId: id,
-            requestKey: requestId!,
-            bodySha256: sha(content),
-            proof,
-          },
-        });
-        await tx.createSubmission({
-          type: "write",
-          status: "done",
-          conversationId: ledger.id,
-          requestId: `t3f:proof:${requestId}`,
-          entry: entry.id,
-        });
+        if (proof !== undefined)
+          await writeProof(tx, conversation.id, id, requestId!, content, proof);
       }, context);
     const forged = async (requestKey: string, digest: string) => {
       const { receipt } = await claimed(world, "F");
@@ -4376,7 +4463,12 @@ it.each([
     };
     const queued = async (acknowledgeB = true) => {
       const A = await admit(world, catalog, "A");
-      const B = await admit(world, catalog, "B", acknowledgeB);
+      const B = await admit(
+        world,
+        catalog,
+        row === "lone surrogate" ? "B\ufffd" : "B",
+        acknowledgeB,
+      );
       const conversation = (await native.harness.conversation(
         A.delivery.nativeConversationId as ConversationId,
         context,
@@ -4453,11 +4545,39 @@ it.each([
           ready.resolve();
           return refusing;
         }
+        case "duplicate within one commit": {
+          const { proof } = request("F");
+          return attempt(() =>
+            native.harness.commit(async (tx) => {
+              for (let index = 0; index < 2; index++) {
+                const conversation = await tx.createConversation({
+                  ownership: { kind: "ownerless" },
+                });
+                const { id } = await tx.createSubmission({
+                  type: "input",
+                  status: "queued",
+                  requestId: proof.requestKey,
+                  conversationId: conversation.id,
+                });
+                await writeProof(
+                  tx,
+                  conversation.id,
+                  id,
+                  proof.requestKey,
+                  "Synthetic text F",
+                  proof,
+                );
+              }
+            }, context),
+          );
+        }
+        case "lone surrogate":
         case "changed-text": {
           const { conversation } = await queued();
           await conversation.commit(async (tx) => {
             const inbox = await tx.doc(InboxDoc, conversation.id);
-            (inbox.items[0] as { content: string }).content = "Synthetic text forged";
+            (inbox.items[0] as { content: string }).content =
+              row === "lone surrogate" ? "Synthetic text B\ud800" : "Synthetic text forged";
           }, context);
           return finish();
         }
@@ -4471,6 +4591,7 @@ it.each([
           collision: ["A"],
           duplicate: ["A"],
           "changed-text": ["A"],
+          "lone surrogate": ["A"],
         }[row as string] ?? [],
     });
   },
