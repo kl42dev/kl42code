@@ -198,7 +198,7 @@ type Event = { event: string } & Record<string, unknown>;
 type Message = { reply?: number; result?: unknown; error?: string; event?: string };
 
 /** A Factory writer process; every reply and event arrives in its stdout order. */
-export async function startWorker(files: Files) {
+export async function startWorker(files: Files, instanceId = INSTANCE) {
   const child = NodeChildProcess.spawn(
     process.execPath,
     [
@@ -207,7 +207,7 @@ export async function startWorker(files: Files) {
         dir: files.dir,
         intake: files.intake,
         session: files.session,
-        instanceId: INSTANCE,
+        instanceId,
       }),
     ],
     { stdio: ["ignore", "pipe", "inherit", "ipc"] },

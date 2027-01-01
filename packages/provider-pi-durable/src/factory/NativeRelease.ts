@@ -131,7 +131,8 @@ export type ReleaseOutcome =
   | { readonly outcome: "refused"; readonly reason: ReleaseRefusalReason };
 
 const refuse = (reason: ReleaseRefusalReason): ReleaseOutcome => ({ outcome: "refused", reason });
-const text = (value: unknown) => typeof value === "string" && value !== "" && value.isWellFormed();
+const text = (value: unknown) =>
+  typeof value === "string" && value.trim() !== "" && value.isWellFormed();
 const id = (value: unknown): value is number =>
   Number.isSafeInteger(value) && (value as number) >= 0;
 const ids = (value: unknown) => Array.isArray(value) && value.every(id);
@@ -293,7 +294,9 @@ async function priorWrite(
   const at = indexed.type === "write" && indexed.status === "done" ? indexed.entry : undefined;
   const entry = id(at) ? (await storage.entry(conversationId, at, context))?.entry : undefined;
   const data = (entry?.data ?? {}) as Partial<InterruptedRun>;
-  const kept = ids(data.queued) ? data.queued[0] : undefined;
+  const queued = new Set(ids(data.queued) ? data.queued : []);
+  const kept = data.queued?.[0];
+  const writes = new Set<EntryId>();
   let advanced: EntryId | undefined;
   let matches = 0;
   let scanned = 0;
@@ -301,9 +304,18 @@ async function priorWrite(
     const page = await storage.scanSubmissions({ conversationId }, PAGE, cursor, context);
     scanned += page.items.length;
     matches += page.items.filter((item) => item.requestId === requestId).length;
-    if (kept !== undefined && advanced === undefined)
-      advanced = page.items.find((item) => item.id === kept)?.entry;
     if (matches > 1 || scanned > scanLimit) return "ambiguous";
+    for (const item of page.items) {
+      if (item.id === kept) advanced = item.entry;
+      if (
+        item.type === "write" &&
+        queued.has(item.id) &&
+        item.entry !== undefined &&
+        at !== undefined &&
+        item.entry < at
+      )
+        writes.add(item.entry);
+    }
     if ((cursor = page.next) === undefined) break;
   }
   const { first, last } = data;
@@ -312,15 +324,19 @@ async function priorWrite(
   if (first > last || last >= at) return "collision";
   if (kept !== undefined && (advanced === undefined || advanced <= last || advanced === at))
     return "collision";
-  // A queued passive write may land immediately before this write in the same commit.
-  const boundary = advanced !== undefined && advanced < at ? advanced : at;
+  // Pi places queued writes before the release even when an input came first in the queue.
   const previous = await storage.scanEntries(
-    { conversationId, order: "descending", maxEntryId: (boundary - 1) as EntryId },
-    1,
+    { conversationId, order: "descending", maxEntryId: (at - 1) as EntryId },
+    writes.size + 1,
     undefined,
     context,
   );
-  if (previous.items[0]?.id !== last) return "collision";
+  if (
+    previous.items.length !== writes.size + 1 ||
+    previous.items.at(-1)?.id !== last ||
+    previous.items.some((item) => item.id !== last && !writes.has(item.id))
+  )
+    return "collision";
   const scan: Scan = (query, cursor) => storage.scanEntries(query, PAGE, cursor, context);
   const range = await omissions(scan, conversationId, first, (at - 1) as EntryId);
   if (range.unsafe || !same(range.edits, entry.edits ?? [])) return "collision";
@@ -331,11 +347,16 @@ async function priorWrite(
 }
 
 /** A verified release that left `run`'s failure in place: nothing stayed queued, and it names this run and a person. */
-function releases(prior: Awaited<ReturnType<typeof priorWrite>>, run: InterruptedRun) {
+function releases(
+  store: NativeStore,
+  prior: Awaited<ReturnType<typeof priorWrite>>,
+  run: InterruptedRun,
+) {
   if (typeof prior !== "object") return false;
   const data = prior.data as Partial<InterruptedRun> & Record<string, unknown>;
   const person =
-    [data.permissionId, data.actor, data.epoch].every(text) &&
+    [data.permissionId, data.actor, data.instanceId, data.epoch].every(text) &&
+    data.instanceId === fenceOf(store.storage)?.instanceId &&
     id(data.generation) &&
     (data.authority === "open" || (data.authority === "released" && text(data.stopId)));
   const bound = { ...data, last: run.last, queued: [] } as InterruptedRun;
@@ -378,7 +399,11 @@ export async function admitsFreshInput(
   if (run === undefined) return live.runFailure === undefined;
   if (INTERRUPTED.has(run.reason)) {
     const requestId = exclusionRequestId("release", run.taskId);
-    return releases(await priorWrite(store, conversationId, requestId, RELEASE_KIND, context), run);
+    return releases(
+      store,
+      await priorWrite(store, conversationId, requestId, RELEASE_KIND, context),
+      run,
+    );
   }
   return eligible(run) && (await pendingAdvance(store, run, context)) === undefined;
 }
@@ -421,7 +446,7 @@ export async function recoverInterrupted(store: NativeStore, context: Context) {
       if (prior === undefined) {
         if (unsafe) park("unsafe-context");
         else interrupted.push(run);
-      } else if (!releases(prior, run)) park("ambiguous-release");
+      } else if (!releases(store, prior, run)) park("ambiguous-release");
     }
   }
   return {
@@ -507,7 +532,8 @@ function wellFormed(writer: ReleaseWriter, permission: ReleasePermission) {
     text(permission.instanceId) &&
     text(actor?.kind) &&
     text(actor.id) &&
-    (authority?.kind === "open" || (authority?.kind === "released" && text(authority.stopId))) &&
+    ((authority?.kind === "open" && (!("stopId" in authority) || authority.stopId === undefined)) ||
+      (authority?.kind === "released" && text(authority.stopId))) &&
     id(authority.generation) &&
     formed(permission.interrupted)
   );
@@ -546,6 +572,7 @@ export async function releaseQueued(
   const data = {
     permissionId: permission.permissionId,
     actor: actor.id,
+    instanceId: permission.instanceId,
     epoch: permission.epoch,
     authority: authority.kind,
     generation: authority.generation,

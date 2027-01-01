@@ -227,6 +227,7 @@ it.skipIf(!hostSupported)(
       afterTool: refused("not-eligible"),
       forgedAfterTool: refused("collision"),
       stranded: [refused("collision"), refused("collision")],
+      mixed: ["released", "replayed", true],
       summaryOnly: {
         before: false,
         advanced: "released",
@@ -262,6 +263,10 @@ it.skipIf(!hostSupported)(
         "old9",
         "A9",
         "compaction",
+        "old10",
+        "A10",
+        "compaction",
+        "B10",
         "A4",
       ],
     });
@@ -342,7 +347,15 @@ it.skipIf(!hostSupported)(
 
 it
   .skipIf(!hostSupported)
-  .each(["before", "inside", "earlier", "queued-before", "queued-inside", "first-system"] as const)(
+  .each([
+    "before",
+    "inside",
+    "earlier",
+    "queued-before",
+    "queued-after",
+    "queued-inside",
+    "first-system",
+  ] as const)(
   "keeps the first system entry and only summaries of accepted work (%s)",
   async (cut) => {
     using files = fixtureFiles();
@@ -351,7 +364,7 @@ it
     const evidence = {
       reason: "aborted",
       inputs: ["B"],
-      queued: inbox ? [id, "C"] : ["C"],
+      queued: cut === "queued-after" ? ["C", id] : inbox ? [id, "C"] : ["C"],
       toolCalls: unsafe ? ["fixture"] : [],
       bounded: true,
     };
@@ -374,6 +387,7 @@ it
         inside: ["A", "compaction", "B", "compaction", "summary+tool"],
         earlier: ["A0", "A1", "A1+tool", "compaction", "B"],
         "queued-before": ["A", "B", "compaction"],
+        "queued-after": ["A", "B", "compaction"],
         "queued-inside": ["A", "B", "B+tool", "compaction"],
       }[cut],
       interrupted: unsafe ? 0 : 1,
@@ -515,6 +529,10 @@ const REFUSED: Partial<Record<keyof typeof RELEASE_CASES, string>> = {
   masked: "stale-generation",
   epoch: "wrong-epoch",
   instance: "wrong-owner",
+  "open-with-stop": "malformed",
+  "blank-permission": "malformed",
+  "blank-actor": "malformed",
+  "forged-instance": "release-unproven",
   "never-released": "release-unproven",
   "never-epoch": "wrong-epoch",
   "never-instance": "wrong-owner",
@@ -568,6 +586,8 @@ it.skipIf(!hostSupported).each(Object.keys(RELEASE_CASES) as Array<keyof typeof 
     };
     const refusedState = state(queued, [], "paused");
     expect(await releasedStop(files, name)).toEqual({
+      ...((name === "never-open" || empty) && { crossInstance: refused("changed-identity") }),
+      ...(empty && { foreignFailure: { parked: ["ambiguous-release"], admits: false } }),
       evidence: { reason: "aborted", inputs: ["A"], queued: kept, toolCalls: [], bounded: true },
       ...(reason === undefined
         ? {

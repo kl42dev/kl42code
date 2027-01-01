@@ -123,8 +123,15 @@ export function openPlacementControl(binding: PlacementBinding) {
 
   // A release claims this exact owner and bound generation: open before any Stop, else the bound Stop's release.
   const exact = (claim: unknown, released: unknown) => {
-    const { epoch, authority, generation, stopId } = (claim ?? {}) as Record<string, unknown>;
+    const {
+      instanceId: claimedInstance,
+      epoch,
+      authority,
+      generation,
+      stopId,
+    } = (claim ?? {}) as Record<string, unknown>;
     return (
+      claimedInstance === instanceId &&
       epoch === ownerEpoch &&
       generation === bound &&
       (bound === 0

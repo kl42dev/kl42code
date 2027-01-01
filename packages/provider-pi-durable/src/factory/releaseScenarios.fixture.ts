@@ -39,7 +39,7 @@ const receipt = (worker: Worker, request: string, conversation = "c1") =>
 const trace = (worker: Worker) => worker.call<Trace>("trace");
 const users = (value: Trace) => value.requests.map((request) => request.users);
 // What the commit check requires of any release-kind entry of the never-stopped instance `establish` creates.
-const OPEN_CLAIM = { epoch: "epoch-1", authority: "open", generation: 0 };
+const OPEN_CLAIM = { instanceId: INSTANCE, epoch: "epoch-1", authority: "open", generation: 0 };
 
 function permit(run: InterruptedRun, change: Partial<ReleasePermission> = {}): ReleasePermission {
   return {
@@ -346,13 +346,13 @@ export async function ordinaryFailure(files: Files) {
   await t3(files.intake, "establish", "established");
   await using worker = await startWorker(files);
   await open(worker, {
-    gated: ["A1", "A7", "A8", "A9"],
-    failing: ["A1", "A2", "A3", "A4", "A5+tool", "A6", "A7", "A8", "A9"],
+    gated: ["A1", "A7", "A8", "A9", "A10"],
+    failing: ["A1", "A2", "A3", "A4", "A5+tool", "A6", "A7", "A8", "A9", "A10"],
     tools: ["A5"],
     replay: "unsafe",
   });
   const ids: Record<string, unknown> = {};
-  for (const name of ["c1", "c2", "c3", "c4", "c5", "c6", "c7", "c8", "c9"])
+  for (const name of ["c1", "c2", "c3", "c4", "c5", "c6", "c7", "c8", "c9", "c10"])
     ids[name] = await worker.call("create", { name });
   await worker.call("resume");
   const fail = async (conversation: string, request: string) => {
@@ -474,6 +474,19 @@ export async function ordinaryFailure(files: Files) {
     replayed: (await advance(worker, "c9", failed.taskId)).outcome,
     after: await worker.call("admits", c9),
   };
+  const c10 = { conversation: "c10" };
+  await worker.call("submit", { ...c10, request: "old10" });
+  await worker.call("idle");
+  await worker.call("submit", { ...c10, request: "A10" });
+  await worker.next("entered");
+  await worker.call("submit", { ...c10, request: "B10" });
+  await worker.call("compacted", c10);
+  await worker.call("release", { label: "A10" });
+  await worker.call("idle");
+  const mixed = await worker.call<{ taskId: number }>("failure", c10);
+  const first = await advance(worker, "c10", mixed.taskId);
+  await worker.call("idle");
+  const again = await advance(worker, "c10", mixed.taskId);
   const failure4 = await fail("c4", "A4");
   await worker.call("writer", { change: { epoch: "" } });
   const emptyEpoch = await advance(worker, "c4", failure4.taskId);
@@ -497,6 +510,7 @@ export async function ordinaryFailure(files: Files) {
     replayed: replayed.submissionId === advanced.submissionId ? replayed.outcome : "changed",
     keptRequests,
     final,
+    mixed: [first.outcome, again.outcome, again.submissionId === first.submissionId],
     summaryOnly: { ...summaryOnly, reopened: await reopened.call("admits", c9) },
     parked,
     empty: empty.outcome,
@@ -571,7 +585,14 @@ export async function competingStop(files: Files) {
   };
 }
 
-type Cut = "first-system" | "before" | "inside" | "earlier" | "queued-before" | "queued-inside";
+type Cut =
+  | "first-system"
+  | "before"
+  | "inside"
+  | "earlier"
+  | "queued-before"
+  | "queued-after"
+  | "queued-inside";
 
 /**
  * A summary next to B's run, B interrupted with C kept. A blocking compaction inside the run cuts `before` B, `inside`
@@ -590,6 +611,7 @@ export async function compactedRange(files: Files, cut: Cut) {
     inside: { blocking: 500, gated: ["summary+tool"], tools: ["B"], ...tool },
     earlier: { blocking: 500, keep: 1200, gated: ["B"], tools: ["A1"], ...tool },
     "queued-before": { gated: ["B"] },
+    "queued-after": { gated: ["B"] },
     "queued-inside": { gated: ["B+tool"], tools: ["B"], ...tool },
   }[cut];
   if (cut === "first-system") {
@@ -613,8 +635,9 @@ export async function compactedRange(files: Files, cut: Cut) {
   const queued = cut.startsWith("queued");
   await first.call("submit", { conversation: "c1", request: "B", pad: queued ? undefined : 4000 });
   const entered = (await first.next("entered")).label;
-  if (queued) await first.call("compacted", { conversation: "c1" });
+  if (queued && cut !== "queued-after") await first.call("compacted", { conversation: "c1" });
   await first.call("submit", { conversation: "c1", request: "C" });
+  if (cut === "queued-after") await first.call("compacted", { conversation: "c1" });
   const crashed = (await trace(first)).calls;
   await first.kill();
 
@@ -913,9 +936,7 @@ export async function forgedRecords(files: Files) {
       data: {
         permissionId: "permission-1",
         actor: "person-1",
-        epoch: "epoch-1",
-        authority: "open",
-        generation: 0,
+        ...OPEN_CLAIM,
         conversationId,
         taskId,
         reason,
@@ -1018,14 +1039,21 @@ export const RELEASE_CASES = {
   cycle: { again: true },
   adopted: { adopt: true },
   "never-open": { stop: false },
+  "open-with-stop": {
+    stop: false,
+    permission: { authority: { ...openAt(0).authority, stopId: "bogus" } as never },
+  },
+  "blank-permission": { permission: { permissionId: "   " } },
+  "blank-actor": { permission: { actor: { kind: "person", id: "   " } } },
+  "forged-instance": { stop: false, forged: { ...OPEN_CLAIM, instanceId: "another" } },
   "late-stop": { late: "stop" },
   "late-adopt": { late: "adopt" },
   "forged-open": {
     stop: false,
-    forged: { epoch: "caller-only", authority: "open", generation: 0 },
+    forged: { ...OPEN_CLAIM, epoch: "caller-only" },
   },
   "forged-released": {
-    forged: { epoch: "epoch-1", authority: "released", generation: 1, stopId: "missing" },
+    forged: { ...OPEN_CLAIM, authority: "released", generation: 1, stopId: "missing" },
   },
   open: { permission: openAt(1) },
   wrong: { permission: releasedAt("missing", 1) },
@@ -1166,6 +1194,22 @@ export async function releasedStop(files: Files, name: keyof typeof RELEASE_CASE
     : await receipt(worker, exclusionRequestId("release", run.taskId));
   await worker.exit();
 
+  let crossInstance: Outcome | undefined;
+  let foreignFailure: { parked: string[]; admits: boolean } | undefined;
+  if (name === "never-open" || name === "empty") {
+    const instanceId = "other-instance";
+    await t3(files.intake, "establish", "second", instanceId);
+    await using foreign = await startWorker(files, instanceId);
+    await open(foreign, { conversations });
+    crossInstance = await release(foreign, { ...permission, instanceId });
+    if (name === "empty") {
+      foreignFailure = {
+        parked: (await recover(foreign)).parked.map((item) => item.reason),
+        admits: await foreign.call<boolean>("admits", { conversation: "c1" }),
+      };
+    }
+  }
+
   // A later process: a replay after a new Stop is read-only; a refused release left the same run to recover.
   let later: Record<string, unknown> | undefined;
   if (moved || failed) {
@@ -1195,6 +1239,8 @@ export async function releasedStop(files: Files, name: keyof typeof RELEASE_CASE
   return {
     evidence,
     outcome: outcome.outcome === "refused" ? outcome : outcome.outcome,
+    ...(crossInstance && { crossInstance }),
+    ...(foreignFailure && { foreignFailure }),
     ...(retry && { retry: retry.outcome }),
     replay,
     requests: users(trace1),
