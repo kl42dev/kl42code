@@ -309,7 +309,7 @@ export function effectiveProjectSnoozed(
 }
 
 /** The earliest wake once every pickable checkout has a snooze, else null. */
-function projectsSnoozedUntil(
+export function projectsSnoozedUntil(
   projects: ReadonlyArray<Pick<EnvironmentProject, "archivedAt" | "snoozedUntil">>,
 ): string | null {
   let earliest: string | null = null;

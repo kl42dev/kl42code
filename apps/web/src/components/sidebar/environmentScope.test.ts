@@ -111,7 +111,7 @@ it("lists only snoozed checkouts in the current team and environment until expir
   const now = "2026-02-01T10:00:00.000Z";
   const until = "2026-02-01T10:00:10.000Z";
   const projects = [
-    project(laptop, "local", { repositoryIdentity: sharedRepository }),
+    project(laptop, "local", { repositoryIdentity: sharedRepository, snoozedUntil: undefined }),
     project(studio, "team", { repositoryIdentity: sharedRepository, snoozedUntil: until }),
   ];
   const scoped = (id: string | null) =>
@@ -135,6 +135,7 @@ it("lists only snoozed checkouts in the current team and environment until expir
     environmentId: EnvironmentId | null,
     at = now,
   ) => snoozedSidebarProjects(groups, { environmentId, now: at, groups: null, focusedId: null });
+  expect(sidebarProjectOnEnvironment(snapshots(projects)[0]!, laptop).snoozedUntil).toBeNull();
   expect(shelf(scoped(null), null)).toHaveLength(0);
   expect(shelf(scoped("work"), null)).toHaveLength(1);
   expect(shelf(snapshots(projects), laptop)).toHaveLength(0);

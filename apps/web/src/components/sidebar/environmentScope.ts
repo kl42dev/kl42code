@@ -2,9 +2,10 @@ import {
   sidebarThreadInGroup,
   type SidebarGroupsState,
 } from "@t3tools/client-runtime/state/sidebar-groups";
-import { effectiveProjectSnoozed } from "@t3tools/client-runtime/state/project-grouping";
 import {
+  effectiveProjectSnoozed,
   isPickableProjectMember,
+  projectsSnoozedUntil,
   selectGroupDefaultProject,
 } from "@t3tools/client-runtime/state/project-grouping";
 import { shouldHideScratchProjectInCodeView } from "@t3tools/client-runtime/state/chat-mode";
@@ -109,6 +110,7 @@ export function sidebarProjectOnEnvironment(
   return {
     ...group,
     ...target,
+    snoozedUntil: projectsSnoozedUntil(members),
     memberProjects: members,
     memberProjectRefs: group.memberProjectRefs.filter((ref) => ref.environmentId === environmentId),
   };
