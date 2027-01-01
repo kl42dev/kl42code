@@ -1,16 +1,10 @@
 import {
   EnvironmentId,
   EventId,
-  MessageId,
   ORCHESTRATION_V2_WS_METHODS,
-  RunId,
-  TurnItemId,
-  type OrchestrationV2ConversationMessage,
   type OrchestrationV2SubscribeThreadInput,
   type OrchestrationV2ThreadDetailSnapshot,
-  type OrchestrationV2ThreadProjection,
   type OrchestrationV2ThreadStreamItem,
-  type OrchestrationV2TurnItem,
   type ServerConfig,
 } from "@t3tools/contracts";
 import { describe, expect, it } from "@effect/vitest";
@@ -34,67 +28,17 @@ import { teamHostTarget } from "../connection/teamHostTestFixtures.ts";
 import * as Persistence from "../platform/persistence.ts";
 import type { WsRpcProtocolClient } from "../rpc/protocol.ts";
 import type { RpcSession } from "../rpc/session.ts";
-import { v2Now, v2Projection, v2ThreadId } from "./orchestrationV2TestFixtures.ts";
+import {
+  ITEM_ID,
+  LATER,
+  MESSAGE_ID,
+  streamingProjection,
+  v2ThreadId,
+} from "./orchestrationV2TestFixtures.ts";
 import * as ThreadSnapshotLoader from "./threadSnapshotHttp.ts";
 import { EMPTY_ENVIRONMENT_THREAD_STATE, type EnvironmentThreadState } from "./threadState.ts";
 import { applyThreadStreamItem, initialThreadStreamState } from "./threadStream.ts";
 import { makeEnvironmentThreadState } from "./threads.ts";
-
-const LATER = DateTime.makeUnsafe("2026-06-20T00:00:01.000Z");
-const MESSAGE_ID = MessageId.make("msg-stream-delta");
-const ITEM_ID = TurnItemId.make("item-stream-delta");
-const RUN_ID = RunId.make("run-stream-delta");
-
-function streamingProjection(text: string, streaming = true): OrchestrationV2ThreadProjection {
-  const message: OrchestrationV2ConversationMessage = {
-    id: MESSAGE_ID,
-    threadId: v2ThreadId,
-    runId: RUN_ID,
-    nodeId: null,
-    role: "assistant",
-    text,
-    attachments: [],
-    streaming,
-    createdBy: "agent",
-    creationSource: "provider",
-    createdAt: v2Now,
-    updatedAt: v2Now,
-  };
-  const item: OrchestrationV2TurnItem = {
-    id: ITEM_ID,
-    type: "assistant_message",
-    threadId: v2ThreadId,
-    runId: RUN_ID,
-    nodeId: null,
-    providerThreadId: null,
-    providerTurnId: null,
-    nativeItemRef: null,
-    parentItemId: null,
-    ordinal: 1,
-    status: streaming ? "running" : "completed",
-    title: null,
-    startedAt: v2Now,
-    completedAt: streaming ? null : LATER,
-    updatedAt: v2Now,
-    messageId: MESSAGE_ID,
-    text,
-    streaming,
-  };
-  return {
-    ...v2Projection,
-    messages: [message],
-    turnItems: [item],
-    visibleTurnItems: [
-      {
-        position: 0,
-        visibility: "local",
-        sourceThreadId: v2ThreadId,
-        sourceItemId: ITEM_ID,
-        item,
-      },
-    ],
-  };
-}
 
 describe("applyThreadStreamItem text-delta", () => {
   it("applies matching text-deltas and leaves state intact on mismatch", () => {
