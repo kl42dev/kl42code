@@ -329,6 +329,25 @@ export const isText = (value: unknown): value is string =>
 export const isCount = (value: unknown): value is number =>
   typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
 
+// SQLite length(trim(storage_id)) stops at the first NUL. Keep embedded NULs distinct.
+export const isStorageId = (id: unknown): id is string =>
+  isText(id) && !id.trimStart().startsWith("\0");
+
+/**
+ * The store the owner's recorded comparison covered, or `undefined` before it is recorded: one primary-key read inside
+ * the caller's transaction. A malformed record throws.
+ */
+export function readinessOf(db: NodeSqlite.DatabaseSync, instanceId: string, ownerOrdinal: number) {
+  const row = db
+    .prepare(
+      "SELECT storage_id FROM factory_intake_readiness WHERE instance_id = ? AND owner_ordinal = ?",
+    )
+    .get(instanceId, ownerOrdinal);
+  if (row === undefined) return undefined;
+  if (!isStorageId(row.storage_id)) throw new Error("Inconsistent Factory readiness");
+  return row.storage_id;
+}
+
 export const Text = Schema.String.check(Schema.isMinLength(1));
 export const Ordinal = Schema.Int.check(Schema.isGreaterThanOrEqualTo(1));
 

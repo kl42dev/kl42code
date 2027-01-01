@@ -30,6 +30,7 @@ import {
   isPlacementRefusal,
   RELEASE_KIND,
   settleHeldHarness,
+  syntheticStorages,
 } from "./PlacementFence.ts";
 import { bindingOf } from "./placementScenarios.fixture.ts";
 
@@ -38,6 +39,8 @@ interface WorkerConfig {
   readonly intake: string;
   readonly session: string;
   readonly storageId: string;
+  /** An old two-store isolation fixture: the control binds `syntheticStorages`, never one recorded store. */
+  readonly synthetic?: boolean;
   readonly instanceId: string;
 }
 type Command = { readonly id: number; readonly cmd: string } & Record<string, unknown>;
@@ -222,9 +225,13 @@ const handlers: Record<string, (command: Command) => unknown> = {
           },
         ],
       });
-    const binding = bindingOf(config.intake, config.instanceId, command.generation as number, {
-      check: () => lease,
-    });
+    const binding = bindingOf(
+      config.intake,
+      config.instanceId,
+      command.generation as number,
+      { check: () => lease },
+      config.synthetic === true ? syntheticStorages : config.storageId,
+    );
     const control = openPlacementControl(binding);
     const fenced = await openFencedSqliteStorage(config.session, control, config.storageId);
     const commit = fenced.commit;
@@ -451,17 +458,16 @@ const handlers: Record<string, (command: Command) => unknown> = {
     releaseQueued(writer!, command.permission as ReleasePermission, context),
   /** Opens another T3 file's fenced storage and Harness; `raw` opens that Harness directly on it. */
   async pairOther(command) {
+    const storageId = String(command.storageId ?? "other");
     const binding = bindingOf(
       String(command.intake),
       config.instanceId,
       Number(command.generation),
+      undefined,
+      storageId,
     );
     const control = openPlacementControl(binding);
-    const fenced = await openFencedSqliteStorage(
-      String(command.session),
-      control,
-      String(command.storageId ?? "other"),
-    );
+    const fenced = await openFencedSqliteStorage(String(command.session), control, storageId);
     const settings = { ...runtime.options.settings, afterFailedRun: "keep" as const };
     const options = { ...runtime.options, settings };
     const opened = command.raw

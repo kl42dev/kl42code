@@ -54,6 +54,7 @@ import {
   openPlacementControl,
   scopeOf,
   type PlacementControl,
+  type PlacementLease,
 } from "./PlacementFence.ts";
 import { bindingOf, HISTORY_LIMIT, t3 } from "./placementScenarios.fixture.ts";
 
@@ -98,7 +99,15 @@ async function makeWorld(
   const leases = new Map<number, () => boolean>();
   const owners = new Map<
     number,
-    { control: PlacementControl; pre: ControlContinuity; fresh: boolean }
+    {
+      control: PlacementControl;
+      pre: ControlContinuity;
+      fresh: boolean;
+      lease: PlacementLease;
+      observed: ControlMark;
+      /** This owner's controls of other storages, which its one record never covers. */
+      others: Map<string, PlacementControl>;
+    }
   >();
   let owner = 0;
   /**
@@ -117,25 +126,45 @@ async function makeWorld(
     });
     const adopted = await t3(intake, "adopt", `lease-${ordinal}`, instanceId);
     if (adopted.outcome === "failed") throw new Error("T3 refused the fixture adoption");
+    // The owner's own comparison of storage-1 through T3; no stand-in claim makes a T3 delivery row.
+    const ready = await t3(intake, "ready", "storage-1", instanceId);
+    if (ready.outcome !== "ready")
+      throw new Error(`T3 refused the fixture readiness: ${ready.outcome}`);
     const lease = {
       check: () =>
         (leases.get(ordinal) ?? (() => true))() ? ("held" as const) : ("lost" as const),
     };
+    const observed = pre.latest;
     const control = openPlacementControl({
-      ...bindingOf(intake, instanceId, 0, lease),
-      observed: pre.latest,
+      ...bindingOf(intake, instanceId, 0, lease, "storage-1"),
+      observed,
     });
     if (control.opened.latest.ownerOrdinal !== ordinal || control.ownerEpoch !== `lease-${ordinal}`)
       throw new Error("Unexpected fixture owner");
     controls.push(control);
-    owners.set(ordinal, { control, pre, fresh: true });
+    owners.set(ordinal, { control, pre, fresh: true, lease, observed, others: new Map() });
     owner = ordinal;
+  };
+  /** The current owner's control of `storageId`; placement on any store but storage-1 refuses `wrong-store`. */
+  const controlOf = (storageId: string) => {
+    const adopted = owners.get(owner)!;
+    if (storageId === "storage-1") return adopted.control;
+    let control = adopted.others.get(storageId);
+    if (control === undefined) {
+      control = openPlacementControl({
+        ...bindingOf(intake, instanceId, 0, adopted.lease, storageId),
+        observed: adopted.observed,
+      });
+      controls.push(control);
+      adopted.others.set(storageId, control);
+    }
+    return control;
   };
   await adopt(1);
   /** Opens the native store of the current owner without touching its reserved root. */
   const openBare = async (scan: Scan = { pageSize: 1, maxPages: 256 }, storageId = "storage-1") => {
     await closeNative();
-    const { control } = owners.get(owner)!;
+    const control = controlOf(storageId);
     const storage = await openFencedSqliteStorage(
       NodePath.join(temp.path, "native.sqlite"),
       control,
@@ -258,11 +287,7 @@ async function makeWorld(
   const raw = () => new NodeSqlite.DatabaseSync(catalogPath);
   const pairs: Harness[] = [];
   /** Another fenced store with its own Harness beside the world's native one, closed with the world. */
-  const openPair = async (
-    name: string,
-    storageId: string,
-    control = owners.get(owner)!.control,
-  ) => {
+  const openPair = async (name: string, storageId: string, control = controlOf(storageId)) => {
     const storage = await openFencedSqliteStorage(
       NodePath.join(temp.path, name),
       control,
@@ -280,7 +305,8 @@ async function makeWorld(
   const otherControl = async (path: string, id: string) => {
     await t3(path, "accept", "seed", id);
     await t3(path, "adopt", "lease-1", id);
-    const control = openPlacementControl(bindingOf(path, id));
+    await t3(path, "ready", "storage-1", id);
+    const control = openPlacementControl(bindingOf(path, id, 0, undefined, "storage-1"));
     controls.push(control);
     return control;
   };

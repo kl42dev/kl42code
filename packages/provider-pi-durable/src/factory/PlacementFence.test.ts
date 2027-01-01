@@ -9,11 +9,15 @@ import {
   passiveAfterStop,
   promotionBeforeStop,
   observations,
+  readinessAtCommit,
+  readinessMatrix,
   reopenMatrix,
   resumeAfterStop,
   stopBeforePromotion,
   storageBinding,
+  storageScope,
 } from "./placementScenarios.fixture.ts";
+import { syntheticStoreScope } from "./releaseScenarios.fixture.ts";
 
 const queued = (id: number, content: string) => ({ id, status: "queued", queued: content });
 const aborted = (id: number, content: string) => ({
@@ -59,6 +63,8 @@ it.skipIf(!hostSupported)(
         previousOwner: "owner-changed",
         boundWhileHeld: "owner-changed",
         olderOrdinal: "owner-changed",
+        unregistered: "unready",
+        registered: "ready",
         adopted: "admitted",
       },
       files: {
@@ -527,6 +533,103 @@ it.skipIf(!hostSupported)(
       budget: ["admitted", "held", "history-unproven", "admitted", 5],
       rebind: ["generation-changed", "admitted", "admitted", ["rebound"]],
       fork: ["admits", "forked", "forked", "forked", "forked"],
+    });
+  },
+);
+
+// [outcome, callbacks, readiness reads] of check, admit, release and settle on one handle.
+const placing = (outcome: string, settle = ["passed", 1, 0]) => [
+  [outcome, 0, 1],
+  [outcome, outcome === "passed" ? 1 : 0, 1],
+  [outcome, outcome === "passed" ? 1 : 0, 1],
+  settle,
+];
+
+it.skipIf(!hostSupported)(
+  "places only for the current owner's recorded store, read under each verdict's own lock",
+  async () => {
+    using files = fixtureFiles();
+    expect(await readinessMatrix(files)).toEqual({
+      unregistered: { left: placing("unready"), right: placing("unready") },
+      unregisteredWrites: false,
+      registered: ["ready", "wrong-store"],
+      afterRegistration: { left: placing("passed"), right: placing("wrong-store") },
+      advisoryThenLost: ["passed", "unready", "unready"],
+      reRegistered: "ready",
+      admitStatements: 11,
+      plan: [
+        "SEARCH factory_intake_readiness USING INDEX sqlite_autoindex_factory_intake_readiness_1 (instance_id=? AND owner_ordinal=?)",
+      ],
+      underStop: { left: placing("held"), right: placing("wrong-store") },
+      afterResume: {
+        left: placing("generation-changed"),
+        rebound: placing("passed"),
+        right: placing("wrong-store"),
+      },
+      afterTakeover: {
+        previous: placing("owner-changed", ["owner-changed", 0, 0]),
+        adopted: placing("unready"),
+      },
+      successorRegistered: "ready",
+      successor: placing("passed"),
+      passiveReads: 0,
+      placementWrites: false,
+    });
+  },
+);
+
+it.skipIf(!hostSupported)(
+  "binds one exact storage before any callback and opens no other store's file",
+  async () => {
+    using files = fixtureFiles();
+    expect(await storageScope(files)).toEqual({
+      exact: "admits",
+      invalid: Array.from({ length: 11 }, () => "invalid-control"),
+      embeddedNul: "wrong-store",
+      padded: "wrong-store",
+      readOnce: ["admits", 1, 2],
+      mutatedAfterOpen: "admits",
+      otherStorage: "wrong-store",
+      otherStorageFile: false,
+      sameStorage: "opened",
+    });
+    using other = fixtureFiles();
+    expect(await syntheticStoreScope(other)).toEqual({
+      synthetic: "admits",
+      left: "opened",
+      right: "opened",
+      reserved: "wrong-store",
+      bound: "unready",
+    });
+  },
+);
+
+it.skipIf(!hostSupported)(
+  "refuses a real Harness commit that places work until its owner recorded that exact store",
+  async () => {
+    using files = fixtureFiles();
+    const refused = (reason: string) => ({
+      submitted: { error: "PlacementRefusal" },
+      refused: {
+        reason,
+        writes: ["submission:input:placed", "task:pi.generation:pending"],
+        calls: [],
+      },
+    });
+    expect(await readinessAtCommit(files)).toEqual({
+      unready: refused("unready"),
+      otherStore: "ready",
+      wrongStore: refused("wrong-store"),
+      successor: refused("unready"),
+      registered: "ready",
+      placed: {
+        state: {
+          A: { id: 8, status: "done", entry: "A" },
+          scheduling: "running",
+          live: 0,
+          calls: ["A"],
+        },
+      },
     });
   },
 );

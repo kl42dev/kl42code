@@ -33,6 +33,7 @@ import { fileIdentity, reservationReader, sealOf } from "./FactoryControlProof.t
 import type { PhaseEntry } from "./FactoryPhaseIdentity.ts";
 import { isPlacementRefusal, openPlacementControl } from "./PlacementFence.ts";
 import {
+  FIXTURE_STORAGE,
   INSTANCE,
   INTAKE_STORE,
   SERVER_DIR,
@@ -124,6 +125,8 @@ function openGate(
   options: {
     instanceId?: string | undefined;
     storeId?: string;
+    /** The native storage the control is bound to; `establish` records its owner's comparison of the default. */
+    storageId?: string;
     generation?: number;
     lease?: () => "held" | "lost";
     now?: () => number;
@@ -133,9 +136,13 @@ function openGate(
   } = {},
 ) {
   const instanceId = options.instanceId ?? INSTANCE;
-  const binding = bindingOf(files.intake, instanceId, options.generation ?? 0, {
-    check: options.lease ?? (() => "held"),
-  });
+  const binding = bindingOf(
+    files.intake,
+    instanceId,
+    options.generation ?? 0,
+    { check: options.lease ?? (() => "held") },
+    options.storageId,
+  );
   // The owner T3 actually adopted, never an epoch claimed beside it.
   const owner = {
     ...OWNER,
@@ -242,6 +249,13 @@ function t3Writes(intake: string) {
     adopt(epoch: string, instanceId = INSTANCE) {
       settle();
       const { outcome } = t3Sync(intake, "adopt", epoch, instanceId);
+      snapshot = controlRows(intake);
+      return outcome;
+    },
+    /** The current owner records its comparison for native storage `storageId`. */
+    ready(storageId: string, instanceId = INSTANCE) {
+      settle();
+      const { outcome } = t3Sync(intake, "ready", storageId, instanceId);
       snapshot = controlRows(intake);
       return outcome;
     },
@@ -452,6 +466,7 @@ function takeover(files: Files, writes: ReturnType<typeof t3Writes>) {
     ),
   );
   writes.adopt("epoch-2", "takeover");
+  writes.ready(FIXTURE_STORAGE, "takeover");
   const after = bindingOf(files.intake, "takeover");
   const pairs = {
     oldHandle: [before, before],
@@ -764,6 +779,7 @@ export async function entryPoints(files: Files) {
     [
       "lateStop",
       (c) => {
+        writes.ready(FIXTURE_STORAGE, "late");
         c.onRead = () => writes.stop("late-stop", "late");
         return c.via(SUM);
       },
@@ -887,14 +903,26 @@ const results = await Effect.runPromise(Effect.scoped(Effect.gen(function* () {
       const binding = { driver: "piDurable", model: "model-1", capabilities: ["text"], mode: "unattended",
         target: { kind: "instance", providerInstanceId: "provider-1", expectedAccount: name } };
       yield* policy("policy-" + name);
-      const { owner } = yield* intake.adoptOwner(name, { epoch: "epoch-1", expectedOrdinal: 0 });
-      const ready = yield* intake.recordDeliveryReadiness({ instanceId: name, storageId: nativeKey.storeId, owner,
-        limits: { maxReceipts: 1, maxBytes: 1 << 20 }, facts: [] });
-      if (ready.outcome !== "ready") throw new Error("Unready owner: " + ready.outcome);
+      const limits = { maxReceipts: 1, maxBytes: 1 << 20 };
+      // Each owner's comparison names the native storage it compared, the slot's own for the first owner.
+      const record = function* (owner, storageId) {
+        const ready = yield* intake.recordDeliveryReadiness({ instanceId: name, storageId, owner, limits, facts: [] });
+        if (ready.outcome !== "ready") throw new Error("Unready owner: " + ready.outcome);
+      };
+      const { owner: first } = yield* intake.adoptOwner(name, { epoch: "epoch-1", expectedOrdinal: 0 });
+      yield* record(first, nativeKey.storageId);
       const { receipt } = yield* intake.accept({ environmentId: "env-1", sourceNamespace: "scheduler",
         requestId: name, instanceId: name, factoryId: "factory-1", revisionId: "revision-1", targetReservation: "main",
         delivery: "followUp", body: "Synthetic " + name, attachments: [], actor: { kind: "schedule", id: "schedule-1" } });
-      yield* intake.claim(receipt, owner, { maxReceipts: 1, maxBytes: 1 << 20 });
+      yield* intake.claim(receipt, first, limits);
+      let owner = first;
+      let replay;
+      if (step.successor !== undefined) {
+        // A successor inherits the unsettled claim and records its own comparison of a storage, or none.
+        ({ owner } = yield* intake.adoptOwner(name, { epoch: "epoch-2", expectedOrdinal: 1 }));
+        if (step.successor !== null) yield* record(owner, step.successor);
+        ({ outcome: replay } = yield* intake.claim(receipt, owner, limits));
+      }
       const { receiptId } = receipt;
       const { attemptId } = yield* ledger.identify({ receiptId, nativeKey, binding });
       const row = () => db.prepare("SELECT * FROM factory_accounting_attempt WHERE attempt_id = ?").get(attemptId);
@@ -908,7 +936,7 @@ const results = await Effect.runPromise(Effect.scoped(Effect.gen(function* () {
           capabilities: ["text"], grant: { ref: "grant-" + name, expiresAt: 10000 }, checkedAt: 1000,
           mode: { value: "unattended", coverage: "fixed-route" }, quota: { status: "unknown", resetAt: null }, payer,
           generation: 0, ...session } });
-      out.push({ outcome, attemptId, receiptId, seal: row().assignment_digest, receipt, owner });
+      out.push({ outcome, attemptId, receiptId, seal: row().assignment_digest, receipt, owner, replay });
     }
   }
   return out;
@@ -918,6 +946,7 @@ process.stdout.write(JSON.stringify(results));
 `;
 type Reserved = {
   outcome: string;
+  replay?: string;
   attemptId: string;
   receiptId: string;
   seal: string;
@@ -1020,7 +1049,28 @@ const RESERVED_MODES = [
   "other-receipt",
   "other-instance",
   "other-epoch",
+  "inherited-unready",
+  "inherited",
+  "registered-elsewhere",
+  "slot-elsewhere",
+  "control-elsewhere",
+  "control-and-slot-elsewhere",
 ] as const;
+
+/** A successor owner's record, the reserved slot's storage and the gate control's storage, where not `storage-1`. */
+const INHERITED: Partial<
+  Record<
+    (typeof RESERVED_MODES)[number],
+    { successor: string | null; slot?: string; control?: string }
+  >
+> = {
+  "inherited-unready": { successor: null },
+  inherited: { successor: "storage-1" },
+  "registered-elsewhere": { successor: "storage-2" },
+  "slot-elsewhere": { successor: "storage-1", slot: "storage-2" },
+  "control-elsewhere": { successor: "storage-1", control: "storage-2" },
+  "control-and-slot-elsewhere": { successor: "storage-1", slot: "storage-2", control: "storage-2" },
+};
 
 /**
  * Each entry point on T3's real intake, claim, assignment and reservation: every attempt has its own instance, payer,
@@ -1046,9 +1096,10 @@ export async function reservedEntryPoints(files: Files) {
     cases.map(({ name, mode, slot: [entry, conversationId, taskId, attempt] }) => ({
       op: "setup",
       name,
+      successor: INHERITED[mode]?.successor,
       nativeKey: {
         storeId: `store-${name}`,
-        storageId: "storage-1",
+        storageId: INHERITED[mode]?.slot ?? "storage-1",
         entry,
         conversationId,
         taskId: mode === "wrong-target" ? taskId + 1 : taskId,
@@ -1062,11 +1113,14 @@ export async function reservedEntryPoints(files: Files) {
     gateWrites: 0,
     stagedSeals: [] as boolean[],
     whileStaged: [] as string[],
+    inheritedReplays: {} as Record<string, string | undefined>,
   };
   for (const [index, { op, mode, name, slot }] of cases.entries()) {
     const t3 = reserved[index]!;
     let time = 1_000;
     const storeId = `store-${name}`;
+    const slotStorage = INHERITED[mode]?.slot ?? "storage-1";
+    if (INHERITED[mode] !== undefined) seen.inheritedReplays[name] = t3.replay;
     const deliver = (change: object) =>
       ledger(files.intake, [
         { op: "deliver", name, ...t3, storageId: "storage-1", conversationId: slot[1], ...change },
@@ -1091,7 +1145,7 @@ export async function reservedEntryPoints(files: Files) {
       attemptId: unassigned ? `${name}-unassigned` : t3.attemptId,
       receiptId: mode === "other-receipt" ? "receipt-other" : t3.receiptId,
       kind: mode === "tool" ? "tool" : "model",
-      target: targetOf(storeId, "storage-1", slot),
+      target: targetOf(storeId, slotStorage, slot),
     };
     // Synthetic worker evidence, independent of the gate's owner: no T3 record authenticates a worker yet.
     const workers = new Map(
@@ -1143,6 +1197,7 @@ export async function reservedEntryPoints(files: Files) {
     using opened = openGate(files, {
       instanceId,
       storeId,
+      storageId: INHERITED[mode]?.control ?? "storage-1",
       now: () => time,
       worker: (attemptId) => workers.get(attemptId),
       grant: advisory,
@@ -1166,8 +1221,8 @@ export async function reservedEntryPoints(files: Files) {
         },
       }),
     });
-    const facade = phased(opened, runtime, "storage-1", transport);
-    facade.table.set(targetOf(storeId, "storage-1", slot), sent);
+    const facade = phased(opened, runtime, slotStorage, transport);
+    facade.table.set(targetOf(storeId, slotStorage, slot), sent);
     const task = {
       id: slot[2],
       kind: "pi.compaction",

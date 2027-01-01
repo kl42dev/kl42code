@@ -22,6 +22,7 @@ import {
   fileVersion,
   holdOf,
   isCount,
+  isStorageId,
   isText,
   nativeDigestOf,
   nativeRequestKeyOf,
@@ -37,6 +38,7 @@ import {
   requireIdentity,
   requireOpenedFile,
   requireSqlText,
+  readinessOf as storedReadinessOf,
   reservationDigestOf,
   ResumeAuthority,
   type Row,
@@ -778,20 +780,8 @@ export const open = Effect.fn("FactoryIntakeStore.open")(function* (dbPath: stri
     return result.receipt;
   };
 
-  // SQLite length(trim(storage_id)) stops at the first NUL. Keep embedded NULs distinct.
-  const isStorageId = (id: unknown): id is string => isText(id) && !id.trimStart().startsWith("\0");
-
-  /** The store the owner's recorded comparison covered, or `undefined` before it is recorded. */
-  const readinessOf = (instanceId: string, ordinal: number) => {
-    const row = db
-      .prepare(
-        "SELECT storage_id FROM factory_intake_readiness WHERE instance_id = ? AND owner_ordinal = ?",
-      )
-      .get(instanceId, ordinal);
-    if (row === undefined) return undefined;
-    if (!isStorageId(row.storage_id)) throw new Error("Inconsistent Factory readiness");
-    return row.storage_id;
-  };
+  const readinessOf = (instanceId: string, ordinal: number) =>
+    storedReadinessOf(db, instanceId, ordinal);
 
   /** The exact saved receipt, its proven control and claim, and whether `proof` is its owner now. */
   const custody = (input: FactoryIntakeReceipt, proof: FactoryOwnerProof) => {

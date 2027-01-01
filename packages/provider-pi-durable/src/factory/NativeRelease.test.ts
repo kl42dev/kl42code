@@ -60,6 +60,7 @@ it.skipIf(!hostSupported)(
         bounded: true,
       },
       settled: { ...settled, scheduling: "running", calls: [] },
+      beforeRecord: { release: refused("unready"), calls: [], registered: "ready" },
       refused: {
         agent: refused("actor"),
         owner: refused("wrong-owner"),

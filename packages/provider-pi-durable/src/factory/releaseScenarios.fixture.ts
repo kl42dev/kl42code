@@ -12,14 +12,17 @@ import {
   releaseQueued,
 } from "./NativeRelease.ts";
 import {
+  isPlacementRefusal,
   openFencedHarness,
   openFencedSqliteStorage,
   openPlacementControl,
+  syntheticStorages,
 } from "./PlacementFence.ts";
 import {
   bindingOf,
   controlRows,
   fifo,
+  FIXTURE_STORAGE,
   fixtureFiles,
   INSTANCE,
   startWorker,
@@ -122,6 +125,12 @@ export async function backgroundRecovery(files: Files) {
   const settled = await second.call("state", { requests: { c1: requests } });
   const stopped = await receipt(second, "B");
   const own = { epoch: "epoch-2" };
+  // The successor recovered passively with no record; nothing it kept moves until T3 holds its comparison.
+  const beforeRecord = {
+    release: await release(second, permit(run, own)),
+    calls: (await trace(second)).calls,
+    registered: (await t3(files.intake, "ready", FIXTURE_STORAGE)).outcome,
+  };
   const refused = {
     agent: await release(
       second,
@@ -213,6 +222,7 @@ export async function backgroundRecovery(files: Files) {
     accounted: recovered.tasks.toSorted((a, b) => a.kind.localeCompare(b.kind)),
     interrupted,
     settled,
+    beforeRecord,
     refused,
     malformed,
     callsBeforeRelease: beforeRelease.calls,
@@ -1194,7 +1204,11 @@ export async function releasedStop(files: Files, name: keyof typeof RELEASE_CASE
   };
   if (stopped && kind.resume !== false) await cycle("held");
   if (kind.again) await cycle("again");
-  if (kind.adopt) await t3(files.intake, "adopt", "epoch-next");
+  // The new owner places only after it recorded its comparison for this storage.
+  if (kind.adopt) {
+    await t3(files.intake, "adopt", "epoch-next");
+    await t3(files.intake, "ready", FIXTURE_STORAGE);
+  }
   const owner = kind.adopt ? "epoch-next" : "epoch-1";
 
   await using worker = await startWorker(files);
@@ -1315,6 +1329,7 @@ export async function releasedStop(files: Files, name: keyof typeof RELEASE_CASE
       generation = 2;
       await cycle("late", false);
     }
+    if (kind.late === "adopt") await t3(files.intake, "ready", FIXTURE_STORAGE);
     await using reopened = await startWorker(files);
     await open(reopened, { conversations, generation });
     const again = await recover(reopened);
@@ -1600,10 +1615,12 @@ export const SCOPED_CASES = {
 export async function scopedStores(files: Files, name: keyof typeof SCOPED_CASES) {
   const kind: ScopedCase = SCOPED_CASES[name];
   const failed = kind.mode === "failure";
+  // Two stores under one owner, which one recorded comparison cannot cover: a synthetic-only fixture boundary.
   const store = (storageId: string) => ({
     ...files,
     session: NodePath.join(files.dir, `${storageId}.sqlite`),
     storageId,
+    synthetic: true as const,
   });
   const left = store("left");
   const right = store("right");
@@ -1639,7 +1656,10 @@ export async function scopedStores(files: Files, name: keyof typeof SCOPED_CASES
   const openStore = async (into: typeof left, storageId = into.storageId, intake = into.intake) => {
     const instanceId = instanceOf(into);
     const bound = intake === files.intake && instanceId === INSTANCE ? generation : 0;
-    const control = openPlacementControl(bindingOf(intake, instanceId, bound));
+    const control = openPlacementControl({
+      ...bindingOf(intake, instanceId, bound),
+      storageId: syntheticStorages,
+    });
     const requests: string[][] = [];
     const runtime = await offlineRuntime(
       Array.from({ length: 4 }, () => ({ messages }: { messages: ReadonlyArray<Said> }) => {
@@ -1852,4 +1872,53 @@ export async function scopedStores(files: Files, name: keyof typeof SCOPED_CASES
       state: await elsewhere.state(),
     },
   };
+}
+
+/**
+ * The explicit symbol old two-store isolation fixtures bind instead of one storage: it places for an owner with no
+ * record on any store it opens, and never proves a reserved native storage. A missing storage never means this.
+ */
+export async function syntheticStoreScope(files: Files) {
+  await t3(files.intake, "accept", "unready");
+  await t3(files.intake, "adopt", "epoch-1");
+  const { context } = await offlineRuntime([]);
+  const synthetic = openPlacementControl({
+    ...bindingOf(files.intake),
+    storageId: syntheticStorages,
+  });
+  const unready = openPlacementControl(bindingOf(files.intake));
+  try {
+    const opens = async (storageId: string) => {
+      const storage = await openFencedSqliteStorage(
+        NodePath.join(files.dir, `${storageId}.sqlite`),
+        synthetic,
+        storageId,
+      );
+      await storage.close(context);
+      return "opened";
+    };
+    let reserved = "passed";
+    try {
+      synthetic.admitReserved(
+        "attempt-1",
+        () => 1,
+        () => {
+          throw new Error("A synthetic control never proves a reserved native storage");
+        },
+      );
+    } catch (error) {
+      if (!isPlacementRefusal(error)) throw error;
+      reserved = error.reason;
+    }
+    return {
+      synthetic: synthetic.check() ?? "admits",
+      left: await opens("left"),
+      right: await opens("right"),
+      reserved,
+      bound: unready.check(),
+    };
+  } finally {
+    synthetic.close();
+    unready.close();
+  }
 }

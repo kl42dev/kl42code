@@ -195,6 +195,14 @@ it.skipIf(!hostSupported)(
       "other-receipt": early("wrong-attempt"),
       "other-instance": early("wrong-instance"),
       "other-epoch": early("stale-epoch"),
+      // A successor holding the first owner's claim, whose advisory proof passes before the locked verdict.
+      "inherited-unready": late("unready", "proven"),
+      inherited: started,
+      "registered-elsewhere": late("wrong-store", "proven"),
+      // The locked proof names another storage than the control's, though that control is ready.
+      "slot-elsewhere": late("wrong-store", "proven"),
+      "control-elsewhere": late("wrong-store", "proven"),
+      "control-and-slot-elsewhere": late("wrong-store", "proven"),
     };
     expect(await reservedEntryPoints(files)).toEqual({
       results: Object.fromEntries(
@@ -206,8 +214,21 @@ it.skipIf(!hostSupported)(
       grantReads: 2,
       gateWrites: 0,
       // Staged with T3's exact seal while T3's control was free.
-      stagedSeals: Array(30).fill(true),
-      whileStaged: Array(30).fill("free"),
+      stagedSeals: Array(42).fill(true),
+      whileStaged: Array(42).fill("free"),
+      // T3 replays the inherited claim only to a successor that recorded its comparison.
+      inheritedReplays: Object.fromEntries(
+        ["stream", "complete"].flatMap((op) => [
+          [`${op}-inherited-unready`, "unready"],
+          ...[
+            "inherited",
+            "registered-elsewhere",
+            "slot-elsewhere",
+            "control-elsewhere",
+            "control-and-slot-elsewhere",
+          ].map((mode) => [`${op}-${mode}`, "replayed"]),
+        ]),
+      ),
     });
   },
 );
