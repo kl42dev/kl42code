@@ -1,5 +1,8 @@
+import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
+import * as NodeServices from "@effect/platform-node/NodeServices";
 import { describe, expect, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
+import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as SourceControlRateLimit from "@t3tools/source-control-core/server/SourceControlRateLimit";
@@ -21,8 +24,12 @@ import {
 } from "@t3tools/source-control-core/server/IssueTracker";
 import { IssueTrackerAccount } from "@t3tools/source-control-core/server/IssueTrackerHost";
 
+import * as ServerSecretStore from "../auth/ServerSecretStore.ts";
+import * as ServerConfig from "../config.ts";
 import { PersistenceSqlError } from "../persistence/Errors.ts";
 import * as IssueTrackerBindings from "../persistence/IssueTrackerBindings.ts";
+import * as SqlitePersistence from "../persistence/Sqlite.ts";
+import * as ManagedPolicy from "../policy/ManagedPolicy.ts";
 import { normalizeGitRemoteUrl } from "@t3tools/shared/git";
 
 import * as ProjectService from "../project/ProjectService.ts";
@@ -164,6 +171,7 @@ function makeService(input: {
   readonly bindings?: Record<string, IssueTrackerProjectBinding>;
   readonly readBindings?: IssueTrackerBindings.IssueTrackerBindingsRepository["Service"]["list"];
   readonly mainTrackers?: Record<string, DefaultIssueTracker>;
+  readonly settings?: Layer.Layer<ServerSettings.ServerSettingsService>;
 }) {
   return IssueService.IssueService.pipe(
     Effect.provide(
@@ -186,14 +194,15 @@ function makeService(input: {
               IssueTrackerRegistry.IssueTrackerRegistry,
               IssueTrackerRegistry.fromTrackers(input.trackers),
             ),
-            ServerSettings.layerTest({
-              projectSettingsOverrides: Object.fromEntries(
-                Object.entries(input.mainTrackers ?? {}).map(([id, defaultIssueTracker]) => [
-                  id,
-                  { defaultIssueTracker },
-                ]),
-              ),
-            }),
+            input.settings ??
+              ServerSettings.layerTest({
+                projectSettingsOverrides: Object.fromEntries(
+                  Object.entries(input.mainTrackers ?? {}).map(([id, defaultIssueTracker]) => [
+                    id,
+                    { defaultIssueTracker },
+                  ]),
+                ),
+              }),
             Layer.mock(ProjectService.ProjectService)({
               listShells: () => Effect.succeed(input.projects),
               getShell: (projectId) =>
@@ -993,16 +1002,17 @@ describe("IssueService with a standalone tracker", () => {
     readonly [
       main: DefaultIssueTracker | undefined,
       bound: boolean,
-      filed: IssueTrackerKind,
-      chosen: true | undefined,
+      filed: IssueTrackerKind | null,
+      chosen?: true,
     ]
   >([
-    [undefined, true, LINEAR, undefined],
+    [undefined, true, LINEAR],
+    [undefined, false, GITHUB],
     [LINEAR, true, LINEAR, true],
     ["git-host", true, GITHUB, true],
-    // A choice the project no longer has falls back to the order without one.
-    [LINEAR, false, GITHUB, undefined],
-    [IssueTrackerKind.make("jira"), true, LINEAR, undefined],
+    // Another tracker may be public, so a choice the project no longer has is refused.
+    [LINEAR, false, null],
+    [IssueTrackerKind.make("jira"), true, null],
   ])("files in the main tracker %s (Linear bound: %s), and keys pick their own", (row) =>
     Effect.gen(function* () {
       const [main, bound, filed, chosen] = row;
@@ -1014,8 +1024,16 @@ describe("IssueService with a standalone tracker", () => {
         ...(main === undefined ? {} : { mainTrackers: { [web]: main } }),
       });
 
-      const scope = yield* service.projectScope(web);
-      expect([scope.tracker, scope.chosen]).toEqual([filed, chosen]);
+      if (filed === null) {
+        const refused = yield* Effect.flip(service.projectScope(web));
+        expect(refused.message).toContain(main === LINEAR ? "Linear" : "jira");
+        expect(yield* service.projectScope(web, { scope: "acme/web" })).toMatchObject({
+          tracker: GITHUB,
+        });
+      } else {
+        const scope = yield* service.projectScope(web);
+        expect([scope.tracker, scope.chosen]).toEqual([filed, chosen]);
+      }
       for (const key of ["42", "#42"]) {
         expect(yield* service.projectScope(web, { key })).toMatchObject({ tracker: GITHUB });
       }
@@ -1025,6 +1043,44 @@ describe("IssueService with a standalone tracker", () => {
         }
       }
     }),
+  );
+
+  it.effect("files nowhere by default while settings.json cannot be read completely", () =>
+    Effect.gen(function* () {
+      const config = yield* ServerConfig.ServerConfig;
+      const fs = yield* FileSystem.FileSystem;
+      const web = "web" as ProjectId;
+      yield* fs.writeFileString(
+        config.settingsPath,
+        `{"usageHistoryRetentionDays":0,"projectSettingsOverrides":{"web":{"defaultIssueTracker":"git-host"}}}`,
+      );
+      const service = yield* makeService({
+        projects: [project({ id: "web", repository: "acme/web" })],
+        trackers: [fakeTracker(), fakeStandaloneTracker()],
+        bindings: { [web]: { tracker: LINEAR, scope: "ENG" } },
+        settings: Layer.succeed(
+          ServerSettings.ServerSettingsService,
+          yield* ServerSettings.ServerSettingsService,
+        ),
+      });
+      expect(yield* Effect.flip(service.projectScope(web))).toMatchObject({
+        _tag: "IssueOperationError",
+        operation: "scope",
+      });
+      expect(yield* service.projectScope(web, { key: "42" })).toMatchObject({ tracker: GITHUB });
+    }).pipe(
+      Effect.provide(
+        ServerSettings.layer.pipe(
+          Layer.provide(ServerSecretStore.layer),
+          Layer.provide(ManagedPolicy.layerTest()),
+          Layer.provide(SqlitePersistence.layerMemory),
+          Layer.provideMerge(
+            ServerConfig.layerTest(process.cwd(), { prefix: "t3code-issue-settings-test-" }),
+          ),
+          Layer.provideMerge(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
+        ),
+      ),
+    ),
   );
 
   it.effect("reads another team's key from a project bound to a named account", () =>

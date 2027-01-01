@@ -9,7 +9,9 @@ import {
   type IssueTrackerConnectionList,
   type IssueTrackerProjectBinding,
   type ProjectId,
+  type ServerConfig,
 } from "@t3tools/contracts";
+import { resolveProjectSettings } from "@t3tools/shared/projectSettings";
 import * as Effect from "effect/Effect";
 import { AsyncResult, Atom } from "effect/reactivity";
 import { mFallback, msg } from "gt-i18n";
@@ -116,25 +118,88 @@ function issueTrackerBindingIsFor(
 }
 
 /**
- * What a project can choose its main tracker from: the standalone tracker it is bound to, which
- * leads without a choice, and its git host. Empty when it has only one of them.
+ * What the "Main issue tracker" row offers the shown checkouts, and the sentence under it. Null
+ * hides the row: an older server, or a single tracker and no stored choice. Without options the
+ * checkouts differ and the person has to pick one. `unavailable` names a stored choice that a
+ * project no longer has; the server refuses to file there or anywhere else until it changes.
  */
-export function mainIssueTrackerOptions(
+export function mainIssueTrackerChoice(
   checkouts: ReadonlyArray<Pick<EnvironmentProject, "id" | "environmentId" | "repositoryIdentity">>,
+  configs: ReadonlyMap<EnvironmentId, Pick<ServerConfig, "environment" | "settings">>,
   lists: ReadonlyMap<EnvironmentId, IssueTrackerConnectionList>,
-): ReadonlyArray<{ readonly value: DefaultIssueTracker; readonly label: string }> {
-  const options = new Map<DefaultIssueTracker, string>();
-  for (const checkout of checkouts) {
-    const list = lists.get(checkout.environmentId);
-    const bound = issueTrackerBindings(list)[checkout.id]?.tracker;
-    const kind = sourceControlClients.issueBindings(checkout.repositoryIdentity)[0]?.tracker;
+  resolve: MFunctionType = mFallback,
+): {
+  readonly options: ReadonlyArray<{
+    readonly value: DefaultIssueTracker;
+    readonly label: string;
+  }> | null;
+  readonly unavailable: string | null;
+  readonly description: string;
+} | null {
+  const rows = checkouts.map(({ id, environmentId, repositoryIdentity }) => {
+    const config = configs.get(environmentId);
+    const list = lists.get(environmentId);
+    const trackers = new Map<DefaultIssueTracker, string>();
+    const nameOf = (tracker: DefaultIssueTracker) =>
+      tracker === "git-host"
+        ? resolve(msg("Git host"))
+        : (list?.trackers.find((entry) => entry.tracker === tracker)?.displayName ?? tracker);
+    const bound = issueTrackerBindings(list)[id]?.tracker;
+    if (bound !== undefined) trackers.set(bound, nameOf(bound));
+    const kind = sourceControlClients.issueBindings(repositoryIdentity)[0]?.tracker;
     const host = kind === undefined ? undefined : sourceControlClients.find(kind);
-    if (bound === undefined || host?.parseIssueUrl === undefined) continue;
-    const standalone = list?.trackers.find((entry) => entry.tracker === bound);
-    options.set(bound, standalone?.displayName ?? bound);
-    options.set("git-host", host.label);
-  }
-  return [...options].map(([value, label]) => ({ value, label }));
+    if (host?.parseIssueUrl !== undefined) trackers.set("git-host", host.label);
+    const chosen =
+      config && resolveProjectSettings(config.settings, id).settings.defaultIssueTracker;
+    return {
+      supported: config?.environment.capabilities.defaultIssueTracker === true,
+      loaded: list !== undefined,
+      trackers,
+      unavailable: chosen && !trackers.has(chosen) ? nameOf(chosen) : null,
+    };
+  });
+  const supported = rows.filter((row) => row.supported);
+  if (
+    supported.some((row) => !row.loaded) ||
+    !supported.some((row) => row.trackers.size > 1 || row.unavailable !== null)
+  )
+    return null;
+  const offered = supported[0]!.trackers;
+  const alike = rows.every(
+    ({ supported, trackers }) =>
+      supported &&
+      trackers.size === offered.size &&
+      [...trackers.keys()].every((tracker) => offered.has(tracker)),
+  );
+  if (!alike)
+    return {
+      options: null,
+      unavailable: null,
+      description: resolve(
+        msg(
+          "Not every checkout of this project has the same trackers. Narrow the selection above to one checkout to choose.",
+        ),
+      ),
+    };
+  const options = [...offered].map(([value, label]) => ({ value, label }));
+  const unavailable = rows.find((row) => row.unavailable !== null)?.unavailable ?? null;
+  return {
+    options,
+    unavailable: unavailable && resolve(msg("{tracker} (unavailable)", { tracker: unavailable })),
+    description: unavailable
+      ? resolve(
+          msg(
+            "{tracker} is no longer available for this project, so agents do not file or list issues by default. Connect it again, or choose something else here.",
+            { tracker: unavailable },
+          ),
+        )
+      : resolve(
+          msg(
+            "Where agents file and list this project's issues. When not set, they file in {tracker} and list every tracker.",
+            { tracker: options[0]!.label },
+          ),
+        ),
+  };
 }
 
 export function issueTrackerDisconnectMessage(
@@ -263,6 +328,18 @@ export function issueTrackerScopeOptions(
     ...tracker.scopes,
     ...bound.filter((key) => !offered.has(key)).map((key) => ({ key, name: key })),
   ].map((scope) => ({ ...scope, addable: !full || bound.includes(scope.key) }));
+}
+
+/** The connected accounts, of every tracker, that have teams to pick for a project. */
+export function usableIssueTrackers(
+  list: IssueTrackerConnectionList | null | undefined,
+): ReadonlyArray<IssueTrackerConnection> {
+  return [...(list?.trackers ?? []), ...(list?.accounts ?? [])].filter(
+    (tracker) =>
+      tracker.connected &&
+      tracker.account !== null &&
+      hasIssueTrackerTeams(tracker, issueTrackerBindings(list)),
+  );
 }
 
 export function hasIssueTrackerTeams(

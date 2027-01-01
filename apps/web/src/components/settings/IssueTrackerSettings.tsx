@@ -9,7 +9,8 @@ import {
   issueTrackerDisconnectMessage,
   issueTrackerScopeOptions,
   issueTrackerSummary,
-  mainIssueTrackerOptions,
+  mainIssueTrackerChoice,
+  usableIssueTrackers,
 } from "@t3tools/client-runtime/state/issue-trackers";
 import { squashAtomCommandFailure } from "@t3tools/client-runtime/state/runtime";
 import { T, useGT, useMessages } from "gt-react";
@@ -121,9 +122,6 @@ export function IssueTrackerSettings({ environmentId }: { readonly environmentId
   );
 }
 
-const connectionUsable = (tracker: IssueTrackerConnection) =>
-  tracker.connected && tracker.account !== null;
-
 const NO_MAIN_TRACKER = "";
 
 /**
@@ -136,29 +134,17 @@ export function ProjectIssueTrackerSettings({
   readonly members: ReadonlyArray<SidebarProjectGroupMember>;
 }) {
   const gt = useGT();
-  const serverConfigs = useServerConfigs();
   const lists = useAtomValue(
     issueTrackerEnvironment.connectionLists(members.map((member) => member.environmentId)),
   );
-  const options = mainIssueTrackerOptions(
-    members.filter(
-      (member) =>
-        serverConfigs.get(member.environmentId)?.environment.capabilities.defaultIssueTracker ===
-        true,
-    ),
-    lists,
+  const choice = mainIssueTrackerChoice(members, useServerConfigs(), lists, useMessages());
+  const teams = members.filter(
+    (member) => usableIssueTrackers(lists.get(member.environmentId)).length > 0,
   );
-  const teams = members.filter((member) => {
-    const list = lists.get(member.environmentId);
-    return [...(list?.trackers ?? []), ...(list?.accounts ?? [])].some(
-      (tracker) =>
-        connectionUsable(tracker) && hasIssueTrackerTeams(tracker, issueTrackerBindings(list)),
-    );
-  });
-  if (options.length === 0 && teams.length === 0) return null;
+  if (choice === null && teams.length === 0) return null;
   return (
     <SettingsSection id="project-issue-trackers" title={gt("Issue trackers")}>
-      {options.length > 0 ? <MainIssueTrackerRow options={options} /> : null}
+      {choice === null ? null : <MainIssueTrackerRow choice={choice} />}
       {teams.map((member) => (
         <CheckoutTrackerBindings
           key={member.physicalProjectKey}
@@ -171,51 +157,50 @@ export function ProjectIssueTrackerSettings({
 }
 
 function MainIssueTrackerRow({
-  options,
+  choice: { options, unavailable, description },
 }: {
-  readonly options: ReturnType<typeof mainIssueTrackerOptions>;
+  readonly choice: NonNullable<ReturnType<typeof mainIssueTrackerChoice>>;
 }) {
   const gt = useGT();
   const searchableSetting = useSearchableSetting();
   const value = useScopedSettings((settings) => settings.defaultIssueTracker);
   const mixed = useScopedSettingsMixed(["defaultIssueTracker"]);
   const updateSettings = useUpdateScopedSettings();
-  const selected = options.find((option) => option.value === value);
+  const label = options?.find((option) => option.value === value)?.label ?? (value && unavailable);
   return (
     <SettingsRow
       serverScoped
       settingKeys={["defaultIssueTracker"]}
       mixed={mixed}
       {...searchableSetting("main-issue-tracker")}
-      description={gt(
-        "Where agents file and list this project's issues. When not set, they file in {tracker} and list every tracker.",
-        { tracker: options[0]?.label ?? "" },
-      )}
+      description={description}
       control={
-        <Select
-          value={mixed ? null : (selected?.value ?? NO_MAIN_TRACKER)}
-          onValueChange={(next) =>
-            updateSettings({
-              defaultIssueTracker: options.find((option) => option.value === next)?.value ?? null,
-            })
-          }
-        >
-          <SelectTrigger size="sm" aria-label={gt("Main issue tracker")}>
-            <SelectValue>
-              {mixed
-                ? gt("Mixed", { $context: "values differ across targets" })
-                : (selected?.label ?? gt("Not set"))}
-            </SelectValue>
-          </SelectTrigger>
-          <SelectPopup align="end" alignItemWithTrigger={false}>
-            <SelectItem value={NO_MAIN_TRACKER}>{gt("Not set")}</SelectItem>
-            {options.map((option) => (
-              <SelectItem key={option.value} value={option.value}>
-                {option.label}
-              </SelectItem>
-            ))}
-          </SelectPopup>
-        </Select>
+        options === null ? null : (
+          <Select
+            value={mixed ? null : (value ?? NO_MAIN_TRACKER)}
+            onValueChange={(next) =>
+              updateSettings({
+                defaultIssueTracker: options.find((option) => option.value === next)?.value ?? null,
+              })
+            }
+          >
+            <SelectTrigger size="sm" aria-label={gt("Main issue tracker")}>
+              <SelectValue>
+                {mixed
+                  ? gt("Mixed", { $context: "values differ across targets" })
+                  : (label ?? gt("Not set"))}
+              </SelectValue>
+            </SelectTrigger>
+            <SelectPopup align="end" alignItemWithTrigger={false}>
+              <SelectItem value={NO_MAIN_TRACKER}>{gt("Not set")}</SelectItem>
+              {options.map((option) => (
+                <SelectItem key={option.value} value={option.value}>
+                  {option.label}
+                </SelectItem>
+              ))}
+            </SelectPopup>
+          </Select>
+        )
       }
     />
   );
@@ -234,7 +219,7 @@ function CheckoutTrackerBindings({
   );
   const canEdit = useAtomValue(issueTrackerEnvironment.bindProject.permissionAtom(environmentId));
   const connections = [...(query.data?.trackers ?? []), ...(query.data?.accounts ?? [])];
-  return connections.filter(connectionUsable).map((tracker) => (
+  return usableIssueTrackers(query.data).map((tracker) => (
     <ProjectBindings
       key={`${tracker.tracker}-${tracker.accountId ?? ""}`}
       environmentId={environmentId}
@@ -319,7 +304,7 @@ function TrackerRow({
   };
 
   const inputId = `issue-tracker-${tracker.tracker}-${tracker.accountId ?? ""}-${environmentId}`;
-  const usable = connectionUsable(tracker);
+  const usable = tracker.connected && tracker.account !== null;
   const summary = issueTrackerSummary(tracker, bindings, messages);
 
   return (
@@ -507,7 +492,7 @@ function ProjectBindings({
         <SettingsRow
           title={gt("Projects")}
           description={gt(
-            "Pick one or more {tracker} {scope}s for each project. Their issues list beside the repository's own, and agents file new issues in the first one unless asked for another.",
+            "Pick one or more {tracker} {scope}s for each project. Their issues list beside the repository's own. When agents file in {tracker}, they use the first one unless asked for another.",
             { tracker: tracker.displayName, scope: tracker.scopeNoun },
           )}
         />

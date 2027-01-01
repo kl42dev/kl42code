@@ -89,7 +89,7 @@ const make = Effect.gen(function* () {
   /** Where a key-only reference is read: the named project's tracker, or the caller's thread's. */
   const requireProjectScope = Effect.fn("IssuesToolkit.requireProjectScope")(function* (
     requested: ProjectId | undefined,
-    select?: { readonly key?: string | undefined; readonly scope?: string | undefined },
+    select?: Parameters<typeof issues.projectScope>[1],
   ) {
     // A named project skips the caller's thread, so the capability is checked here too.
     yield* McpInvocationContext.requireMcpCapability("issues");
@@ -158,9 +158,11 @@ const make = Effect.gen(function* () {
   return {
     list_issues: McpToolAccess.reads((input) =>
       Effect.gen(function* () {
-        const { projectId, host, chosen } = yield* requireProjectScope(input.projectId);
+        const { projectId, host, chosen } = yield* requireProjectScope(input.projectId, {
+          allTrackers: input.allTrackers,
+        });
         // Cursors name the scopes they continue, whichever trackers the first page read.
-        const mainOnly = chosen && input.allTrackers !== true && input.cursors === undefined;
+        const mainOnly = chosen && input.cursors === undefined;
         const result = yield* issues.list({
           projectId,
           ...(mainOnly ? { host } : {}),

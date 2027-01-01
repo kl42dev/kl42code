@@ -4,6 +4,7 @@ import {
   ProjectId,
   ProviderInstanceId,
   ThreadId,
+  type DefaultIssueTracker,
   type IssueDetail,
   type OrchestrationProjectShell,
   type ThreadIssueLink,
@@ -362,10 +363,17 @@ describe("issue toolkit handlers", () => {
     }),
   );
 
-  it.effect.each<readonly ["git-host" | undefined, ReadonlyArray<string>]>([
-    [undefined, ["github", "linear"]],
-    ["git-host", ["github"]],
-  ])("lists the trackers a project's main one (%s) leaves", ([main, listed]) =>
+  it.effect.each<
+    readonly [
+      main: DefaultIssueTracker | undefined,
+      bound: boolean,
+      listed: ReadonlyArray<string> | null,
+    ]
+  >([
+    [undefined, true, ["github", "linear"]],
+    ["git-host", true, ["github"]],
+    [IssueTrackerKind.make("linear"), false, null],
+  ])("sends only to the main tracker %s (Linear bound: %s)", ([main, bound, listed]) =>
     Effect.gen(function* () {
       const linearKind = IssueTrackerKind.make("linear");
       const reads = yield* Ref.make<ReadonlyArray<string>>([]);
@@ -379,6 +387,10 @@ describe("issue toolkit handlers", () => {
           ),
         getComments: () => Effect.succeed({ comments: [], nextCursor: null }),
         getIssue: ({ key }) => Effect.succeed({ ...detail, reactions: [], viewer: "user", key }),
+        create: () =>
+          Ref.update(reads, (kinds) => [...kinds, kind]).pipe(
+            Effect.as({ key: "1", url: detail.url, displayKey: "#1" }),
+          ),
       });
       const linear: StandaloneIssueTrackerApi = {
         ...api(linearKind),
@@ -402,7 +414,9 @@ describe("issue toolkit handlers", () => {
             }).pipe(Layer.orDie),
             Layer.mock(RepositoryIdentityResolver.RepositoryIdentityResolver)({}),
             Layer.mock(IssueTrackerBindings.IssueTrackerBindingsRepository)({
-              list: Effect.succeed(new Map([[PROJECT_ID, { tracker: linearKind, scope: "ENG" }]])),
+              list: Effect.succeed(
+                new Map(bound ? [[PROJECT_ID, { tracker: linearKind, scope: "ENG" }]] : []),
+              ),
             }),
             Layer.succeed(
               IssueTrackerRegistry.IssueTrackerRegistry,
@@ -419,6 +433,21 @@ describe("issue toolkit handlers", () => {
           Effect.map((kinds) => kinds.toSorted()),
         );
 
+      if (listed === null) {
+        // The title, the body and the search text stay here, as the other tracker may be public.
+        const refused = { _tag: "IssueOperationError", operation: "scope" };
+        const draft = { title: "Private title", body: "Private body" };
+        expect(yield* Effect.flip(call("create_issue", draft))).toMatchObject(refused);
+        expect(yield* Effect.flip(call("list_issues", { query: "private" }))).toMatchObject(
+          refused,
+        );
+        expect(yield* Ref.get(reads)).toEqual([]);
+        expect(yield* readBy({ allTrackers: true })).toEqual(["github"]);
+        expect(yield* call("create_issue", { ...draft, scope: "T3Tools/T3Code" })).toMatchObject({
+          tracker: GITHUB,
+        });
+        return;
+      }
       expect(yield* readBy({})).toEqual(listed);
       const all = yield* call("list_issues", { allTrackers: true });
       expect(yield* readBy({ allTrackers: true })).toEqual(["github", "linear"]);

@@ -488,7 +488,8 @@ Each account shows its workspace and user. Keys stay on the environment's server
 
 Pick one or more teams for a project under the account you want to use. Each project uses
 one account at a time. Picking teams under a different account replaces the previous selection.
-Agents file issues in the first team you picked unless you name another selected team.
+When agents file in Linear, they use the first team you picked unless you name another
+selected team.
 Each team's issues appear in the Linear group, sorted by last update, and you can load more
 from each team independently. Clear all teams to unlink a project. Disconnecting an account
 clears its team selections after you confirm the affected projects.
@@ -496,8 +497,11 @@ clears its team selections after you confirm the affected projects.
 A project can use Linear beside the issues of its git host. Choose which one agents use under
 **Settings → Projects → Main issue tracker**, where you can also pick the project's Linear teams.
 Agents then file and list issues there unless you ask for the other tracker. A plain number such
-as `#42` still means the git host's issue, and a key such as `ENG-42` the Linear one. If the
-chosen tracker is no longer available for the project, agents use the other one.
+as `#42` still means the git host's issue, and a key such as `ENG-42` the Linear one.
+
+If you later unlink or disconnect the chosen tracker, agents stop filing and listing issues by
+default, so nothing meant for a private tracker ends up in a public one. Connect it again, or
+change **Main issue tracker**.
 
 The Issues page keeps listing every tracker. If one mirrors the other, filter by the tracker you
 work in on web and save that as a view.

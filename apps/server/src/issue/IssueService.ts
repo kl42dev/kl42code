@@ -182,12 +182,17 @@ export class IssueService extends Context.Service<
     readonly react: (input: IssueReactionInput) => Effect.Effect<void, IssueError>;
     /**
      * The tracker and container a project's own issues live in: the bound `scope` when named, else
-     * the one `key` belongs to, else the main tracker's first. `chosen` marks a scope of the main
-     * tracker picked in Settings; it is absent while that tracker is not on the project.
+     * the one `key` belongs to, else the main tracker's first. `chosen` marks that last one when
+     * the user picked the tracker; a picked one the project no longer has fails. `allTrackers`
+     * asks for any.
      */
     readonly projectScope: (
       projectId: ProjectId,
-      select?: { readonly key?: string | undefined; readonly scope?: string | undefined },
+      select?: {
+        readonly key?: string | undefined;
+        readonly scope?: string | undefined;
+        readonly allTrackers?: boolean | undefined;
+      },
     ) => Effect.Effect<
       IssueScopeRef & { readonly host: string; readonly chosen?: true },
       IssueError
@@ -774,6 +779,22 @@ const make = Effect.gen(function* () {
       ),
     );
 
+  // Settings that cannot be read are not an unset choice.
+  const mainTracker = (projectId: ProjectId) =>
+    serverSettings.getCompleteSettings.pipe(
+      Effect.map(
+        (settings) => resolveProjectSettings(settings, projectId).settings.defaultIssueTracker,
+      ),
+      Effect.mapError(
+        (cause) =>
+          new IssueOperationError({
+            operation: "scope",
+            detail: "The project's main issue tracker could not be read from the settings.",
+            cause,
+          }),
+      ),
+    );
+
   const projectScope: IssueService["Service"]["projectScope"] = Effect.fn(
     "IssueService.projectScope",
   )(function* (projectId, select) {
@@ -781,48 +802,53 @@ const make = Effect.gen(function* () {
     if (supported.length === 0) {
       return yield* new IssueUnavailableError({ reason: "tracker-unsupported" });
     }
-    const main = yield* serverSettings.getSettings.pipe(
-      Effect.map(
-        (settings) => resolveProjectSettings(settings, projectId).settings.defaultIssueTracker,
-      ),
-      // A failed read is not an unset choice: that could file the issue in the other tracker.
-      Effect.mapError(
-        (cause) =>
-          new IssueOperationError({
-            operation: "scope",
-            detail: "The project's main issue tracker could not be read.",
-            cause,
-          }),
-      ),
-    );
     const isStandalone = (candidate: SupportedProject) =>
       registry.standalone.some((api) => api.kind === candidate.tracker);
-    const isMain = (candidate: SupportedProject) =>
-      main === "git-host" ? !isStandalone(candidate) : candidate.tracker === main;
     const named = select?.scope?.trim().toLowerCase();
     const key = select?.key?.trim();
-    const prefix = key?.toLowerCase();
-    const own =
-      named === undefined
-        ? (supported.find((candidate) => prefix?.startsWith(`${candidate.scope.toLowerCase()}-`)) ??
-          (key !== undefined && PREFIXED_KEY.test(key)
-            ? supported.find(isStandalone)
-            : key !== undefined && NUMBER_KEY.test(key)
-              ? supported.find((candidate) => !isStandalone(candidate))
-              : (supported.find(isMain) ?? supported[0])))
-        : supported.find((candidate) => candidate.scope.toLowerCase() === named);
-    if (own === undefined && named === undefined) {
-      return yield* new IssueOperationError({
-        operation: "scope",
-        reason: "not-found",
-        detail: `This project does not track ${key}. Name the project bound to its team, or pass the issue's URL.`,
-      });
+    const prefixed = supported.find((candidate) =>
+      key?.toLowerCase().startsWith(`${candidate.scope.toLowerCase()}-`),
+    );
+    let own: SupportedProject | undefined;
+    let chosen = false;
+    if (named !== undefined) {
+      own = supported.find((candidate) => candidate.scope.toLowerCase() === named);
+    } else if (prefixed !== undefined) {
+      own = prefixed;
+    } else if (key !== undefined && PREFIXED_KEY.test(key)) {
+      own = supported.find(isStandalone);
+    } else if (key !== undefined && NUMBER_KEY.test(key)) {
+      own = supported.find((candidate) => !isStandalone(candidate));
+    } else if (select?.allTrackers === true) {
+      own = supported[0];
+    } else {
+      const main = yield* mainTracker(projectId);
+      own =
+        main === null
+          ? supported[0]
+          : supported.find((candidate) =>
+              main === "git-host" ? !isStandalone(candidate) : candidate.tracker === main,
+            );
+      chosen = main !== null;
+      // Another tracker may be public, so what was meant for this one never goes there by itself.
+      if (own === undefined) {
+        const name =
+          registry.standalone.find((api) => api.kind === main)?.standalone.displayName ??
+          (main === "git-host" ? "its git host" : main);
+        return yield* new IssueOperationError({
+          operation: "scope",
+          detail: `The project's main issue tracker, ${name}, is no longer available, and nothing was sent to another one. Ask the user to connect it again or to choose another main tracker in Settings → Projects, or name the scope to use.`,
+        });
+      }
     }
     if (own === undefined) {
       return yield* new IssueOperationError({
         operation: "scope",
         reason: "not-found",
-        detail: `This project does not track ${select?.scope?.trim()}. Use one of: ${[...new Set(supported.map((candidate) => candidate.scope))].join(", ")}.`,
+        detail:
+          named === undefined
+            ? `This project does not track ${key}. Name the project bound to its team, or pass the issue's URL.`
+            : `This project does not track ${select?.scope?.trim()}. Use one of: ${[...new Set(supported.map((candidate) => candidate.scope))].join(", ")}.`,
       });
     }
     return {
@@ -830,7 +856,7 @@ const make = Effect.gen(function* () {
       tracker: own.tracker,
       host: own.host,
       scope: own.scope,
-      ...(isMain(own) ? { chosen: true } : {}),
+      ...(chosen ? { chosen: true } : {}),
     };
   });
 

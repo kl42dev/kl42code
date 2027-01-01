@@ -1,13 +1,13 @@
 import {
   boundIssueTrackerScopes,
-  hasIssueTrackerTeams,
   otherIssueTrackerAccount,
   issueTrackerBindInput,
   issueTrackerBindingFor,
   issueTrackerBindings,
   issueTrackerScopeOptions,
   issueTrackerSummary,
-  mainIssueTrackerOptions,
+  mainIssueTrackerChoice,
+  usableIssueTrackers,
 } from "@t3tools/client-runtime/state/issue-trackers";
 import { squashAtomCommandFailure } from "@t3tools/client-runtime/state/runtime";
 import type { EnvironmentProject } from "@t3tools/client-runtime/state/shell";
@@ -272,39 +272,28 @@ export function ProjectIssueTrackerSection(props: {
   const writable = useEnvironmentsWithScope(members, AuthSettingsWriteScope);
   const writeSettings = useSettingsWriter();
   const [saving, setSaving] = useState(false);
-  const supported = new Set(
-    props.environments
-      .filter(
-        (environment) =>
-          environment.serverConfig.environment.capabilities.defaultIssueTracker === true,
-      )
-      .map((environment) => environment.environmentId),
-  );
-  const options = mainIssueTrackerOptions(
-    members.filter((member) => supported.has(member.environmentId)),
+  const choice = mainIssueTrackerChoice(
+    members,
+    new Map(props.environments.map((target) => [target.environmentId, target.serverConfig])),
     lists,
+    useMessages(),
   );
-  const rows = members.flatMap((member) => {
-    const list = lists.get(member.environmentId);
-    return [...(list?.trackers ?? []), ...(list?.accounts ?? [])]
-      .filter(
-        (tracker) =>
-          tracker.connected &&
-          tracker.account !== null &&
-          hasIssueTrackerTeams(tracker, issueTrackerBindings(list)),
-      )
-      .map((tracker) => ({ member, tracker }));
-  });
-  if (options.length === 0 && rows.length === 0) return null;
+  const rows = members.flatMap((member) =>
+    usableIssueTrackers(lists.get(member.environmentId)).map((tracker) => ({ member, tracker })),
+  );
+  if (choice === null && rows.length === 0) return null;
 
+  const options = choice?.options ?? null;
   const value = targets[0]?.settings.defaultIssueTracker ?? null;
   const mixed = targets.some((target) => target.settings.defaultIssueTracker !== value);
-  const selected = options.find((option) => option.value === value);
+  const label =
+    options?.find((option) => option.value === value)?.label ?? (value && choice?.unavailable);
   const managed = managedSettingReason(targets, ["defaultIssueTracker"]);
   const locked =
     saving ||
     managed !== undefined ||
     targets.length === 0 ||
+    options === null ||
     !targets.every((target) => writable.has(target.environment.environmentId));
   const choose = async (next: string) => {
     if (locked) return;
@@ -317,42 +306,23 @@ export function ProjectIssueTrackerSection(props: {
     setSaving(false);
   };
   return (
-    <SettingsSection
-      title={gt("Issue trackers")}
-      footer={
-        managed ??
-        (options.length > 0
-          ? gt(
-              "Where agents file and list this project's issues. When not set, they file in {tracker} and list every tracker.",
-              { tracker: options[0]?.label ?? "" },
-            )
-          : undefined)
-      }
-    >
-      {options.length > 0 ? (
+    <SettingsSection title={gt("Issue trackers")} footer={managed ?? choice?.description}>
+      {choice ? (
         <Menu
           title={gt("Main issue tracker")}
-          actions={[
-            {
-              id: UNBOUND,
-              title: gt("Not set"),
-              state: !mixed && selected === undefined ? "on" : "off",
-              attributes: { disabled: locked },
-            },
-            ...options.map((option) => ({
-              id: option.value,
-              title: option.label,
-              state: !mixed && option === selected ? ("on" as const) : ("off" as const),
-              attributes: { disabled: locked },
-            })),
-          ]}
+          actions={[{ value: null, label: gt("Not set") }, ...(options ?? [])].map((option) => ({
+            id: option.value ?? UNBOUND,
+            title: option.label,
+            state: !mixed && option.value === value ? "on" : "off",
+            attributes: { disabled: locked },
+          }))}
           onPressAction={({ nativeEvent }) => void choose(nativeEvent.event)}
         >
           <SettingsRow
             icon="git.issue"
             label={gt("Main issue tracker")}
             valuePosition="trailing"
-            value={mixed ? gt("Mixed") : (selected?.label ?? gt("Not set"))}
+            value={mixed ? gt("Mixed") : options === null ? undefined : (label ?? gt("Not set"))}
             disabled={locked}
           />
         </Menu>
