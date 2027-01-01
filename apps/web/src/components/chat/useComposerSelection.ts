@@ -45,6 +45,7 @@ interface ComposerSelectionInput {
   readonly threadKey: string;
   readonly editingQueuedRun: boolean;
   readonly environmentId: EnvironmentId;
+  readonly threadDraftTarget: ComposerThreadTarget;
   readonly composerDraftTarget: ComposerThreadTarget;
   readonly draftThread: DraftSessionState | null;
   readonly activeThread: EnvironmentThreadShell | undefined;
@@ -72,6 +73,19 @@ interface ComposerSelectionInput {
   readonly scheduleComposerFocus: () => void;
 }
 
+export function useComposerRuntimeMode(
+  threadDraftTarget: ComposerThreadTarget,
+  serverThread: Pick<EnvironmentThreadShell, "runtimeMode" | "runtimeModeChange"> | null,
+  defaultRuntimeMode: RuntimeMode,
+): RuntimeMode {
+  const draftMode = useComposerDraftStore((store) =>
+    serverThread?.runtimeModeChange !== undefined
+      ? null
+      : (store.getComposerDraft(threadDraftTarget)?.runtimeMode ?? null),
+  );
+  return draftMode ?? serverThread?.runtimeMode ?? defaultRuntimeMode;
+}
+
 /**
  * The composer's choices for the next turn: provider and model, runtime and interaction mode,
  * and where a new thread runs (local or a new worktree, from the remote's tip or not).
@@ -79,6 +93,7 @@ interface ComposerSelectionInput {
 export function useComposerSelection(input: ComposerSelectionInput) {
   const {
     environmentId,
+    threadDraftTarget,
     composerDraftTarget,
     draftThread,
     activeThread,
@@ -115,15 +130,13 @@ export function useComposerSelection(input: ComposerSelectionInput) {
 
   const handleRuntimeModeChange = (mode: RuntimeMode) => {
     if (mode === runtimeMode) return;
-    if (
-      !isLocalDraftThread &&
-      !input.editingQueuedRun &&
-      activeThread?.runtimeModeChange !== undefined
-    ) {
-      setComposerDraftRuntimeMode(composerDraftTarget, null);
+    if (!isLocalDraftThread && activeThread?.runtimeModeChange !== undefined) {
+      setComposerDraftRuntimeMode(threadDraftTarget, null);
+      // Stopping the work would start the queued message before its edit is saved.
       if (
-        threadRuntimeIsActive(activeThread.runtime) ||
-        activeThread.pendingBackgroundTasks.length > 0
+        !input.editingQueuedRun &&
+        (threadRuntimeIsActive(activeThread.runtime) ||
+          activeThread.pendingBackgroundTasks.length > 0)
       ) {
         openRuntimeModeChange(input.threadKey, mode);
       } else {
@@ -134,9 +147,9 @@ export function useComposerSelection(input: ComposerSelectionInput) {
       }
       return;
     }
-    setComposerDraftRuntimeMode(composerDraftTarget, mode);
+    setComposerDraftRuntimeMode(threadDraftTarget, mode);
     if (isLocalDraftThread) {
-      setDraftThreadContext(composerDraftTarget, { runtimeMode: mode });
+      setDraftThreadContext(threadDraftTarget, { runtimeMode: mode });
     }
     scheduleComposerFocus();
   };

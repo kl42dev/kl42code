@@ -1569,7 +1569,7 @@ export function ExistingThreadSettingsRouteScreen({
   const runtimeModeControls = runtimeModeChange({
     thread: selectedThread,
     threadKey,
-    draftKey,
+    editingQueuedRun: queuedRunEdit !== null,
     draftRuntimeMode: draftSettings.runtimeMode,
   });
   const isScratchThread =

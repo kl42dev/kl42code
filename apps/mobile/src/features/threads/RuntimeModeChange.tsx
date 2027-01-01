@@ -31,12 +31,12 @@ export function useRuntimeModeChange(environmentId: EnvironmentId) {
   return (input: {
     readonly thread: SelectedThread;
     readonly threadKey: string;
-    readonly draftKey: string;
+    readonly editingQueuedRun: boolean;
     readonly draftRuntimeMode: RuntimeMode | undefined;
   }) => {
-    const { thread, threadKey, draftKey } = input;
+    const { thread, threadKey } = input;
     const change = thread.runtimeModeChange;
-    const tracksServer = draftKey === threadKey && change !== undefined;
+    const tracksServer = change !== undefined;
     const request = async (runtimeMode: RuntimeMode, apply: ApplyRuntimeMode) => {
       if (!canChange || thread.runtimeModeChange?.status === "applying") return;
       const result = await setRuntimeMode({
@@ -49,11 +49,15 @@ export function useRuntimeModeChange(environmentId: EnvironmentId) {
     const onUpdateRuntimeMode = (mode: RuntimeMode) => {
       if (!canChange || change?.status === "applying") return;
       if (!tracksServer) {
-        updateComposerDraftSettings(draftKey, { runtimeMode: mode });
+        updateComposerDraftSettings(threadKey, { runtimeMode: mode });
         return;
       }
       if (mode === thread.runtimeMode && !change) return;
-      if (!threadRuntimeIsActive(thread.runtime) && thread.pendingBackgroundTasks.length === 0) {
+      // Stopping the work would start the queued message before its edit is saved.
+      if (
+        input.editingQueuedRun ||
+        (!threadRuntimeIsActive(thread.runtime) && thread.pendingBackgroundTasks.length === 0)
+      ) {
         void request(mode, "when-idle");
         return;
       }

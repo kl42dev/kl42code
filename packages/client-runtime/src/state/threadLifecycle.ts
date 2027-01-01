@@ -1,3 +1,4 @@
+import { getThreadAccessMode, type RuntimeMode } from "@t3tools/contracts";
 import type {
   EnvironmentId,
   OrchestrationV2ShellSnapshot,
@@ -7,15 +8,34 @@ import type {
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
-import { Atom } from "effect/reactivity";
+import { Atom, type AtomRegistry } from "effect/reactivity";
 
+import type { EnvironmentThreadShell } from "./models.ts";
 import type { AtomCommand } from "./runtime.ts";
 
 interface PendingThreadUpdate {
   readonly threadId: ThreadId;
   readonly apply: (thread: OrchestrationV2ThreadShell) => OrchestrationV2ThreadShell;
+  readonly pick: RuntimeMode | undefined;
   sequence?: number;
 }
+
+const pendingModePicksAtom = Atom.family((_id: EnvironmentId) =>
+  Atom.make<ReadonlyArray<PendingThreadUpdate>>([]).pipe(Atom.keepAlive),
+);
+
+type AccessThread = Pick<
+  EnvironmentThreadShell,
+  "id" | "environmentId" | "runtimeMode" | "runtimeModeChange"
+>;
+
+export const bindExpectedThreadAccess =
+  (registry: AtomRegistry.AtomRegistry) => (thread: AccessThread) => {
+    const picks = registry.get(pendingModePicksAtom(thread.environmentId));
+    return (
+      picks.findLast(({ threadId }) => threadId === thread.id)?.pick ?? getThreadAccessMode(thread)
+    );
+  };
 
 export function createOptimisticThreadLifecycle(
   sourceSnapshotAtom: (
@@ -70,16 +90,26 @@ export function createOptimisticThreadLifecycle(
       now: DateTime.Utc,
       accepted: boolean,
     ) => OrchestrationV2ThreadShell,
+    accessPick?: (input: Input) => RuntimeMode | null,
   ): typeof command {
     return {
       label: command.label,
       run: (registry, target) =>
         Effect.suspend(() => {
           const now = DateTime.nowUnsafe();
-          const pending = pendingAtom(target.environmentId);
+          const { threadId } = target.input;
+          const pending = (accessPick ? pendingModePicksAtom : pendingAtom)(target.environmentId);
+          const pick = accessPick?.(target.input);
+          if (pick === null) {
+            registry.update(pending, (current) =>
+              current.filter((update) => update.threadId !== threadId),
+            );
+            return command.run(registry, target);
+          }
           const source = sourceSnapshotAtom(target.environmentId);
           const update: PendingThreadUpdate = {
-            threadId: target.input.threadId,
+            threadId,
+            pick,
             apply: (thread) => apply(thread, target.input, now, update.sequence !== undefined),
           };
           const remove = () =>
@@ -89,7 +119,7 @@ export function createOptimisticThreadLifecycle(
             update.sequence = sequence;
             registry.update(pending, (current) => [...current]);
             const reconcile = (snapshot: OrchestrationV2ShellSnapshot | null) => {
-              if (snapshot === null || snapshot.snapshotSequence >= sequence) {
+              if (snapshot === null ? pick === undefined : snapshot.snapshotSequence >= sequence) {
                 remove();
                 unsubscribe();
               }

@@ -539,6 +539,11 @@ export function createThreadEnvironmentAtoms<R, E>(
     mcpSignedInAtom,
     snapshotAtom: optimistic.snapshotAtom,
     pendingThreadIdsAtom: optimistic.pendingThreadIdsAtom,
+    setRuntimeMode: optimistic.wrap(
+      commands.setRuntimeMode,
+      (thread) => thread,
+      (input) => (input.apply === "cancel" ? null : input.runtimeMode),
+    ),
     settle: optimistic.wrap(commands.settle, (thread, _input, now, accepted) =>
       !accepted &&
       (thread.pendingRuntimeRequest !== null ||

@@ -224,15 +224,28 @@ describe("V2 environment commands", () => {
         commandId: CommandId.make("send-selected"),
         threadId,
         runId: RunId.make("selected"),
+        expectedRuntimeMode: "approval-required",
       }).pipe(Effect.provideService(EnvironmentSupervisor.EnvironmentSupervisor, supervisor));
       yield* resumeThreadQueue({
         commandId: CommandId.make("resume-queue"),
         threadId,
+        expectedRuntimeMode: "approval-required",
       }).pipe(Effect.provideService(EnvironmentSupervisor.EnvironmentSupervisor, supervisor));
 
       expect(commands).toEqual([
-        { type: "queued-run.start", commandId: "send-selected", threadId, runId: "selected" },
-        { type: "queue.resume", commandId: "resume-queue", threadId },
+        {
+          type: "queued-run.start",
+          commandId: "send-selected",
+          threadId,
+          runId: "selected",
+          expectedRuntimeMode: "approval-required",
+        },
+        {
+          type: "queue.resume",
+          commandId: "resume-queue",
+          threadId,
+          expectedRuntimeMode: "approval-required",
+        },
       ]);
     }).pipe(Effect.provide(layerTestRandom)),
   );

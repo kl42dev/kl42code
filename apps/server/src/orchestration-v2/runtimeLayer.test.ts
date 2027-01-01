@@ -4758,6 +4758,21 @@ it.layer(layerTest)("OrchestrationV2LayerLive", (it) => {
           assert.equal(notices[0]?.nodeId, recovered.runs[0]?.rootNodeId);
           assert.equal(notices[0]?.ordinal, Math.max(...runItems.map((item) => item.ordinal)));
         }
+        const staleReply = yield* orchestrator
+          .dispatch({
+            type: "runtime-request.respond",
+            commandId: CommandId.make(`stale-recovery-answer-${trigger}-${scope}`),
+            threadId,
+            requestId,
+            expectedRuntimeMode: "approval-required",
+            answers: { color: "Blue", sizes: ["Small", "Large"] },
+          })
+          .pipe(Effect.flip);
+        assert.equal(staleReply._tag, "OrchestratorCommandRejectedError");
+        const untouched = yield* orchestrator.getThreadProjection(threadId);
+        assert.deepEqual(untouched.runtimeRequests, recovered.runtimeRequests);
+        assert.deepEqual(untouched.runs, recovered.runs);
+
         yield* orchestrator.dispatch({
           type: "runtime-request.respond",
           commandId: CommandId.make(`recovery-answer-${trigger}-${scope}`),

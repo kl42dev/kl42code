@@ -1,3 +1,4 @@
+import { useQuestionRefusal } from "../../state/use-selected-thread-requests";
 import { Button } from "../../components/ui/Button";
 import { QuestionAttachments } from "./QuestionAttachments";
 import type { EnvironmentId, RuntimeRequestId, ThreadId } from "@t3tools/contracts";
@@ -203,6 +204,12 @@ export function PendingUserInputCard(props: PendingUserInputCardProps) {
       onPress={props.onStopThread}
     />
   ) : null;
+  const refusal = useQuestionRefusal(props, props.pendingUserInput.requestId);
+  const refusalNotice = refusal && (
+    <Text accessibilityLiveRegion="polite" className="text-sm text-destructive">
+      {refusal}
+    </Text>
+  );
   const bar = (
     <View
       onLayout={handleBarLayout}
@@ -410,6 +417,7 @@ export function PendingUserInputCard(props: PendingUserInputCardProps) {
           );
         })}
       </ScrollView>
+      {!props.collapsed && refusalNotice}
       <Button
         label={gt("Submit answers")}
         fullWidth
@@ -438,6 +446,7 @@ export function PendingUserInputCard(props: PendingUserInputCardProps) {
       style={Platform.OS === "android" ? androidBoundsStyle : undefined}
       onLayout={props.onLayout}
     >
+      {props.collapsed && refusalNotice}
       {bar}
       <Animated.View
         pointerEvents={props.collapsed ? "none" : "box-none"}

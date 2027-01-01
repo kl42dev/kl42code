@@ -27,7 +27,7 @@ import {
 } from "./ChatView.logic";
 import { usePullRequestDraftThread } from "./chat/usePullRequestDraftThread";
 import { usePullRequestLinking } from "../hooks/usePullRequestLinking";
-import { useComposerSelection } from "./chat/useComposerSelection";
+import { useComposerRuntimeMode, useComposerSelection } from "./chat/useComposerSelection";
 import { useComposerFocus } from "./chat/useComposerFocus";
 import { useProjectCloneBanner } from "./chat/useProjectCloneBanner";
 import { useAttachmentPreviewHandoff } from "./chat/useAttachmentPreviewHandoff";
@@ -408,6 +408,7 @@ import { useLocalStorage } from "~/hooks/useLocalStorage";
 import { useComposerHandleContext } from "../composerHandleContext";
 import { clampFileAttachmentUploadBytes } from "@t3tools/client-runtime/state/attachments";
 import { appAtomRegistry } from "../rpc/atomRegistry";
+import { getThreadAccessMode } from "../state/threadAccess";
 import { assetEnvironment } from "../state/assets";
 import { useComposerStop, type ModelStopControl } from "../state/composerStop";
 import { readEnvironmentScope, readPreparedConnection } from "../state/session";
@@ -574,6 +575,7 @@ export default function ChatView(props: ChatViewProps) {
   const promptRef = useRef("");
   const localComposerRef = useRef<ChatComposerHandle | null>(null);
   const composerRef = useComposerHandleContext() ?? localComposerRef;
+  const readThreadAccessMode = () => (serverThread ? getThreadAccessMode(serverThread) : undefined);
   const queuedRunEdit = useQueuedRunEdit({
     environmentId,
     routeThreadRef,
@@ -581,6 +583,7 @@ export default function ChatView(props: ChatViewProps) {
     activeThreadId: serverThread !== null || draftThread !== null ? threadId : null,
     serverProjection,
     promptRef,
+    readThreadAccessMode,
     composerRef,
   });
   const composerDraftTarget = queuedRunEdit.draftTarget;
@@ -661,9 +664,6 @@ export default function ChatView(props: ChatViewProps) {
   useSideChatCitationReveal(embedded ? null : routeThreadRef, locationCitation, citationActivation);
   const citationHistory = useCitedHistory(citationRequest);
   const { resolvedTheme } = useTheme();
-  const composerRuntimeMode = useComposerDraftStore(
-    (store) => store.getComposerDraft(composerDraftTarget)?.runtimeMode ?? null,
-  );
   const releaseComposerDraftInteractionMode = useComposerDraftStore(
     (store) => store.releaseInteractionMode,
   );
@@ -1080,10 +1080,11 @@ export default function ChatView(props: ChatViewProps) {
     localServerError === null && visibleThreadError === serverRuntime?.lastError;
   const defaultRuntimeMode = resolveProjectSettings(settings, activeThread?.projectId ?? null)
     .settings.defaultRuntimeMode;
-  const runtimeMode =
-    composerRuntimeMode ??
-    (isServerThread ? activeThread?.runtimeMode : undefined) ??
-    defaultRuntimeMode;
+  const runtimeMode = useComposerRuntimeMode(
+    baseComposerDraftTarget,
+    serverThread,
+    defaultRuntimeMode,
+  );
   const isLocalDraftThread = !isServerThread && localDraftThread !== undefined;
   const canCheckoutPullRequestIntoThread = canWriteSourceControl && isLocalDraftThread;
   const activeThreadId = activeThread?.id ?? null;
@@ -1555,6 +1556,7 @@ export default function ChatView(props: ChatViewProps) {
     composerDraftTarget,
     setComposerDraftPrompt,
     promptRef,
+    readThreadAccessMode,
     composerRef,
     setThreadError,
     focusedRequestId: activeFocusedPendingRequest?.requestId ?? null,
@@ -2141,6 +2143,7 @@ export default function ChatView(props: ChatViewProps) {
         message: { messageId: newMessageId(), role: "user", text, attachments: [] },
         runtimeMode,
         interactionMode,
+        expectedRuntimeMode: readThreadAccessMode(),
         dispatchMode: "queue",
       },
     });
@@ -2334,7 +2337,10 @@ export default function ChatView(props: ChatViewProps) {
       }
     }
 
-    if (input.runtimeMode !== serverThread.runtimeMode) {
+    if (
+      serverThread.runtimeModeChange === undefined &&
+      input.runtimeMode !== serverThread.runtimeMode
+    ) {
       result = mapAtomCommandResult(
         await setThreadRuntimeMode({
           environmentId,
@@ -3234,9 +3240,10 @@ export default function ChatView(props: ChatViewProps) {
     openProviderSetupStable,
     toggleInteractionModeStable,
   } = useComposerSelection({
-    editingQueuedRun: queuedRunEdit.editingRunId !== null,
     threadKey: routeThreadKey,
+    editingQueuedRun: queuedRunEdit.isEditing,
     environmentId,
+    threadDraftTarget: baseComposerDraftTarget,
     composerDraftTarget,
     draftThread,
     activeThread,
@@ -3423,6 +3430,7 @@ export default function ChatView(props: ChatViewProps) {
           })}
           environmentId={activeThread.environmentId}
           threadId={activeThread.id}
+          readThreadAccessMode={readThreadAccessMode}
           optimisticMessages={optimisticUserMessages}
           editingRunId={queuedRunEdit.editingRunId}
           editBlockedReason={queuedRunEditBlockedReason(
@@ -3534,6 +3542,7 @@ export default function ChatView(props: ChatViewProps) {
             threadRef={scopeThreadRef(activeThread.environmentId, activeThread.id)}
             onImageExpand={onExpandTimelineImageStable}
             onFileOpen={openFileAttachmentStable}
+            readThreadAccessMode={readThreadAccessMode}
           />
         ) : null}
         {hasQueuedTurns ? queuedRunsControl : null}

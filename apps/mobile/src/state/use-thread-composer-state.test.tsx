@@ -1,7 +1,9 @@
 import type { ComposerStopSnapshot } from "@t3tools/client-runtime/state/remote-composer-stop";
 import type { EnvironmentThreadShell } from "@t3tools/client-runtime/state/shell";
 import {
+  CommandId,
   EnvironmentId,
+  type RuntimeMode,
   ProjectId,
   ProviderInstanceId,
   RunId,
@@ -12,6 +14,7 @@ import { AsyncResult } from "effect/reactivity";
 import { act, useEffect } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test";
+import { scopedThreadKey } from "../lib/scopedEntities";
 import type { MobileComposerStopBinding } from "./remoteComposerStop";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
@@ -30,6 +33,11 @@ const mocks = vi.hoisted(() => ({
   ),
   clearComposerDraftContent: vi.fn(),
   clearThreadComposerError: vi.fn(),
+  setRuntimeMode: vi.fn(),
+  access: undefined as
+    | Pick<EnvironmentThreadShell, "runtimeMode" | "runtimeModeChange">
+    | undefined,
+  supportedRuntimeModes: undefined as ReadonlyArray<RuntimeMode> | undefined,
 }));
 
 const envId = EnvironmentId.make("env-1");
@@ -104,7 +112,19 @@ const serverConfig = {
   settings: { projectSettingsOverrides: {}, providerInstances: {} },
 } as unknown as ServerConfig;
 
-vi.mock("react-native", () => ({ Platform: { OS: "ios" } }));
+const testServerConfig = () => ({
+  ...serverConfig,
+  providers: serverConfig.providers.map((provider) => ({
+    ...provider,
+    supportedRuntimeModes: mocks.supportedRuntimeModes,
+  })),
+});
+
+vi.mock("react-native", () => ({
+  Platform: { OS: "ios" },
+  Pressable: () => null,
+  View: () => null,
+}));
 vi.mock("./shell", () => ({}));
 vi.mock("../lib/threadActivity", () => ({
   buildThreadFeed: () => [],
@@ -119,6 +139,7 @@ vi.mock("../lib/composerAttachmentPreviewRetention", () => ({
   retainComposerAttachmentFileForPreview: vi.fn(),
 }));
 vi.mock("../lib/composerImages", () => ({ isFileBackedComposerAttachment: () => false }));
+vi.mock("../components/ui/AppText", () => ({ AppText: () => null }));
 vi.mock("../components/ui/Dialog", () => ({ alert: vi.fn() }));
 vi.mock("@effect/atom-react", () => ({
   useAtomValue: (atom: { readonly key?: string }) => {
@@ -131,6 +152,9 @@ vi.mock("@effect/atom-react", () => ({
     return {};
   },
 }));
+vi.mock("./thread-access", async () => ({
+  getThreadAccessMode: (await import("@t3tools/contracts")).getThreadAccessMode,
+}));
 vi.mock("./atom-registry", () => ({
   appAtomRegistry: {
     get: () => ({}),
@@ -142,7 +166,10 @@ vi.mock("./acknowledged-thread-messages", () => ({
   pruneCaughtUpAcknowledgedThreadMessages: vi.fn(),
 }));
 vi.mock("./preferences", () => ({ mobilePreferencesAtom: { key: "preferences" } }));
-vi.mock("./session", () => ({ readEnvironmentScope: () => true }));
+vi.mock("./session", () => ({
+  readEnvironmentScope: () => true,
+  useEnvironmentScope: () => true,
+}));
 vi.mock("./threads", () => ({
   environmentThreadDetails: {
     sequenceAtom: () => ({ key: "sequence" }),
@@ -152,9 +179,13 @@ vi.mock("./threads", () => ({
   threadEnvironment: {
     uploadFeedback: { key: "uploadFeedback" },
     editQueuedRun: { key: "editQueuedRun" },
+    setRuntimeMode: { key: "setRuntimeMode" },
   },
 }));
-vi.mock("./use-atom-command", () => ({ useAtomCommand: () => vi.fn() }));
+vi.mock("./use-atom-command", () => ({
+  useAtomCommand: (command?: { key: string }) =>
+    command?.key === "setRuntimeMode" ? mocks.setRuntimeMode : vi.fn(),
+}));
 vi.mock("./use-composer-attachment-actions", () => ({
   useComposerAttachmentActions: () => ({
     onPickDraftMedia: async () => {},
@@ -220,12 +251,12 @@ vi.mock("./use-thread-detail", () => ({
 }));
 vi.mock("./use-thread-selection", () => ({
   useThreadSelection: () => ({
-    selectedThread,
+    selectedThread: { ...selectedThread, ...mocks.access },
     selectedThreadCreation: null,
     selectedThreadDetailRef: { environmentId: envId, threadId },
     selectedEnvironmentRuntime: {
       connectionState: "connected",
-      serverConfig,
+      serverConfig: testServerConfig(),
     },
   }),
 }));
@@ -252,6 +283,7 @@ vi.mock("./remoteComposerStop", () => ({
 vi.mock("../lib/clock", () => ({ useNowMinuteMs: () => 0 }));
 vi.mock("../lib/uuid", () => ({ uuidv4: () => "00000000-0000-4000-8000-000000000001" }));
 
+import { useRuntimeModeChange } from "../features/threads/RuntimeModeChange";
 import { useThreadComposerState } from "./use-thread-composer-state";
 
 type ComposerState = ReturnType<typeof useThreadComposerState>;
@@ -266,11 +298,49 @@ function Harness(props: { readonly onState: (state: ComposerState) => void }) {
   return null;
 }
 
+it("shows the thread's permissions and changes them after the current work while editing a queued message", async () => {
+  mocks.setRuntimeMode.mockReset().mockResolvedValue(AsyncResult.success(undefined));
+  const threadKey = scopedThreadKey(envId, threadId);
+  const input = {
+    thread: {
+      ...selectedThread,
+      runtimeModeChange: null,
+      runtime: null,
+      pendingBackgroundTasks: [{} as never],
+    },
+    threadKey,
+    editingQueuedRun: true,
+    draftRuntimeMode: "approval-required" as const,
+  };
+  function Picker() {
+    const { runtimeMode, onUpdateRuntimeMode } = useRuntimeModeChange(envId)(input);
+    return (
+      <button type="button" onClick={() => onUpdateRuntimeMode("approval-required")}>
+        {runtimeMode}
+      </button>
+    );
+  }
+
+  const container = document.createElement("div");
+  const root = createRoot(container);
+  using _root = { [Symbol.dispose]: () => act(() => root.unmount()) };
+  act(() => root.render(<Picker />));
+  const picker = container.querySelector("button");
+  expect.soft(picker?.textContent).toBe("full-access");
+  await act(async () => picker?.click());
+  expect(mocks.setRuntimeMode).toHaveBeenCalledWith({
+    environmentId: envId,
+    input: { threadId, runtimeMode: "approval-required", apply: "when-idle" },
+  });
+});
+
 describe("useThreadComposerState stopPending Send guard", () => {
   let container: HTMLDivElement;
   let root: Root;
 
   beforeEach(() => {
+    mocks.access = undefined;
+    mocks.supportedRuntimeModes = undefined;
     mocks.enqueueThreadOutboxMessage.mockReset().mockResolvedValue(undefined);
     mocks.clearComposerDraftContent.mockReset();
     mocks.clearThreadComposerError.mockReset();
@@ -290,6 +360,77 @@ describe("useThreadComposerState stopPending Send guard", () => {
   afterEach(() => {
     act(() => root.unmount());
     container.remove();
+  });
+
+  it.each([
+    {
+      label: "a waiting upgrade",
+      access: {
+        runtimeMode: "approval-required",
+        runtimeModeChange: {
+          requestId: CommandId.make("raise"),
+          status: "waiting",
+          requestedMode: "full-access",
+        },
+      },
+      expected: "full-access",
+      supportedRuntimeModes: ["approval-required", "full-access"],
+    },
+    {
+      label: "a provider that only supports supervised",
+      access: { runtimeMode: "full-access", runtimeModeChange: null },
+      expected: "full-access",
+      supportedRuntimeModes: ["approval-required"],
+    },
+    {
+      label: "a legacy server with a different draft mode",
+      access: { runtimeMode: "approval-required" },
+      expected: "approval-required",
+      supportedRuntimeModes: ["approval-required", "full-access"],
+    },
+  ] as const)(
+    "keeps the thread access at Send through $label",
+    async ({ access, expected, supportedRuntimeModes }) => {
+      mocks.access = access;
+      mocks.supportedRuntimeModes = supportedRuntimeModes;
+      let composer: ComposerState | undefined;
+      act(() =>
+        root.render(
+          <Harness
+            onState={(state) => {
+              composer = state;
+            }}
+          />,
+        ),
+      );
+      expect(await composer!.onSendMessage()).not.toBeNull();
+
+      const queued = mocks.enqueueThreadOutboxMessage.mock.calls[0]?.[0] as {
+        expectedRuntimeMode?: RuntimeMode;
+        runtimeMode?: RuntimeMode;
+      };
+      expect(queued.expectedRuntimeMode).toBe(expected);
+      expect(queued.runtimeMode).toBe(
+        "runtimeModeChange" in access ? access.runtimeMode : "full-access",
+      );
+    },
+  );
+
+  it.each(["/goal resume", "/goal clear"])("queues %s with the known access", async (command) => {
+    let composer: ComposerState | undefined;
+    act(() =>
+      root.render(
+        <Harness
+          onState={(state) => {
+            composer = state;
+          }}
+        />,
+      ),
+    );
+    expect(await composer!.onSendCommand(command)).not.toBeNull();
+    expect(mocks.enqueueThreadOutboxMessage).toHaveBeenCalledWith(
+      expect.objectContaining({ text: command, expectedRuntimeMode: "full-access" }),
+    );
   });
 
   it("derives stopPending solely from snapshot.phase when handlesPress is true and from legacyStopPending when handlesPress is false at the Send boundary", async () => {

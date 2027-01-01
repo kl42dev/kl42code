@@ -6,6 +6,7 @@ import {
   AuthOrchestrationOperateScope,
   type EnvironmentId,
   type ProviderApprovalDecision,
+  type RuntimeMode,
   type RuntimeRequestId,
   type ScopedThreadRef,
   type ThreadId,
@@ -283,6 +284,7 @@ export function usePendingThreadRequests(input: {
   readonly composerDraftTarget: ScopedThreadRef | DraftId;
   readonly setComposerDraftPrompt: (target: ScopedThreadRef | DraftId, prompt: string) => void;
   readonly promptRef: { current: string };
+  readonly readThreadAccessMode?: () => RuntimeMode | undefined;
   readonly composerRef: RefObject<ChatComposerHandle | null>;
   readonly setThreadError: (threadId: ThreadId, error: string | null) => void;
   readonly focusedRequestId?: RuntimeRequestId | null | undefined;
@@ -404,6 +406,8 @@ export function usePendingThreadRequests(input: {
       return;
     const pendingInput = pendingUserInputs.find((input) => input.requestId === requestId);
     if (!pendingInput || pendingInput.responseCapability === "not_resumable") return;
+    const expectedRuntimeMode =
+      pendingInput.responseCapability === "message" ? input.readThreadAccessMode?.() : undefined;
     const responseKey = JSON.stringify([environmentId, activeThreadId, requestId]);
     if (userInputResponsesInFlight.current.has(responseKey)) return;
     userInputResponsesInFlight.current.add(responseKey);
@@ -484,6 +488,7 @@ export function usePendingThreadRequests(input: {
         input: {
           threadId: activeThreadId,
           requestId,
+          expectedRuntimeMode,
           answers: providerAnswers,
           ...(attachmentsByQuestionId.size > 0
             ? { attachmentsByQuestionId: Object.fromEntries(attachmentsByQuestionId) }
