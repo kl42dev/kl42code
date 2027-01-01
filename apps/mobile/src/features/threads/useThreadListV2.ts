@@ -52,6 +52,8 @@ function observeInbox(
 export function useThreadListV2(input: {
   readonly enabled?: boolean;
   readonly threads: LayoutInput["threads"];
+  readonly reorderThreads: LayoutInput["threads"];
+  readonly allThreads: LayoutInput["threads"];
   readonly pendingTasks: ReadonlyArray<PendingNewTask>;
   readonly environmentId: EnvironmentId | null;
   readonly projectRefs: LayoutInput["projectRefs"];
@@ -79,10 +81,11 @@ export function useThreadListV2(input: {
   /** Explicit older-settled scopes matching the caller's Code/Chat partition; defaults to projectRefs. */
   readonly olderSettledScopes?: ReadonlyArray<OlderSettledScope>;
 }) {
-  const { threads, workingShelfEnabled, enabled = true } = input;
+  const { threads, reorderThreads, workingShelfEnabled, enabled = true } = input;
+  const { now, searchQuery } = input;
   const layoutTime = useMemo(
-    () => threadListV2LayoutTime({ threads, now: input.now, searchQuery: input.searchQuery }),
-    [threads, input.now, input.searchQuery],
+    () => threadListV2LayoutTime({ threads: reorderThreads, now, searchQuery }),
+    [reorderThreads, now, searchQuery],
   );
   // A thread can stop working when the threads change, or when its exit grace expires.
   const inboxVersion = useSyncExternalStore(
@@ -100,13 +103,13 @@ export function useThreadListV2(input: {
   const moveAvailability = useMemo(() => {
     const sectionAvailability = (section: "pinned" | "active") =>
       computeThreadMoveAvailability({
-        allThreads: threads,
+        allThreads: input.allThreads,
         section,
         pendingOrder: input.pendingOrder,
         reorderableEnvironmentIds:
           section === "pinned" ? input.pinReorderEnvironmentIds : input.activeReorderEnvironmentIds,
         ordered: getThreadListV2OrderedSection({
-          threads,
+          threads: reorderThreads,
           section,
           pendingOrder: input.pendingOrder,
           now: layoutTime,
@@ -121,7 +124,8 @@ export function useThreadListV2(input: {
       ...(workingShelfEnabled ? [] : sectionAvailability("active")),
     ]);
   }, [
-    threads,
+    input.allThreads,
+    reorderThreads,
     input.pendingOrder,
     input.pinReorderEnvironmentIds,
     input.activeReorderEnvironmentIds,

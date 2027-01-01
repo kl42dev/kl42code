@@ -5,6 +5,7 @@ import * as ThreadUndo from "@t3tools/client-runtime/state/thread-undo";
 import { showThreadUndoNotice } from "./thread-undo-notice";
 import { canSnooze } from "@t3tools/client-runtime/state/thread-settled";
 import { resolveSidebarThreadGroupId } from "@t3tools/client-runtime/state/sidebar-groups";
+import { inTeamScope } from "@t3tools/client-runtime/state/team-scope";
 import * as Cause from "effect/Cause";
 import * as Haptics from "expo-haptics";
 import { msg } from "gt-react-native";
@@ -20,6 +21,7 @@ import { appAtomRegistry } from "../../state/atom-registry";
 import { environmentServerConfigsAtom } from "../../state/server";
 import { connectedEnvironmentIdsAtom } from "../../state/presentation";
 import { readEnvironmentScope } from "../../state/session";
+import { readTeamScope } from "../../state/team-scope";
 import { HostOperateScope } from "@t3tools/client-runtime/state/session";
 import { clearComposerDraft } from "../../state/use-composer-drafts";
 import {
@@ -654,7 +656,7 @@ export function useThreadListActions(): {
     });
   };
 
-  // Order is global to the ungrouped section, independent of project and environment filters.
+  // Within the selected team, order is independent of project and environment filters.
   const reorderPinnedMutation = useAtomCommand(threadEnvironment.reorderPin, {
     reportFailure: false,
   });
@@ -662,6 +664,8 @@ export function useThreadListActions(): {
     reportFailure: false,
   });
   const moveThread = async (thread: EnvironmentThreadShell, direction: ThreadMoveDestination) => {
+    const teamScope = readTeamScope();
+    if (!teamScope.includes(thread.environmentId)) return false;
     if (!checkThreadOperationPermission(thread, m(msg("Could not move thread")))) return false;
     if (getPendingThreadOrder() !== null || appAtomRegistry.get(threadDropBusyAtom)) return false;
     // The rows on screen can be older than the server's while they wait to show. A move
@@ -706,7 +710,7 @@ export function useThreadListActions(): {
       return false;
     }
     const ordered = getThreadListV2OrderedSection({
-      threads: shells,
+      threads: inTeamScope(teamScope, shells),
       section,
       now: new Date().toISOString(),
       queuedThreadKeys: appAtomRegistry.get(queuedThreadKeysAtom),
