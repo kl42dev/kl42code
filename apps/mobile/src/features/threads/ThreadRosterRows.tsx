@@ -35,7 +35,7 @@ export function RosterLineRow(props: {
       accessibilityHint={props.accessibilityHint}
       accessibilityState={props.expanded === undefined ? undefined : { expanded: props.expanded }}
       onPress={props.onPress}
-      className="min-h-12 flex-row items-center gap-3 border-b border-border py-2.5 active:opacity-70"
+      className="min-h-[44px] flex-row items-center gap-3 border-b border-border py-2.5 active:opacity-70 android:min-h-[48px]"
     >
       <SymbolView name={props.icon} size={16} tintColorClassName="accent-icon-subtle" />
       <View className="min-w-0 flex-1 gap-0.5">

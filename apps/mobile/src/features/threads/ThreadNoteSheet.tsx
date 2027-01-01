@@ -6,6 +6,7 @@ import {
 import { T, useGT } from "gt-react-native";
 import { useState } from "react";
 import { ScrollView, View } from "react-native";
+import { useKeyboardState } from "react-native-keyboard-controller";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 
 import { AppText as Text, AppTextInput } from "../../components/ui/AppText";
@@ -23,6 +24,7 @@ export function ThreadNoteSheet(props: {
 }) {
   const gt = useGT();
   const insets = useSafeAreaInsets();
+  const keyboardHeight = useKeyboardState((keyboard) => keyboard.height);
   const { edit, pending } = useEditThreadRoster(props.threadRef);
   const current = props.note?.text ?? "";
   const [base, setBase] = useState(current);
@@ -54,7 +56,7 @@ export function ThreadNoteSheet(props: {
         />
       ) : null}
       <ScrollView
-        automaticallyAdjustKeyboardInsets
+        contentInset={{ bottom: keyboardHeight }}
         contentInsetAdjustmentBehavior="automatic"
         keyboardShouldPersistTaps="handled"
         className="flex-1"
@@ -75,7 +77,7 @@ export function ThreadNoteSheet(props: {
               editable={!pending}
               value={draft}
               onChangeText={setDraft}
-              className="min-h-32"
+              className="min-h-32 ios:max-h-36"
             />
             {changedElsewhere ? (
               <View className="gap-2" accessibilityLiveRegion="polite">

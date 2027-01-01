@@ -8,6 +8,7 @@ import { foldSearchQuery } from "@t3tools/shared/paletteSearch";
 import { T, useGT } from "gt-react-native";
 import { useState } from "react";
 import { ScrollView } from "react-native";
+import { useKeyboardState } from "react-native-keyboard-controller";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 
 import { AppText as Text, AppTextInput } from "../../components/ui/AppText";
@@ -29,6 +30,7 @@ export function LinkThreadSheet(props: {
 }) {
   const gt = useGT();
   const insets = useSafeAreaInsets();
+  const keyboardHeight = useKeyboardState((keyboard) => keyboard.height);
   const { edit, pending } = useEditThreadRoster(props.threadRef);
   const environmentNames = useLinkedEnvironments(props.threadRef.environmentId);
   const shells = useVisibleThreadShells();
@@ -90,7 +92,7 @@ export function LinkThreadSheet(props: {
       onClose={props.onClose}
     >
       <ScrollView
-        automaticallyAdjustKeyboardInsets
+        contentInset={{ bottom: keyboardHeight }}
         contentInsetAdjustmentBehavior="automatic"
         keyboardShouldPersistTaps="handled"
         className="flex-1"
