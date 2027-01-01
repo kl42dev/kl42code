@@ -12,16 +12,19 @@ import {
   type Control,
   Delivery,
   type FactoryDeliveryDisposition,
+  type FactoryDeliveryRefusal,
   type FactoryIntakeReceipt,
   type FactoryRelease,
   FactoryIntakeFileRefusal,
   fileIdentity,
   fileVersion,
   holdOf,
+  isCount,
   type OpenedFile,
   Ordinal,
   outcomeOf,
   OwnerProof,
+  parseTarget,
   receiptOf,
   REFUSALS,
   releaseKeyOf,
@@ -202,6 +205,62 @@ export type FactoryLookupResult =
   | { readonly outcome: "found"; readonly disposition: FactoryDeliveryDisposition }
   | { readonly outcome: "absent" | "conflict" };
 
+/**
+ * The first receipt of one target (instance, factory and exact target reservation) that later
+ * receipts of the target stay behind. An observation only: a `candidate` permits no claim or send.
+ */
+export interface FactoryDeliveryHead {
+  readonly receiptId: string;
+  readonly sequence: number;
+  readonly state:
+    | "candidate"
+    | "unsupported"
+    | "claimed"
+    | "inherited"
+    | "refused"
+    | "out-of-order";
+  readonly refusal: FactoryDeliveryRefusal | null;
+}
+
+/** `clear`: nothing unresolved. `exhausted`: the receipts exceed the limits and nothing is read. */
+export type FactoryDeliveryHeadsResult =
+  | { readonly outcome: "observed"; readonly heads: ReadonlyArray<FactoryDeliveryHead> }
+  | { readonly outcome: "clear" | "exhausted" }
+  | { readonly outcome: "held"; readonly holdGeneration: number }
+  | { readonly outcome: "stale"; readonly reason: "owner" };
+
+const Count = Schema.Int.check(Schema.isGreaterThanOrEqualTo(0));
+const ReceiptLimits = Schema.Struct({ maxReceipts: Count, maxBytes: Count });
+export type FactoryReceiptLimits = typeof ReceiptLimits.Type;
+const decodeLimits = Schema.decodeUnknownSync(ReceiptLimits);
+
+// Every text column of a receipt and its outcome in UTF-8 bytes; `length` counts characters.
+const RECEIPT_SIZES = `SELECT r.receipt_id, r.sequence,
+    octet_length(r.receipt_id) + octet_length(r.environment_id) + octet_length(r.source_namespace)
+    + octet_length(r.request_id) + octet_length(r.instance_id) + octet_length(r.fingerprint)
+    + octet_length(r.envelope_json) + octet_length(r.body) + ifnull(octet_length(d.outcome_json), 0)
+    AS bytes
+  FROM factory_intake_receipt r LEFT JOIN factory_intake_delivery d USING (receipt_id)
+  WHERE r.instance_id = ? ORDER BY r.sequence LIMIT ?`;
+
+// The pinned writer refuses these before any storage use, so no claim of them can be admitted.
+const unsupported = (receipt: FactoryIntakeReceipt) =>
+  receipt.delivery !== "followUp" || receipt.attachments.length > 0;
+
+/**
+ * Whether later receipts of the target may pass a settled one. A null-ID `invalid-target` on a
+ * well-formed `main`, and every other refusal, may cover an admission or a transient condition.
+ */
+const passable = (receipt: FactoryIntakeReceipt, outcome: ReturnType<typeof outcomeOf>) => {
+  if (outcome.kind === "acknowledged") return true;
+  if (outcome.deliveryId !== null) return outcome.reason === "unsupported" && unsupported(receipt);
+  return (
+    outcome.reason === "invalid-receipt" ||
+    outcome.reason === "wrong-instance" ||
+    (outcome.reason === "invalid-target" && parseTarget(receipt.targetReservation)?.role !== "main")
+  );
+};
+
 const terminalOf = (receipt: FactoryIntakeReceipt, reply: FactoryDeliveryReply) => {
   if (reply.receiptId !== receipt.receiptId) throw new Error("Unrelated Factory reply");
   if (reply.operation === "lookupReceipt") return null;
@@ -312,10 +371,8 @@ export const open = Effect.fn("FactoryIntakeStore.open")(function* (dbPath: stri
     catch: (cause) => new FactoryIntakeStoreError({ operation: "open", cause }),
   });
 
-  const { controlOf, provenRelease, deliveryRow, dispositionOf, claimOf } = claimProof(
-    db,
-    storeIncarnation,
-  );
+  const { controlOf, provenRelease, deliveryRow, dispositionOf, claimOf, verifiedReceiptOf } =
+    claimProof(db, storeIncarnation);
   const claimed = (
     outcome: "claimed" | "replayed",
     receipt: FactoryIntakeReceipt,
@@ -738,6 +795,93 @@ export const open = Effect.fn("FactoryIntakeStore.open")(function* (dbPath: stri
       "BEGIN",
     );
 
+  /**
+   * Each receipt of the instance in sequence with its proven claim and outcome, or `null` when they
+   * exceed the limits. The sentinel row and every size are checked before any row is decoded.
+   */
+  const receiptsWithin = (instanceId: string, limits: FactoryReceiptLimits) => {
+    const sized: Array<{ readonly receiptId: string; readonly sequence: number }> = [];
+    let remaining = limits.maxBytes;
+    const rows = db
+      .prepare(RECEIPT_SIZES)
+      .iterate(instanceId, BigInt(limits.maxReceipts) + BigInt(1));
+    for (const { receipt_id: receiptId, sequence, bytes } of rows) {
+      if (!isCount(sequence) || !isCount(bytes))
+        throw new Error("Inconsistent Factory receipt size");
+      if (sized.length === limits.maxReceipts || bytes > remaining) return null;
+      remaining -= bytes;
+      sized.push({ receiptId: String(receiptId), sequence });
+    }
+    return sized.map(({ receiptId, sequence }) => {
+      const verified = verifiedReceiptOf(receiptId);
+      if (verified?.receipt.instance_id !== instanceId || verified.receipt.sequence !== sequence)
+        throw new Error("Inconsistent Factory receipt position");
+      const receipt = receiptOf(verified.receipt);
+      const row = deliveryRow(receiptId);
+      if (row === undefined) return { receipt, claim: undefined };
+      const { claimOwner } = claimOf(receipt, verified.control, row);
+      const outcome =
+        row.outcome_json === null ? null : outcomeOf(receipt, JSON.parse(String(row.outcome_json)));
+      return { receipt, claim: { claimOwner, outcome } };
+    });
+  };
+
+  /**
+   * The first unresolved receipt of each target in sequence, from one bounded snapshot of the
+   * exact owner's unheld instance. A later claim or outcome behind it marks it `out-of-order`.
+   * Reads only; it claims, sends, retries and permits nothing.
+   */
+  const deliveryHeads = (
+    instanceId: string,
+    proof: FactoryOwnerProof,
+    input: FactoryReceiptLimits,
+  ) =>
+    transaction(
+      "deliveryHeads",
+      (): FactoryDeliveryHeadsResult => {
+        const owner = decodeOwner(proof);
+        requireIdentity(instanceId, owner.storeIncarnation, owner.instanceId, owner.epoch);
+        const limits = decodeLimits(input);
+        const control = controlOf(instanceId);
+        if (!isOwner(owner, instanceId, control)) return { outcome: "stale", reason: "owner" };
+        const hold = holdOf(control);
+        if (hold !== null) return { outcome: "held", holdGeneration: hold };
+        const receipts = receiptsWithin(instanceId, limits);
+        if (receipts === null) return { outcome: "exhausted" };
+        const stateOf = ({
+          receipt,
+          claim,
+        }: (typeof receipts)[number]): FactoryDeliveryHead["state"] => {
+          if (claim === undefined) return unsupported(receipt) ? "unsupported" : "candidate";
+          if (claim.outcome !== null) return "refused";
+          return claim.claimOwner.ordinal === control.ownerOrdinal ? "claimed" : "inherited";
+        };
+        const heads: Array<FactoryDeliveryHead> = [];
+        // Nested by factory, then target, so no two targets can share a key.
+        const targets = new Map<string, Map<string, number>>();
+        for (const entry of receipts) {
+          const { receipt, claim } = entry;
+          const byTarget = targets.get(receipt.factoryId) ?? new Map<string, number>();
+          targets.set(receipt.factoryId, byTarget);
+          const { receiptId, sequence, targetReservation } = receipt;
+          const earlier = byTarget.get(targetReservation);
+          if (earlier !== undefined) {
+            const first = heads[earlier];
+            if (claim !== undefined && first !== undefined)
+              heads[earlier] = { ...first, state: "out-of-order", refusal: null };
+            continue;
+          }
+          const outcome = claim?.outcome ?? null;
+          if (outcome !== null && passable(receipt, outcome)) continue;
+          byTarget.set(targetReservation, heads.length);
+          const refusal = outcome?.kind === "refused" ? outcome.reason : null;
+          heads.push({ receiptId, sequence, state: stateOf(entry), refusal });
+        }
+        return heads.length === 0 ? { outcome: "clear" } : { outcome: "observed", heads };
+      },
+      "BEGIN",
+    );
+
   return {
     accept,
     stop,
@@ -750,5 +894,6 @@ export const open = Effect.fn("FactoryIntakeStore.open")(function* (dbPath: stri
     claim,
     settle,
     lookup,
+    deliveryHeads,
   };
 });

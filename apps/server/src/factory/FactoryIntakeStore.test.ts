@@ -2491,6 +2491,364 @@ it.effect(
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
 );
 
+it.effect(
+  "reports the earliest unresolved receipt of each target from one bounded read-only snapshot",
+  () =>
+    Effect.gen(function* () {
+      const { dbPath, factoryDir, attachment } = yield* fixture;
+      const i = "instance-1";
+      type Receipt = FactoryIntakeStore.FactoryIntakeReceipt;
+      type Store = Effect.Success<ReturnType<typeof FactoryIntakeStore.open>>;
+      type Owner = FactoryIntakeStore.FactoryOwnerProof;
+      type Head = FactoryIntakeStore.FactoryDeliveryHead;
+      const at = (
+        requestId: string,
+        extra: Partial<FactoryIntakeStore.FactoryIntakeEnvelope> = {},
+      ) =>
+        envelope({
+          requestId,
+          sourceNamespace: `client:${requestId}`,
+          targetReservation: "main",
+          ...extra,
+        });
+      const save = (store: Store, requestId: string, extra = {}) =>
+        Effect.map(store.accept(at(requestId, extra)), (result) =>
+          result.outcome === "conflict" ? assert.fail("unexpected conflict") : result.receipt,
+        );
+      const acceptedOf = (receipt: Receipt, deliveryId: string) => {
+        const target =
+          FactoryControl.parseTarget(receipt.targetReservation) ?? assert.fail("no target");
+        return {
+          outcome: "accepted",
+          delivery: {
+            deliveryId,
+            receiptId: receipt.receiptId,
+            sequence: receipt.sequence,
+            factoryId: receipt.factoryId,
+            revisionId: receipt.revisionId,
+            projectId: "project-1",
+            workspaceRef: "workspace-1",
+            role: target.role,
+            reservationId: target.reservationId,
+            conversationId: "conversation-1",
+            storageId: "storage-1",
+            nativeRequestId: FactoryControl.nativeRequestKeyOf(deliveryId),
+            nativeConversationId: 7,
+            nativeSubmissionId: 11,
+          },
+        } as const;
+      };
+      const claimed = (store: Store, receipt: Receipt, owner: Owner) =>
+        Effect.map(store.claim(receipt, owner), ({ outcome }) =>
+          assert.strictEqual(outcome, "claimed", receipt.requestId),
+        );
+      const finish = (store: Store, receipt: Receipt, owner: Owner, result: unknown) =>
+        Effect.gen(function* () {
+          yield* claimed(store, receipt, owner);
+          const reply = delivered(receipt, result);
+          assert.strictEqual((yield* store.settle(receipt, owner, reply)).outcome, "settled");
+        });
+      const head = (
+        receipt: Receipt,
+        state: Head["state"],
+        refusal: FactoryIntakeStore.FactoryDeliveryRefusal | null = null,
+      ): Head => ({ receiptId: receipt.receiptId, sequence: receipt.sequence, state, refusal });
+      const observed = (heads: ReadonlyArray<Head>) => ({
+        outcome: "observed" as const,
+        heads: [...heads].toSorted((x, y) => x.sequence - y.sequence),
+      });
+      const all = { maxReceipts: Number.MAX_SAFE_INTEGER, maxBytes: Number.MAX_SAFE_INTEGER };
+      // Every row of every table, so a read that wrote anything, anywhere, is seen.
+      const everything = () =>
+        readRows(dbPath, "SELECT name FROM sqlite_schema WHERE type = 'table' ORDER BY name").map(
+          ({ name }) => readRows(dbPath, `SELECT * FROM "${String(name)}" ORDER BY rowid`),
+        );
+      // The charged text: every text column of the instance's receipts and their outcome JSON.
+      const charged = (instanceId: string) => {
+        const rows = readRows(
+          dbPath,
+          `SELECT r.*, d.outcome_json FROM factory_intake_receipt r
+             LEFT JOIN factory_intake_delivery d USING (receipt_id) WHERE r.instance_id = '${instanceId}'`,
+        );
+        const bytes = rows
+          .flatMap((row) => Object.values(row))
+          .reduce<number>(
+            (sum, value) => sum + (typeof value === "string" ? Buffer.byteLength(value) : 0),
+            0,
+          );
+        return { maxReceipts: rows.length, maxBytes: bytes };
+      };
+      const stale = { outcome: "stale", reason: "owner" } as const;
+
+      // Each row: target, envelope change, settled reply, and whether later work may pass it.
+      const refusals = [
+        ["main", {}, { outcome: "refused", reason: "invalid-receipt" }, true],
+        ["main", {}, { outcome: "refused", reason: "wrong-instance" }, true],
+        ["conversation:main", {}, { outcome: "refused", reason: "invalid-target" }, true],
+        ["side:unopened", {}, { outcome: "refused", reason: "invalid-target" }, true],
+        [
+          "main",
+          { delivery: "steer" },
+          { outcome: "refused", reason: "unsupported", deliveryId: "d-steer" },
+          true,
+        ],
+        [
+          "main",
+          { attachments: [attachment] },
+          { outcome: "refused", reason: "unsupported", deliveryId: "d-files" },
+          true,
+        ],
+        ["main", {}, { outcome: "refused", reason: "invalid-target" }, false],
+        ["main", {}, { outcome: "refused", reason: "wrong-target" }, false],
+        ["main", {}, { outcome: "refused", reason: "wrong-target", deliveryId: "d-w" }, false],
+        ["main", {}, { outcome: "refused", reason: "ambiguous" }, false],
+        ["main", {}, { outcome: "refused", reason: "ambiguous", deliveryId: "d-a" }, false],
+        ["main", {}, { outcome: "conflict", deliveryId: "d-c" }, false],
+        ["main", {}, { outcome: "refused", reason: "unsupported", deliveryId: "d-u" }, false],
+        ["main", { delivery: "steer" }, { outcome: "refused", reason: "unsupported" }, false],
+        ["main", {}, { outcome: "refused", reason: "invalid-receipt", deliveryId: "d-r" }, false],
+        ["main", {}, { outcome: "refused", reason: "wrong-instance", deliveryId: "d-i" }, false],
+        [
+          "side:open",
+          {},
+          { outcome: "refused", reason: "invalid-target", deliveryId: "d-t" },
+          false,
+        ],
+      ] as const;
+
+      const first = yield* Effect.scoped(
+        Effect.gen(function* () {
+          const a = yield* FactoryIntakeStore.open(dbPath);
+          const b = yield* FactoryIntakeStore.open(dbPath);
+          const observer = yield* Effect.acquireRelease(
+            Effect.sync(() => new NodeSqlite.DatabaseSync(dbPath, { readOnly: true })),
+            (db) => Effect.sync(() => db.close()),
+          );
+          const version = () => observer.prepare("PRAGMA data_version").get()?.data_version;
+          // Both handles read the same answer and neither commits, claims or settles anything.
+          const readBoth = (owner: Owner, limits: typeof all, instanceId = i) =>
+            Effect.gen(function* () {
+              const [rows, seen] = [everything(), version()];
+              const left = yield* a.deliveryHeads(instanceId, owner, limits);
+              const right = yield* b.deliveryHeads(instanceId, owner, limits);
+              assert.deepStrictEqual(right, left);
+              assert.deepStrictEqual([everything(), version()], [rows, seen]);
+              return left;
+            });
+
+          const m1 = yield* save(a, "m1");
+          const { storeIncarnation } = yield* a.inspect(i);
+          const unowned = { storeIncarnation, instanceId: i, epoch: "epoch-1", ordinal: 1 };
+          assert.deepStrictEqual(yield* readBoth(unowned, all), stale);
+          const e1 = yield* a.adoptOwner(i, { epoch: "epoch-1", expectedOrdinal: 0 });
+          if (e1.outcome !== "adopted") return assert.fail(`unexpected ${e1.outcome}`);
+          const owner = e1.owner;
+
+          // A new revision, source or author does not make a new conversation; side:main does.
+          const m2 = yield* save(b, "m2", { revisionId: "revision-2", actor: schedule });
+          const m3 = yield* save(a, "m3", { body: `\u0000${"🙂".repeat(4096)}š` });
+          const sideMain = yield* save(b, "side-main", { targetReservation: "side:main" });
+          const f2 = yield* save(a, "f2", { factoryId: "factory-2" });
+          yield* save(b, "f2-next", { factoryId: "factory-2" });
+          const steer = yield* save(a, "steer", { targetReservation: "side:s", delivery: "steer" });
+          const files = yield* save(a, "files", {
+            targetReservation: "side:f",
+            attachments: [attachment],
+          });
+          yield* save(b, "files-next", { targetReservation: "side:f" });
+          yield* save(b, "elsewhere", { instanceId: "instance-2", body: "x".repeat(65536) });
+          yield* claimed(b, f2, owner);
+          yield* finish(a, m1, owner, acceptedOf(m1, "d-m1"));
+
+          // A later claim or outcome behind an unresolved receipt, whatever its revision.
+          const order = (name: string) => ({ factoryId: `factory-${name}` });
+          const oA = yield* save(a, "oA", order("claim"));
+          const oB = yield* save(b, "oB", { ...order("claim"), revisionId: "revision-2" });
+          yield* claimed(a, oB, owner);
+          const pA = yield* save(a, "pA", order("ack"));
+          const pB = yield* save(b, "pB", order("ack"));
+          yield* finish(b, pB, owner, acceptedOf(pB, "d-pB"));
+          const qA = yield* save(a, "qA", order("both"));
+          const qB = yield* save(b, "qB", order("both"));
+          yield* claimed(a, qA, owner);
+          yield* claimed(b, qB, owner);
+          const rA = yield* save(a, "rA", order("refused"));
+          const rB = yield* save(b, "rB", order("refused"));
+          yield* finish(a, rB, owner, { outcome: "refused", reason: "invalid-receipt" });
+
+          const table: Array<Head> = [];
+          for (const [n, [target, extra, result, passes]] of refusals.entries()) {
+            const route = { factoryId: `factory-refusal-${n}`, targetReservation: target };
+            const refused = yield* save(a, `refused-${n}`, { ...route, ...extra });
+            const next = yield* save(b, `next-${n}`, route);
+            yield* finish(n % 2 ? a : b, refused, owner, result);
+            const reason = result.outcome === "conflict" ? "conflict" : result.reason;
+            table.push(passes ? head(next, "candidate") : head(refused, "refused", reason));
+          }
+
+          const heads = [
+            head(m2, "candidate"),
+            head(sideMain, "candidate"),
+            head(f2, "claimed"),
+            head(steer, "unsupported"),
+            head(files, "unsupported"),
+            head(oA, "out-of-order"),
+            head(pA, "out-of-order"),
+            head(qA, "out-of-order"),
+            head(rA, "out-of-order"),
+            ...table,
+          ];
+          const exact = charged(i);
+          const result = yield* readBoth(owner, exact);
+          assert.deepStrictEqual(result, observed(heads));
+          assert.deepStrictEqual(yield* readBoth(owner, all), observed(heads));
+          // Only IDs, positions and states leave the store: no body, target, claim or native ID.
+          if (result.outcome !== "observed") return assert.fail(result.outcome);
+          assert.deepStrictEqual(Object.keys(result), ["outcome", "heads"]);
+          for (const entry of result.heads)
+            assert.deepStrictEqual(Object.keys(entry), [
+              "receiptId",
+              "sequence",
+              "state",
+              "refusal",
+            ]);
+
+          // The budget is exact in rows and UTF-8 bytes, and either overrun answers nothing else.
+          const exhausted = { outcome: "exhausted" } as const;
+          for (const limits of [
+            { ...exact, maxBytes: exact.maxBytes - 1 },
+            { ...exact, maxReceipts: exact.maxReceipts - 1 },
+            { maxReceipts: 0, maxBytes: 0 },
+          ])
+            assert.deepStrictEqual(yield* readBoth(owner, limits), exhausted);
+
+          // Any other owner, instance or incarnation learns nothing, not even the hold.
+          for (const other of [
+            { ...owner, storeIncarnation: "other-store" },
+            { ...owner, instanceId: "instance-2" },
+            { ...owner, epoch: "epoch-0" },
+            { ...owner, ordinal: 2 },
+          ])
+            assert.deepStrictEqual(yield* readBoth(other, all), stale);
+          assert.deepStrictEqual(yield* readBoth(owner, all, "instance-2"), stale);
+          const invalid: Array<readonly [string, unknown, unknown]> = [
+            ["", owner, all],
+            [" ", owner, all],
+            ["\ud800", owner, all],
+            [i, { ...owner, ordinal: 0 }, all],
+            [i, { ...owner, epoch: " " }, all],
+            [i, { ...owner, instanceId: "\t" }, all],
+            ...[-1, 1.5, Number.NaN, Number.MAX_SAFE_INTEGER + 1, "1", undefined].flatMap(
+              (bad) =>
+                [
+                  [i, owner, { ...all, maxReceipts: bad }],
+                  [i, owner, { ...all, maxBytes: bad }],
+                ] as const,
+            ),
+          ];
+          for (const [instanceId, proof, limits] of invalid)
+            assert.isTrue(
+              yield* Effect.isFailure(a.deliveryHeads(instanceId, proof as Owner, limits as never)),
+            );
+
+          // An instance with nothing unresolved is clear, which is not an exhausted budget.
+          const x = "instance-3";
+          const ex = yield* b.adoptOwner(x, { epoch: "epoch-x", expectedOrdinal: 0 });
+          if (ex.outcome !== "adopted") return assert.fail(`unexpected ${ex.outcome}`);
+          const none = { maxReceipts: 0, maxBytes: 0 };
+          assert.deepStrictEqual(yield* readBoth(ex.owner, none, x), { outcome: "clear" });
+          const only = yield* save(a, "only", { instanceId: x });
+          assert.deepStrictEqual(yield* readBoth(ex.owner, none, x), exhausted);
+          yield* finish(a, only, ex.owner, acceptedOf(only, "d-only"));
+          assert.deepStrictEqual(yield* readBoth(ex.owner, charged(x), x), { outcome: "clear" });
+
+          // Any unreleased Stop holds the instance, even once resolved; Resume reads it again.
+          yield* b.stop(i, "stop-1", person);
+          const held = { outcome: "held", holdGeneration: 1 } as const;
+          assert.deepStrictEqual(yield* readBoth(owner, all), held);
+          assert.deepStrictEqual(yield* readBoth({ ...owner, epoch: "epoch-0" }, all), stale);
+          const stamped = yield* save(a, "stamped", order("held"));
+          assert.strictEqual(stamped.heldByGeneration, 1);
+          yield* a.resolveStop(i, settled(owner, "stop-1", 1));
+          assert.deepStrictEqual(yield* readBoth(owner, all), held);
+          const release = yield* b.resume({
+            instanceId: i,
+            stopId: "stop-1",
+            generation: 1,
+            releaseId: "release-1",
+            authority: human,
+          });
+          assert.strictEqual(release.outcome, "released");
+          const released = [...heads, head(stamped, "candidate")];
+          assert.deepStrictEqual(yield* readBoth(owner, all), observed(released));
+
+          // A successor sees the earlier claim as inherited and its own claim as current.
+          const e2 = yield* b.adoptOwner(i, { epoch: "epoch-2", expectedOrdinal: 1 });
+          if (e2.outcome !== "adopted") return assert.fail(`unexpected ${e2.outcome}`);
+          assert.deepStrictEqual(yield* readBoth(owner, all), stale);
+          yield* claimed(a, m2, e2.owner);
+          const successor = released.map((entry) =>
+            entry.receiptId === f2.receiptId
+              ? head(f2, "inherited")
+              : entry.receiptId === m2.receiptId
+                ? head(m2, "claimed")
+                : entry,
+          );
+          assert.deepStrictEqual(yield* readBoth(e2.owner, all), observed(successor));
+          return { owner: e2.owner, successor, m1, m2, m3, f2 };
+        }),
+      );
+
+      // A reopened handle reads the same snapshot.
+      const reopened = yield* Effect.scoped(
+        Effect.flatMap(FactoryIntakeStore.open(dbPath), (store) =>
+          store.deliveryHeads(i, first.owner, all),
+        ),
+      );
+      assert.deepStrictEqual(reopened, observed(first.successor));
+
+      // Every receipt of the instance is proven, resolved or hidden, or nothing is answered.
+      const damaged = [
+        [
+          `UPDATE factory_intake_receipt SET envelope_json = replace(envelope_json, '"main"', '"side:x"') WHERE request_id = 'm1'`,
+          false,
+        ],
+        [`UPDATE factory_intake_receipt SET body = 'changed' WHERE request_id = 'm3'`, false],
+        [`UPDATE factory_intake_receipt SET sequence = 9000 WHERE request_id = 'm3'`, false],
+        [
+          `UPDATE factory_intake_delivery SET claim_owner_ordinal = 9 WHERE receipt_id = '${first.f2.receiptId}'`,
+          false,
+        ],
+        [
+          `UPDATE factory_intake_delivery SET outcome_json = replace(outcome_json, '${first.m1.receiptId}', '${first.m2.receiptId}') WHERE receipt_id = '${first.m1.receiptId}'`,
+          false,
+        ],
+        [`UPDATE factory_intake_receipt SET body = 'changed' WHERE request_id = 'elsewhere'`, true],
+      ] as const;
+      for (const [index, [sql, unrelated]] of damaged.entries()) {
+        const path = NodePath.join(factoryDir, `heads-damaged-${index}.sqlite`);
+        NodeFS.copyFileSync(dbPath, path);
+        const writer = new NodeSqlite.DatabaseSync(path);
+        writer.exec(sql);
+        assert.strictEqual(writer.prepare("SELECT changes() AS n").get()?.n, 1, sql);
+        writer.close();
+        const before = readRows(path, "SELECT * FROM factory_intake_delivery ORDER BY receipt_id");
+        const answer = yield* Effect.scoped(
+          Effect.flatMap(FactoryIntakeStore.open(path), (store) =>
+            Effect.exit(store.deliveryHeads(i, first.owner, all)),
+          ),
+        );
+        if (unrelated) assert.deepStrictEqual(answer, Exit.succeed(observed(first.successor)), sql);
+        else assert.isTrue(Exit.isFailure(answer), sql);
+        assert.deepStrictEqual(
+          readRows(path, "SELECT * FROM factory_intake_delivery ORDER BY receipt_id"),
+          before,
+          sql,
+        );
+      }
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+);
+
 it.effect("upgrades an authentic v1 copy into a new v2 file and refuses anything else", () =>
   Effect.gen(function* () {
     const { factoryDir, attachment } = yield* fixture;
