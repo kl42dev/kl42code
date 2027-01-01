@@ -10,6 +10,7 @@ import {
   FactoryNativeRefusal,
   openFactoryCatalog,
   readFactoryCatalogMark,
+  recordFactoryObservation,
   type FactoryCatalogOwner,
   type FactoryDefinitionCommand,
   type FactoryDeliveryGate,
@@ -206,7 +207,7 @@ function makeWorld() {
     track({ close: () => writer[Symbol.dispose]() });
     return writer;
   };
-  // Synthetic new-instance authority: only the world's first successful open may create its catalog.
+  // Synthetic new-instance authority: only the world's first successful record may create its catalog.
   let fresh = true;
   // T3 stand-in: the owner that first delivered a receipt claimed it, and every later delivery presents that claim.
   const claims = new Map<string, FactoryReceiptClaim>();
@@ -217,24 +218,30 @@ function makeWorld() {
       intakeIncarnation: owner.intakeIncarnation,
       holdsLease: owner.holdsLease,
     });
+  /** The leased process records what it observed before it asks T3 to adopt it. */
+  const record = (owner: FactoryCatalogOwner, observation: ControlContinuity, create = fresh) => {
+    const mark = recordFactoryObservation({
+      path: catalogPath,
+      instanceId,
+      intakeIncarnation: owner.intakeIncarnation,
+      holdsLease: owner.holdsLease,
+      create,
+      observation,
+    });
+    fresh = false;
+    return mark;
+  };
   const open = (
     owner: FactoryCatalogOwner = lease(EPOCH_1),
     writer: FactoryNativeWriter = native(),
     observed?: Adoption,
+    recorded = true,
   ) => {
     const { pre, post } = observed ?? adoptionOf(peek(owner), owner);
+    if (recorded) record(owner, pre);
     const handle = track(
-      openFactoryCatalog({
-        path: catalogPath,
-        instanceId,
-        owner,
-        writer,
-        create: fresh,
-        pre,
-        post,
-      }),
+      openFactoryCatalog({ path: catalogPath, instanceId, owner, writer, pre, post }),
     );
-    fresh = false;
     const claimOf = (saved: FactorySavedInput) => {
       const key = JSON.stringify([saved.receiptId, saved.sequence]);
       if (!claims.has(key)) claims.set(key, claimBy(owner, saved));
@@ -254,7 +261,7 @@ function makeWorld() {
     for (const handle of handles.toReversed()) handle.close();
     temp.remove();
   };
-  return { temp, catalogPath, open, peek, native, raw, [Symbol.dispose]: dispose };
+  return { temp, catalogPath, open, record, peek, native, raw, [Symbol.dispose]: dispose };
 }
 type Catalog = ReturnType<ReturnType<typeof makeWorld>["open"]>;
 
@@ -320,23 +327,18 @@ const markOf = (
 
 /**
  * T3 stand-in for owner cases: observes the stored mark, adopts `owner` as the next row after any failed boots, and
- * observes again from the first observation. An owner T3 would never adopt gets a forged history for the catalog.
+ * observes again from the first observation. An owner T3 would never adopt gets a forged second observation.
  */
 const adoptionOf = (stored: ControlMark | null, owner: FactoryCatalogOwner) => {
   const next = owner.epoch - 1;
-  const reachable =
-    stored === null ||
-    (stored.storeIncarnation === owner.intakeIncarnation &&
-      (stored.ownerOrdinal < owner.epoch ||
-        (stored.ownerOrdinal === owner.epoch && stored.ownerEpoch === owner.leaseEpoch)));
-  const checked = reachable ? stored : markOf(owner, next, next, next === 0 ? null : "forged");
-  const from = checked ?? markOf(owner, 0, 0, null);
+  const from = stored ?? markOf(owner, 0, 0, null);
   const booted =
     from.ownerOrdinal < next
       ? markOf(owner, from.sequence + next - from.ownerOrdinal, next, `failed-${next}`)
       : from;
-  const latest = booted.ownerOrdinal === owner.epoch ? booted : markOf(owner, booted.sequence + 1);
-  return { pre: continuous(checked, booted), post: continuous(booted, latest) };
+  const named = booted.ownerOrdinal === owner.epoch && booted.ownerEpoch === owner.leaseEpoch;
+  const latest = named ? booted : markOf(owner, booted.sequence + 1);
+  return { pre: continuous(stored, booted), post: continuous(booted, latest) };
 };
 type Adoption = { readonly pre: ControlContinuity; readonly post: ControlContinuity };
 const FIRST = adoptionOf(null, lease(EPOCH_1));
@@ -773,8 +775,9 @@ it("fences a superseded epoch for good, defers its acknowledgement and leaves it
   expect(fourth.define(definition("factory-a", "rev-a3", "rev-a2"))).toEqual(stale);
   expect(await fourth.lookupReceipt(REAL_F1_MAIN, reader(REAL_F1_MAIN))).toEqual(stale);
   expect.soft(() => fourth.inspect()).toThrow(expect.objectContaining({ code: "stale-owner" }));
+  // An installed lease that the recorded owner at the same ordinal contradicts is no catalog.
   expect(() => world.open(lease(4), writer)).toThrow(
-    expect.objectContaining({ code: "owner-reused" }),
+    expect.objectContaining({ code: "not-a-catalog" }),
   );
   const missing = world.raw();
   missing.exec("DELETE FROM factory_catalog_meta");
@@ -792,7 +795,7 @@ const files = (world: ReturnType<typeof makeWorld>) =>
       NodeFS.readFileSync(world.catalogPath + suffix),
   );
 
-it("adopts an existing catalog only across two continuous observations and keeps its mark through every refusal", () => {
+it("adopts an existing catalog only from its recorded first observation and keeps that record through every refusal", () => {
   using world = makeWorld();
   using writer = world.native();
   const [first, second, third] = [lease(EPOCH_1), lease(EPOCH_2), lease(3)];
@@ -804,8 +807,9 @@ it("adopts an existing catalog only across two continuous observations and keeps
   const held2 = markOf(second, 3, EPOCH_1, "lease-1", "stop-2");
   const adopted = markOf(second, 3);
   const altered = { ...stored, digest: sha("other") };
-  const before = files(world);
-  const refusals: Array<[string, FactoryCatalogOwner, ControlContinuity, ControlContinuity]> = [
+  const refusals: Array<
+    [string, FactoryCatalogOwner, ControlContinuity, ControlContinuity, boolean?]
+  > = [
     [
       "control-rewound",
       second,
@@ -878,34 +882,129 @@ it("adopts an existing catalog only across two continuous observations and keeps
       continuous(stored, held),
       continuous(held, { ...adopted, sequence: 1 }),
     ],
+    // Continuous from the stored mark, but never recorded before the adoption.
+    ["control-unproven", second, continuous(stored, held), continuous(held, adopted), false],
+    // The recorded mark, reached by no history.
+    [
+      "control-unproven",
+      second,
+      continuous(altered, stored),
+      continuous(stored, markOf(second, 2)),
+      false,
+    ],
+    [
+      "control-unproven",
+      second,
+      continuous(null, stored),
+      continuous(stored, markOf(second, 2)),
+      false,
+    ],
   ];
-  for (const [code, owner, pre, post] of refusals) {
+  // Each row first records its first observation, as the daemon must, in a catalog of its own.
+  for (const [code, owner, pre, post, recorded = true] of refusals) {
+    using row = makeWorld();
+    const rowWriter = row.native();
+    row.open(first, rowWriter, created).close();
+    let refusal: unknown = null;
+    try {
+      if (recorded) row.record(owner, pre);
+    } catch (cause) {
+      refusal = cause;
+    }
+    const mark = row.peek();
+    const before = files(row);
     expect
-      .soft(() => world.open(owner, writer, { pre, post }))
+      .soft(() => {
+        if (refusal !== null) throw refusal;
+        row.open(owner, rowWriter, { pre, post }, false);
+      })
       .toThrow(expect.objectContaining({ code }));
-    expect.soft(files(world)).toEqual(before);
+    // A refused open never lowers or erases the committed record.
+    expect.soft(files(row)).toEqual(before);
+    expect.soft(row.peek()).toEqual(mark);
   }
+
+  // A record that does not continue the stored mark is refused and writes nothing.
+  using data = world.raw();
+  const version = () => data.prepare("PRAGMA data_version").get()!.data_version;
+  const other = lease(EPOCH_2, true, "lease-2", "intake-incarnation-2");
+  const records: Array<[string, ControlContinuity, FactoryCatalogOwner?]> = [
+    ["control-rewound", { outcome: "regressed", checked: stored }],
+    ["control-forked", { outcome: "forked", checked: stored }],
+    ["control-unproven", { outcome: "forked", checked: { ...stored, instanceId: "another" } }],
+    ["control-unproven", { outcome: "exhausted", checked: stored }],
+    ["control-unproven", continuous(altered, held)],
+    ["control-unproven", continuous(null, held)],
+    ["control-unproven", continuous(stored, markOf(second, 0, 0, null))],
+    ["control-unproven", continuous(stored, { ...held, instanceId: "instance-2" })],
+    ["control-unproven", continuous(stored, held), other],
+    [
+      "stale-incarnation",
+      continuous(markOf(other, 1, 1, "lease-1"), markOf(other, 2, 1, "lease-1")),
+      other,
+    ],
+    ["stale-owner", continuous(stored, held), lease(EPOCH_2, false)],
+  ];
+  const before = files(world);
+  const unrecorded = version();
+  for (const [code, observation, owner = second] of records) {
+    expect.soft(() => world.record(owner, observation)).toThrow(expect.objectContaining({ code }));
+  }
+  expect(files(world)).toEqual(before);
+  expect(version()).toBe(unrecorded);
   expect(world.peek()).toEqual(stored);
   expect(catalog.define(definition("factory-a", "rev-a1")).outcome).toBe("saved");
 
-  // Failed boots moved T3 past the stored owner; the next lease is adopted with the owner and mark together.
+  // B records the Stop it saw without touching the owner, whose older mark no longer advances.
+  const owned = catalog.inspect();
+  expect(world.record(second, continuous(stored, held))).toEqual(held);
+  expect(world.peek()).toEqual(held);
+  expect(catalog.inspect()).toEqual(owned);
+  expect(() => catalog.advance(continuous(stored, held2))).toThrow(
+    expect.objectContaining({ code: "control-unproven" }),
+  );
+  // After an exit the next boot records the same observation again without updating a row.
+  const guard =
+    "CREATE TRIGGER no_rewrite BEFORE UPDATE ON factory_catalog_meta BEGIN SELECT RAISE(ABORT, 'rewrite'); END";
+  data.exec(guard);
+  expect(world.record(third, continuous(held, held))).toEqual(held);
+  data.exec("DROP TRIGGER no_rewrite");
+
+  // T3 adopted B, whose boot failed; C records that owner, which fences A's handle and installs nobody.
   const booted = markOf(third, 3, EPOCH_2, "lease-2");
-  const taken = markOf(third, 4);
-  using data = world.raw();
-  const version = () => data.prepare("PRAGMA data_version").get()!.data_version;
-  const current = world.open(third, writer, {
-    pre: continuous(stored, booted),
-    post: continuous(booted, taken),
-  });
-  expect(world.peek(third)).toEqual(taken);
-  expect(current.inspect()).toMatchObject({ epoch: 3, leaseEpoch: "lease-3" });
+  expect(world.record(third, continuous(held, booted))).toEqual(booted);
   expect(catalog.define(definition("factory-a", "rev-a2", "rev-a1"))).toEqual({
     outcome: "deferred",
     reason: "stale-owner",
   });
-  // The same owner reopens at its own mark without a write.
+  for (const touch of [
+    () => catalog.advance(continuous(booted, booted)),
+    () => catalog.inspect(),
+  ]) {
+    expect.soft(touch).toThrow(expect.objectContaining({ code: "stale-owner" }));
+  }
+  // B's lease, named only by T3's history, has no catalog to reopen.
+  expect(() =>
+    world.open(second, writer, {
+      pre: continuous(booted, booted),
+      post: continuous(booted, booted),
+    }),
+  ).toThrow(expect.objectContaining({ code: "control-unproven" }));
+  expect(writer.counts()).toEqual({ conversations: 0, submissions: 0 });
+
+  // The next lease is adopted with the owner and mark together.
+  const taken = markOf(third, 4);
+  const current = world.open(third, writer, {
+    pre: continuous(booted, booted),
+    post: continuous(booted, taken),
+  });
+  expect(world.peek(third)).toEqual(taken);
+  expect(current.inspect()).toMatchObject({ epoch: 3, leaseEpoch: "lease-3" });
+  // The same owner records and reopens at its own mark without a write.
   const at = version();
+  data.exec(guard);
   world.open(third, writer, { pre: continuous(taken, taken), post: continuous(taken, taken) });
+  data.exec("DROP TRIGGER no_rewrite");
   expect(version()).toBe(at);
 
   const reused = markOf(third, 5, 4, third.leaseEpoch);
@@ -923,85 +1022,105 @@ it("adopts an existing catalog only across two continuous observations and keeps
     }),
   ).toThrow(expect.objectContaining({ code: "control-unproven" }));
   expect(version()).toBe(at);
+
+  // The same owner reopens after a later Stop, recorded first, and keeps its row.
+  const later = markOf(third, 5, 3, "lease-3", "stop-3");
+  world.open(third, writer, { pre: continuous(taken, later), post: continuous(later, later) });
+  expect(world.peek(third)).toEqual(later);
+  expect(current.inspect()).toMatchObject({ epoch: 3, leaseEpoch: "lease-3" });
+
+  // A record committed before its lease dropped stays, and its caller learns the lease is gone.
+  let calls = 0;
+  const stop = markOf(third, 6, 3, "lease-3", "stop-4");
+  expect(() =>
+    world.record(
+      lease(4, () => ++calls === 1),
+      continuous(later, stop),
+    ),
+  ).toThrow(expect.objectContaining({ code: "stale-owner" }));
+  expect(calls).toBe(2);
+  expect(world.peek(third)).toEqual(stop);
+  expect(writer.counts()).toEqual({ conversations: 0, submissions: 0 });
 });
 
-it("creates a catalog only with new-instance authority over unclaimed history, checked before any file", () => {
+it("creates a catalog only by recording unowned, unclaimed history under new-instance authority", () => {
   using world = makeWorld();
   using writer = world.native();
   const owner = lease(3);
-  // Two failed boots and some ownerless history came first.
+  // A held Stop and some receipts came before any adoption.
+  const history = markOf(owner, 5, 0, null, "stop-1");
   const booted = markOf(owner, 7, EPOCH_2, "lease-2");
-  const adopted = markOf(owner, 8);
   const reused = markOf(owner, 7, EPOCH_2, owner.leaseEpoch);
-  const create = (
-    path: string,
-    pre: ControlContinuity,
-    post: ControlContinuity,
-    authority = true,
-  ) =>
-    openFactoryCatalog({
-      path,
-      instanceId,
-      owner,
-      writer,
-      create: authority,
-      pre,
-      post,
-    });
-  const attempts: Array<[string, ControlContinuity, ControlContinuity, boolean?]> = [
-    ["catalog-missing", continuous(null, booted), continuous(booted, adopted), false],
-    ["catalog-missing", continuous(null, booted, true), continuous(booted, adopted)],
-    ["catalog-missing", continuous(null, booted), continuous(booted, adopted, true)],
-    // A stored mark says a catalog existed here.
-    [
-      "catalog-missing",
-      continuous(markOf(owner, 2, 1, "lease-1"), booted),
-      continuous(booted, adopted),
-    ],
-    ["control-unproven", continuous(null, booted), continuous(null, adopted)],
-    // Observed only after T3 adopted this owner.
-    ["control-unproven", continuous(null, adopted), continuous(adopted, adopted)],
-    ["control-unproven", continuous(null, reused), continuous(reused, adopted)],
+  const attempts: Array<[string, ControlContinuity, boolean?]> = [
+    ["catalog-missing", continuous(null, history), false],
+    ["catalog-missing", continuous(null, history, true)],
+    // A stored mark says a catalog existed here, owned or not.
+    ["catalog-missing", continuous(markOf(owner, 2, 1, "lease-1"), booted)],
+    ["catalog-missing", continuous(markOf(owner, 4, 0, null), history)],
+    // Adopted history, even after boots that failed before any record.
+    ["catalog-missing", continuous(null, booted)],
+    ["catalog-missing", continuous(null, reused)],
     // Positions no history has: an owner without its epoch, and an ordinal beyond its sequence.
-    [
-      "control-unproven",
-      continuous(null, markOf(owner, 6, 2, null)),
-      continuous(markOf(owner, 6, 2, null), adopted),
-    ],
-    [
-      "control-unproven",
-      continuous(null, markOf(owner, 1, 2)),
-      continuous(markOf(owner, 1, 2), adopted),
-    ],
+    ["control-unproven", continuous(null, markOf(owner, 6, 2, null))],
+    ["control-unproven", continuous(null, markOf(owner, 1, 2))],
+    ["control-unproven", { outcome: "exhausted", checked: null }],
   ];
-  for (const [code, pre, post, authority] of attempts) {
+  for (const [code, observation, authority = true] of attempts) {
     expect
-      .soft(() => create(world.catalogPath, pre, post, authority))
+      .soft(() => world.record(owner, observation, authority))
       .toThrow(expect.objectContaining({ code }));
     expect.soft(catalogFiles(world)).toEqual([]);
   }
-  create(world.catalogPath, continuous(null, booted), continuous(booted, adopted)).close();
+  // No open creates a catalog, whatever authority its caller claims.
+  const legacy = { create: true };
+  for (const authority of [{}, legacy]) {
+    expect
+      .soft(() =>
+        openFactoryCatalog({
+          path: world.catalogPath,
+          instanceId,
+          owner: lease(EPOCH_1),
+          writer,
+          ...authority,
+          pre: continuous(null, history),
+          post: continuous(history, markOf(lease(EPOCH_1), 6)),
+        }),
+      )
+      .toThrow(expect.objectContaining({ code: "catalog-missing" }));
+    expect.soft(catalogFiles(world)).toEqual([]);
+  }
+
+  expect(world.record(owner, continuous(null, history))).toEqual(history);
+  expect(world.peek()).toEqual(history);
+  // Two boots failed after their records, once T3 had adopted their leases.
+  const failed = markOf(owner, 6, EPOCH_1, "lease-1");
+  expect(world.record(owner, continuous(history, failed))).toEqual(failed);
+  expect(world.record(owner, continuous(failed, booted))).toEqual(booted);
+  // An unowned catalog never takes a claim, recorded or opened.
+  const adopted = markOf(owner, 8);
+  expect(() => world.record(owner, continuous(booted, booted, true))).toThrow(
+    expect.objectContaining({ code: "catalog-missing" }),
+  );
+  for (const [pre, post] of [
+    [continuous(booted, booted, true), continuous(booted, adopted)],
+    [continuous(booted, booted), continuous(booted, adopted, true)],
+  ] as const) {
+    expect
+      .soft(() => world.open(owner, writer, { pre, post }, false))
+      .toThrow(expect.objectContaining({ code: "catalog-missing" }));
+  }
+  expect(world.peek()).toEqual(booted);
+  const catalog = world.open(owner, writer, {
+    pre: continuous(booted, booted),
+    post: continuous(booted, adopted),
+  });
   expect(world.peek(owner)).toEqual(adopted);
-  const ownerless = NodePath.join(world.temp.path, "ownerless.sqlite");
-  const history = markOf(owner, 5, 0, null);
-  const first = markOf(lease(EPOCH_1), 6);
-  openFactoryCatalog({
-    path: ownerless,
-    instanceId,
-    owner: lease(EPOCH_1),
-    writer,
-    create: true,
-    pre: continuous(null, history),
-    post: continuous(history, first),
-  }).close();
-  expect(
-    readFactoryCatalogMark({
-      path: ownerless,
-      instanceId,
-      intakeIncarnation: INCARNATION,
-      holdsLease: () => true,
-    }),
-  ).toEqual(first);
+  expect(catalog.inspect()).toMatchObject({ epoch: 3, leaseEpoch: "lease-3" });
+  // A repeated create request finds the file and cannot start again from the first history.
+  expect(() => world.record(owner, continuous(null, history), true)).toThrow(
+    expect.objectContaining({ code: "control-unproven" }),
+  );
+  expect(world.peek(owner)).toEqual(adopted);
 });
 
 it("advances its own mark only from the stored mark and never behind a superseding owner", () => {
@@ -1082,6 +1201,9 @@ it("reads the stored mark passively under the lease and tells a missing catalog 
   NodeFS.rmSync(world.catalogPath + "-wal");
   expect(catalogFiles(world)).toEqual([]);
 
+  // A recorded new instance has no owner yet, and its mark is the history it observed.
+  expect(world.record(lease(EPOCH_1), FIRST.pre)).toEqual(FIRST.pre.latest);
+  expect(world.peek()).toEqual(FIRST.pre.latest);
   const catalog = world.open(lease(EPOCH_1), writer);
   expect(world.peek()).toEqual(FIRST.post.latest);
   expect(
@@ -1186,45 +1308,73 @@ const latestOf = (observation: ControlContinuity) => {
   return observation.latest;
 };
 
-it("binds owner and mark to T3's real observations and refuses a Stop lost between them", () => {
+it("records each real first observation before adoption, so a Stop lost after it blocks every later boot", () => {
   using world = makeWorld();
   using writer = world.native();
   using control = realControl();
   const boot = (owner: FactoryCatalogOwner, restore = () => {}) => {
     const pre = control.observe(world.peek(owner));
+    world.record(owner, pre);
     restore();
     control.adopt(owner.leaseEpoch);
     return { pre, post: control.observe(latestOf(pre)) };
   };
-  const catalog = world.open(lease(EPOCH_1), writer, boot(lease(EPOCH_1)));
+  const catalog = world.open(lease(EPOCH_1), writer, boot(lease(EPOCH_1)), false);
   expect(world.peek()).toMatchObject({ sequence: 1, ownerOrdinal: 1, ownerEpoch: "lease-1" });
   control.stop("stop-1");
   expect(catalog.advance(control.observe(world.peek()))).toMatchObject({
     outcome: "advanced",
     mark: { sequence: 2, ownerOrdinal: 1 },
   });
-  // The next boot sees a second Stop that an in-place restore drops before T3 adopts the next lease.
+  // The next boot records a second Stop that an in-place restore drops before T3 adopts the next lease.
   control.stop("stop-2");
   const stored = world.peek();
   const lost = boot(lease(EPOCH_2), () => control.unstop("stop-2"));
   expect(lost.post.outcome).toBe("forked");
-  expect(() => world.open(lease(EPOCH_2), writer, lost)).toThrow(
+  const recorded = world.peek();
+  expect.soft(recorded).toEqual(latestOf(lost.pre));
+  expect.soft(recorded).toMatchObject({ sequence: 3, ownerOrdinal: 1, ownerEpoch: "lease-1" });
+  const before = files(world);
+  expect(() => world.open(lease(EPOCH_2), writer, lost, false)).toThrow(
     expect.objectContaining({ code: "control-forked" }),
   );
-  // From the stored mark alone the same history is continuous; observed after the adoption, it is refused.
+  // From the earlier mark the restored history is continuous, but that mark no longer proves anything.
   const late = control.observe(stored);
   expect(late.outcome).toBe("continuous");
   expect(() =>
     world.open(lease(EPOCH_2), writer, { pre: late, post: control.observe(latestOf(late)) }),
   ).toThrow(expect.objectContaining({ code: "control-unproven" }));
-  expect(world.peek()).toEqual(stored);
-  // The gap: a later boot starts from that stored mark and cannot see what the restore removed.
-  world.open(lease(3), writer, boot(lease(3)));
-  expect(world.peek(lease(3))).toMatchObject({
-    sequence: 4,
-    ownerOrdinal: 3,
-    ownerEpoch: "lease-3",
-  });
+  // Every later boot, with the same lease or a new one, starts from the record and stops before adoption,
+  // where a boot from the older mark would adopt and open.
+  expect
+    .soft(() => world.record(lease(EPOCH_2), control.observe(world.peek())))
+    .toThrow(expect.objectContaining({ code: "control-forked" }));
+  expect(() => world.open(lease(3), writer, boot(lease(3)), false)).toThrow(
+    expect.objectContaining({ code: "control-forked" }),
+  );
+  expect(files(world)).toEqual(before);
+  expect(world.peek()).toEqual(recorded);
+  expect(writer.counts()).toEqual({ conversations: 0, submissions: 0 });
+
+  // A new instance that records a Stop and exits: the restored history cannot be recreated from empty.
+  using fresh = makeWorld();
+  using again = realControl();
+  again.stop("stop-1");
+  const first = again.observe(null);
+  expect(fresh.record(lease(EPOCH_1), first)).toEqual(latestOf(first));
+  again.unstop("stop-1");
+  expect(() => fresh.record(lease(EPOCH_1), again.observe(fresh.peek()))).toThrow(
+    expect.objectContaining({ code: "control-rewound" }),
+  );
+  expect(() => fresh.record(lease(EPOCH_1), again.observe(null), true)).toThrow(
+    expect.objectContaining({ code: "control-unproven" }),
+  );
+  again.adopt("lease-1");
+  const post = again.observe(latestOf(again.observe(null)));
+  expect(() =>
+    fresh.open(lease(EPOCH_1), fresh.native(), { pre: again.observe(null), post }, false),
+  ).toThrow(expect.objectContaining({ code: "control-unproven" }));
+  expect(fresh.peek()).toEqual(latestOf(first));
 });
 
 it("keeps two factories on one worker and lets only scheduler provenance allocate a fresh side", async () => {
@@ -1418,9 +1568,9 @@ it("defers without new work while stopped, held, ungranted, stale, waiting on a 
   // A lease lost after the reservation stops before the native writer and before any acknowledgement.
   using lossy = world.native();
   let calls = 0;
-  // Two checks for the passive read, one for the open and one before the reservation.
+  // Two checks each for the passive read and the record, one for the open and one before the reservation.
   const dropping = world.open(
-    lease(EPOCH_1, () => ++calls <= 4),
+    lease(EPOCH_1, () => ++calls <= 6),
     lossy,
   );
   expect(await dropping.deliver(saved, gate())).toEqual({
@@ -2299,6 +2449,33 @@ it("requires the lease before creating, adopting or touching a private catalog f
   expect(() => world.open(lease(EPOCH_1, false), writer)).toThrow(
     expect.objectContaining({ code: "stale-owner" }),
   );
+  const recordAt = (path: string, extra: object = { create: true }) =>
+    recordFactoryObservation({
+      path,
+      instanceId,
+      intakeIncarnation: INCARNATION,
+      holdsLease: () => true,
+      observation: FIRST.pre,
+      ...extra,
+    });
+  for (const extra of [
+    { create: false, holdsLease: () => false },
+    { create: true, holdsLease: () => false },
+  ]) {
+    expect
+      .soft(() => recordAt(world.catalogPath, extra))
+      .toThrow(expect.objectContaining({ code: "stale-owner" }));
+  }
+  for (const [path, extra] of [
+    ["catalog.sqlite", {}],
+    [world.catalogPath, { instanceId: "" }],
+    [world.catalogPath, { intakeIncarnation: "intake incarnation" }],
+    [world.catalogPath, { holdsLease: undefined }],
+  ] as const) {
+    expect
+      .soft(() => recordAt(path, { create: true, ...extra }))
+      .toThrow("Invalid Factory catalog options");
+  }
   for (const bad of [
     { path: "catalog.sqlite", epoch: 1 },
     { path: ":memory:", epoch: 1 },
@@ -2335,7 +2512,6 @@ it("requires the lease before creating, adopting or touching a private catalog f
           instanceId,
           owner,
           writer,
-          create: true,
           ...FIRST,
         }),
       )
@@ -2344,16 +2520,7 @@ it("requires the lease before creating, adopting or touching a private catalog f
   // Without new-instance authority a missing catalog is refused, and nothing is created.
   for (const authority of [{}, { create: false }]) {
     expect
-      .soft(() =>
-        openFactoryCatalog({
-          path: world.catalogPath,
-          instanceId,
-          owner: lease(1),
-          writer,
-          ...FIRST,
-          ...authority,
-        }),
-      )
+      .soft(() => recordAt(world.catalogPath, authority))
       .toThrow(expect.objectContaining({ code: "catalog-missing" }));
   }
   expect(NodeFS.readdirSync(world.temp.path).filter((name) => name.startsWith("catalog"))).toEqual(
@@ -2363,18 +2530,7 @@ it("requires the lease before creating, adopting or touching a private catalog f
     const path = NodePath.join(world.temp.path, "lost" + suffix + ".sqlite");
     const bytes = Buffer.from("orphaned");
     NodeFS.writeFileSync(path + suffix, bytes, { mode: 0o600 });
-    expect
-      .soft(() =>
-        openFactoryCatalog({
-          path,
-          instanceId,
-          owner: lease(1),
-          writer,
-          create: true,
-          ...FIRST,
-        }).close(),
-      )
-      .toThrow(expect.objectContaining({ code: "not-a-catalog" }));
+    expect.soft(() => recordAt(path)).toThrow(expect.objectContaining({ code: "not-a-catalog" }));
     expect.soft(NodeFS.existsSync(path)).toBe(false);
     expect
       .soft(NodeFS.existsSync(path + suffix) && NodeFS.readFileSync(path + suffix))
@@ -2403,8 +2559,8 @@ it("requires the lease before creating, adopting or touching a private catalog f
   const handle = world.open(probe, writer);
   handle.define(definition("factory-a", "rev-a1"));
   handle.close();
-  // Two for the passive read, one for the open and one for the definition.
-  expect(locked).toEqual([false, false, false, false]);
+  // Two each for the passive read and the record, one for the open and one for the definition.
+  expect(locked).toEqual([false, false, false, false, false, false]);
 });
 
 it("verifies the file, its sidecars, version and instance before reading or mutating", async () => {
@@ -2497,6 +2653,15 @@ it("verifies the file, its sidecars, version and instance before reading or muta
   expect(() => reopen(lease(EPOCH_2, true, "other"))).toThrow(
     expect.objectContaining({ code: "owner-reused" }),
   );
+  expect(() =>
+    recordFactoryObservation({
+      path: crash,
+      instanceId,
+      intakeIncarnation: INCARNATION,
+      holdsLease: () => true,
+      observation: FIRST.pre,
+    }),
+  ).toThrow(expect.objectContaining({ code: "control-unproven" }));
   expect.soft(NodeFS.readFileSync(crash).equals(priorMain)).toBe(true);
   expect
     .soft(NodeFS.existsSync(crash + "-wal") && NodeFS.readFileSync(crash + "-wal").equals(priorWal))
@@ -2517,19 +2682,21 @@ it("verifies the file, its sidecars, version and instance before reading or muta
     before.subarray(0, 100),
   ]) {
     NodeFS.writeFileSync(existing, bytes, { mode: 0o600 });
-    for (const create of [false, true]) {
-      expect
-        .soft(() =>
-          openFactoryCatalog({
+    for (const attempt of [
+      () => openFactoryCatalog({ path: existing, instanceId, owner: lease(1), writer, ...FIRST }),
+      ...[false, true].map(
+        (create) => () =>
+          recordFactoryObservation({
             path: existing,
             instanceId,
-            owner: lease(1),
-            writer,
+            intakeIncarnation: INCARNATION,
+            holdsLease: () => true,
             create,
-            ...FIRST,
+            observation: FIRST.pre,
           }),
-        )
-        .toThrow(expect.objectContaining({ code: "not-a-catalog" }));
+      ),
+    ]) {
+      expect.soft(attempt).toThrow(expect.objectContaining({ code: "not-a-catalog" }));
       expect.soft(NodeFS.readFileSync(existing)).toEqual(bytes);
     }
     NodeFS.rmSync(existing);
@@ -2543,18 +2710,11 @@ it("verifies the file, its sidecars, version and instance before reading or muta
     INSERT INTO factory_catalog_meta VALUES (1, '${instanceId}', 1);
     PRAGMA application_id = ${0x54334643};`);
   NodeFS.chmodSync(existing, 0o600);
-  for (const version of [2, 3, 4]) {
+  for (const version of [2, 3, 4, 5]) {
     legacy.exec(`PRAGMA user_version = ${version}`);
     expect
       .soft(() =>
-        openFactoryCatalog({
-          path: existing,
-          instanceId,
-          owner: lease(1),
-          writer,
-          create: true,
-          ...FIRST,
-        }),
+        openFactoryCatalog({ path: existing, instanceId, owner: lease(1), writer, ...FIRST }),
       )
       .toThrow(expect.objectContaining({ code: "not-a-catalog" }));
   }
@@ -2607,16 +2767,40 @@ it("verifies the file, its sidecars, version and instance before reading or muta
     db.close();
   };
   const mark = world.peek();
+  const unchecked = "PRAGMA ignore_check_constraints = ON; UPDATE factory_catalog_meta SET";
   for (const [sql, undo] of [
-    ["PRAGMA user_version = 3", "PRAGMA user_version = 4"],
+    ["PRAGMA user_version = 4", "PRAGMA user_version = 5"],
     [
-      "PRAGMA ignore_check_constraints = ON; INSERT INTO factory_catalog_meta SELECT 2,instance_id,owner_epoch,owner_lease,intake_incarnation,mark_sequence,mark_digest FROM factory_catalog_meta",
+      "PRAGMA ignore_check_constraints = ON; INSERT INTO factory_catalog_meta SELECT 2, instance_id, owner_epoch, owner_lease, intake_incarnation, mark_sequence, mark_owner_ordinal, mark_owner_epoch, mark_digest FROM factory_catalog_meta",
       "DELETE FROM factory_catalog_meta WHERE singleton = 2",
     ],
-    // Marks no observation produced.
+    // Marks and owners no history produced, each breaking one rule: an installed owner ahead of the observed one,
+    // an observed owner ahead of the sequence, one ordinal with two leases and one lease at two ordinals.
     [
-      "PRAGMA ignore_check_constraints = ON; UPDATE factory_catalog_meta SET owner_epoch = mark_sequence + 1",
-      "UPDATE factory_catalog_meta SET owner_epoch = 1",
+      `${unchecked} owner_epoch = 2, owner_lease = 'lease-2'`,
+      `${unchecked} owner_epoch = 1, owner_lease = 'lease-1'`,
+    ],
+    [
+      `${unchecked} mark_owner_ordinal = 2, mark_owner_epoch = 'lease-2'`,
+      `${unchecked} mark_owner_ordinal = 1, mark_owner_epoch = 'lease-1'`,
+    ],
+    [`${unchecked} mark_owner_epoch = 'lease-x'`, `${unchecked} mark_owner_epoch = 'lease-1'`],
+    [
+      `${unchecked} mark_owner_ordinal = 2, mark_sequence = 2`,
+      `${unchecked} mark_owner_ordinal = 1, mark_sequence = 1`,
+    ],
+    // An owner without its lease, no owner with one, and an observed owner without its lease.
+    [
+      `${unchecked} owner_lease = NULL, mark_owner_ordinal = 2, mark_owner_epoch = 'lease-2', mark_sequence = 2`,
+      `${unchecked} owner_lease = 'lease-1', mark_owner_ordinal = 1, mark_owner_epoch = 'lease-1', mark_sequence = 1`,
+    ],
+    [
+      `${unchecked} owner_epoch = 0, owner_lease = 'lease-z'`,
+      `${unchecked} owner_epoch = 1, owner_lease = 'lease-1'`,
+    ],
+    [
+      `${unchecked} mark_owner_ordinal = 2, mark_owner_epoch = NULL, mark_sequence = 2`,
+      `${unchecked} mark_owner_ordinal = 1, mark_owner_epoch = 'lease-1', mark_sequence = 1`,
     ],
     [
       "UPDATE factory_catalog_meta SET mark_digest = upper(mark_digest)",
@@ -2638,37 +2822,50 @@ it("verifies the file, its sidecars, version and instance before reading or muta
     forge(undo!);
   }
   expect(world.peek()).toEqual(mark);
-  // The unshipped v3 owner row, even under a forged v4 version.
-  const v3 = NodePath.join(world.temp.path, "v3.sqlite");
-  NodeFS.copyFileSync(world.catalogPath, v3);
-  const shrunk = new NodeSqlite.DatabaseSync(v3);
-  shrunk.exec(
-    "ALTER TABLE factory_catalog_meta DROP COLUMN mark_digest; ALTER TABLE factory_catalog_meta DROP COLUMN mark_sequence",
-  );
+  // The unshipped v4 owner row, under its own version and a forged v5 one.
+  const v4 = NodePath.join(world.temp.path, "v4.sqlite");
+  NodeFS.copyFileSync(world.catalogPath, v4);
+  const shrunk = new NodeSqlite.DatabaseSync(v4);
+  shrunk.exec(`
+    CREATE TABLE v4_meta AS SELECT singleton, instance_id, owner_epoch, owner_lease, intake_incarnation,
+      mark_sequence, mark_digest FROM factory_catalog_meta;
+    DROP TABLE factory_catalog_meta;
+    ALTER TABLE v4_meta RENAME TO factory_catalog_meta;`);
   shrunk.close();
-  const v3Bytes = NodeFS.readFileSync(v3);
-  expect
-    .soft(() =>
-      openFactoryCatalog({
-        path: v3,
-        instanceId,
-        owner: lease(EPOCH_1),
-        writer,
-        ...adoptionOf(mark, lease(EPOCH_1)),
-      }),
-    )
-    .toThrow(expect.objectContaining({ code: "not-a-catalog" }));
-  expect
-    .soft(() =>
-      readFactoryCatalogMark({
-        path: v3,
-        instanceId,
-        intakeIncarnation: INCARNATION,
-        holdsLease: () => true,
-      }),
-    )
-    .toThrow(expect.objectContaining({ code: "not-a-catalog" }));
-  expect.soft(NodeFS.readFileSync(v3).equals(v3Bytes)).toBe(true);
+  for (const version of [4, 5]) {
+    const forged = new NodeSqlite.DatabaseSync(v4);
+    forged.exec(`PRAGMA user_version = ${version}`);
+    forged.close();
+    const v4Bytes = NodeFS.readFileSync(v4);
+    for (const read of [
+      () =>
+        openFactoryCatalog({
+          path: v4,
+          instanceId,
+          owner: lease(EPOCH_1),
+          writer,
+          ...adoptionOf(mark, lease(EPOCH_1)),
+        }),
+      () =>
+        readFactoryCatalogMark({
+          path: v4,
+          instanceId,
+          intakeIncarnation: INCARNATION,
+          holdsLease: () => true,
+        }),
+      () =>
+        recordFactoryObservation({
+          path: v4,
+          instanceId,
+          intakeIncarnation: INCARNATION,
+          holdsLease: () => true,
+          observation: adoptionOf(mark, lease(EPOCH_2)).pre,
+        }),
+    ]) {
+      expect.soft(read).toThrow(expect.objectContaining({ code: "not-a-catalog" }));
+    }
+    expect.soft(NodeFS.readFileSync(v4).equals(v4Bytes)).toBe(true);
+  }
 
   const open = world.open(lease(EPOCH_1), writer);
   NodeFS.renameSync(world.catalogPath, NodePath.join(world.temp.path, "moved.sqlite"));

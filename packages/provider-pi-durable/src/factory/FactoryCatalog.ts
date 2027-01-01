@@ -69,19 +69,21 @@ const isToken = Schema.is(Token);
 const decodeOwner = Schema.decodeUnknownOption(
   Schema.Struct({ epoch: Positive, leaseEpoch: Token, intakeIncarnation: Token }),
 );
+const Count = Schema.Int.check(Schema.isGreaterThanOrEqualTo(0));
 const decodeMeta = Schema.decodeUnknownOption(
   Schema.Struct({
     instance_id: Text,
-    owner_epoch: Positive,
-    owner_lease: Token,
+    owner_epoch: Count,
+    owner_lease: Schema.NullOr(Token),
     intake_incarnation: Token,
-    mark_sequence: Positive,
+    mark_sequence: Count,
+    mark_owner_ordinal: Count,
+    mark_owner_epoch: Schema.NullOr(Token),
     mark_digest: Digest,
   }),
 );
 type Meta = NonNullable<ReturnType<typeof readMeta>>;
 
-const Count = Schema.Int.check(Schema.isGreaterThanOrEqualTo(0));
 const Mark = Schema.Struct({
   storeIncarnation: Token,
   instanceId: Text,
@@ -406,7 +408,7 @@ const isNativeRefusal = Schema.is(FactoryNativeRefusal);
 const isNativeDeferral = Schema.is(FactoryNativeDeferral);
 
 const APPLICATION_ID = 0x54334643; // T3FC
-const SCHEMA_VERSION = 4;
+const SCHEMA_VERSION = 5;
 const TABLES = [
   "factory_catalog_meta",
   "factory_revision",
@@ -418,10 +420,12 @@ const SCHEMA = `
 CREATE TABLE factory_catalog_meta (
   singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
   instance_id TEXT NOT NULL,
-  owner_epoch INTEGER NOT NULL CHECK (owner_epoch > 0),
-  owner_lease TEXT NOT NULL,
+  owner_epoch INTEGER NOT NULL CHECK (owner_epoch >= 0),
+  owner_lease TEXT CHECK ((owner_lease IS NULL) = (owner_epoch = 0)),
   intake_incarnation TEXT NOT NULL,
-  mark_sequence INTEGER NOT NULL CHECK (mark_sequence >= owner_epoch),
+  mark_sequence INTEGER NOT NULL,
+  mark_owner_ordinal INTEGER NOT NULL CHECK (mark_owner_ordinal BETWEEN owner_epoch AND mark_sequence),
+  mark_owner_epoch TEXT CHECK ((mark_owner_epoch IS NULL) = (mark_owner_ordinal = 0)),
   mark_digest TEXT NOT NULL
 );
 CREATE TABLE factory_revision (
@@ -577,22 +581,30 @@ function verdictOf(input: unknown, instanceId: string, intakeIncarnation: string
 const continues = (prior: ControlMark, seen: ReturnType<typeof verdictOf>) =>
   sameMark(prior, seen.checked) && follows(prior, seen.latest);
 
+/** The installed owner (0 while unowned) and the owner T3 had at the mark, ordered as T3 adopts them. */
 function readMeta(connection: NodeSqlite.DatabaseSync) {
   const rows = connection.prepare("SELECT * FROM factory_catalog_meta LIMIT 2").all();
   const meta =
     rows.length === 1 && rows[0]?.singleton === 1
       ? Option.getOrUndefined(decodeMeta(rows[0]))
       : undefined;
-  return meta !== undefined && meta.mark_sequence >= meta.owner_epoch ? meta : undefined;
+  return meta !== undefined &&
+    (meta.owner_epoch === 0) === (meta.owner_lease === null) &&
+    (meta.mark_owner_ordinal === 0) === (meta.mark_owner_epoch === null) &&
+    meta.owner_epoch <= meta.mark_owner_ordinal &&
+    meta.mark_owner_ordinal <= meta.mark_sequence &&
+    (meta.mark_owner_ordinal === meta.owner_epoch) === (meta.mark_owner_epoch === meta.owner_lease)
+    ? meta
+    : undefined;
 }
 
-/** T3's history as this owner last observed it; the mark's owner and scope are the catalog's own. */
+/** T3's history as last recorded, scoped to this catalog. Its owner is T3's at the time, not necessarily installed. */
 const storedMark = (meta: Meta): ControlMark => ({
   storeIncarnation: meta.intake_incarnation,
   instanceId: meta.instance_id,
   sequence: meta.mark_sequence,
-  ownerOrdinal: meta.owner_epoch,
-  ownerEpoch: meta.owner_lease,
+  ownerOrdinal: meta.mark_owner_ordinal,
+  ownerEpoch: meta.mark_owner_epoch,
   digest: meta.mark_digest,
 });
 
@@ -641,17 +653,16 @@ function checkPath(path: string) {
   return stat;
 }
 
-/**
- * The mark stored with the catalog's owner, or null when no catalog or sidecar exists at `path`: the prior for the
- * daemon's first `continuityOf`, before it asks T3 to adopt. A passive read under the process lease that never needs
- * adoption. SQLite's read-only access may leave empty private -wal and -shm files; the catalog itself is not written.
- */
-export function readFactoryCatalogMark(options: {
+interface FactoryCatalogScope {
   readonly path: string;
   readonly instanceId: string;
   readonly intakeIncarnation: string;
+  /** The process lease, before adoption. Called outside every catalog transaction. */
   readonly holdsLease: () => boolean;
-}): ControlMark | null {
+}
+
+/** Reads the scope once; the lease method keeps its receiver. */
+function scopeOf(options: FactoryCatalogScope) {
   const { path, instanceId, intakeIncarnation, holdsLease } = options;
   requireSqlText([instanceId]);
   if (
@@ -665,6 +676,17 @@ export function readFactoryCatalogMark(options: {
   const leased = () => {
     if (!holdsLease.call(options)) throw catalogError("stale-owner");
   };
+  return { path, instanceId, intakeIncarnation, leased };
+}
+
+/**
+ * The stored mark, or null when no catalog or sidecar exists at `path`: the prior for the daemon's first
+ * `continuityOf`, before it records that observation and asks T3 to adopt. A passive read under the process lease that
+ * never needs adoption. SQLite's read-only access may leave empty private -wal and -shm files; the catalog itself is not
+ * written.
+ */
+export function readFactoryCatalogMark(options: FactoryCatalogScope): ControlMark | null {
+  const { path, instanceId, intakeIncarnation, leased } = scopeOf(options);
   leased();
   const stat = checkPath(path);
   let mark: ControlMark | null = null;
@@ -689,20 +711,129 @@ export function readFactoryCatalogMark(options: {
 }
 
 /**
+ * Opens `path` for writing once `check` accepts it, from a read-only snapshot first when a WAL exists: closing a
+ * writable SQLite handle can checkpoint a foreign WAL even after rollback. `first` runs in the first transaction.
+ */
+function connect(
+  path: string,
+  created: boolean,
+  check: (connection: NodeSqlite.DatabaseSync) => unknown,
+  first: (db: NodeSqlite.DatabaseSync) => void,
+) {
+  const identity = checkPath(path)!;
+  const db = new NodeSqlite.DatabaseSync(path, {
+    open: false,
+    enableForeignKeyConstraints: true,
+    timeout: 1000,
+  });
+  /** Every transaction, reads included, first proves it still holds the opened file. */
+  const transaction = <A>(body: () => A, begin = "BEGIN IMMEDIATE") => {
+    db.exec(begin);
+    try {
+      const current = checkPath(path);
+      if (current?.dev !== identity.dev || current.ino !== identity.ino) {
+        throw new FactoryCatalogError({ code: "file-replaced" });
+      }
+      const result = body();
+      db.exec("COMMIT");
+      return result;
+    } finally {
+      if (db.isTransaction) db.exec("ROLLBACK");
+    }
+  };
+  try {
+    if (!created && lstat(path + "-wal") !== undefined) {
+      using snapshot = new NodeSqlite.DatabaseSync(path, { readOnly: true, timeout: 1000 });
+      snapshot.exec("BEGIN");
+      check(snapshot);
+    }
+    db.open();
+    db.exec("PRAGMA synchronous = FULL;");
+    transaction(() => first(db));
+    db.exec("PRAGMA journal_mode = WAL;");
+  } catch (cause) {
+    if (db.isOpen) db.close();
+    throw sqliteRefusal(cause);
+  }
+  return { db, transaction };
+}
+
+/**
+ * Records T3's history as this leased process observed it, before it asks T3 to adopt it, and returns the stored mark.
+ * The mark only rises, to a `continuityOf` verdict from it, and no owner is installed. Only `create` makes a missing
+ * file, from unowned, unclaimed history. An equal mark writes nothing; one committed before the lease dropped stays.
+ */
+export function recordFactoryObservation(
+  options: FactoryCatalogScope & {
+    readonly create?: boolean;
+    readonly observation: ControlContinuity;
+  },
+): ControlMark {
+  const { path, instanceId, intakeIncarnation, leased } = scopeOf(options);
+  const create = options.create === true;
+  const seen = verdictOf(options.observation, instanceId, intakeIncarnation);
+  leased();
+  const created = checkPath(path) === undefined;
+  if (created) {
+    if (!create || seen.checked !== null || seen.latest.ownerOrdinal !== 0 || seen.claimed) {
+      throw catalogError("catalog-missing");
+    }
+    if (SIDECARS.some((suffix) => lstat(path + suffix) !== undefined)) {
+      throw catalogError("not-a-catalog");
+    }
+    const { O_CREAT, O_EXCL, O_WRONLY, O_NOFOLLOW } = NodeFS.constants;
+    NodeFS.closeSync(NodeFS.openSync(path, O_CREAT | O_EXCL | O_WRONLY | O_NOFOLLOW, 0o600));
+  }
+  const recordable = (connection: NodeSqlite.DatabaseSync) => {
+    const meta = requireCatalog(connection, instanceId, intakeIncarnation);
+    const stored = storedMark(meta);
+    if (!continues(stored, seen)) throw catalogError("control-unproven");
+    // A claim needs an owner that installed this catalog.
+    if (meta.owner_epoch === 0 && seen.claimed) throw catalogError("catalog-missing");
+    return stored;
+  };
+  const { latest } = seen;
+  const { db } = connect(path, created, recordable, (db) => {
+    if (
+      created &&
+      db.prepare("PRAGMA application_id").get()?.application_id === 0 &&
+      db.prepare("PRAGMA user_version").get()?.user_version === 0 &&
+      db.prepare("SELECT 1 FROM sqlite_schema LIMIT 1").get() === undefined
+    ) {
+      db.exec(
+        `${SCHEMA} PRAGMA application_id = ${APPLICATION_ID}; PRAGMA user_version = ${SCHEMA_VERSION};`,
+      );
+      db.prepare("INSERT INTO factory_catalog_meta VALUES (1, ?, 0, NULL, ?, ?, 0, NULL, ?)").run(
+        instanceId,
+        intakeIncarnation,
+        latest.sequence,
+        latest.digest,
+      );
+    } else if (!sameMark(recordable(db), latest)) {
+      db.prepare(
+        "UPDATE factory_catalog_meta SET mark_sequence = ?, mark_owner_ordinal = ?, mark_owner_epoch = ?, mark_digest = ?",
+      ).run(latest.sequence, latest.ownerOrdinal, latest.ownerEpoch, latest.digest);
+    }
+  });
+  db.close();
+  leased();
+  return latest;
+}
+
+/**
  * Opens one instance's catalog for its leased owner. The exact adopted owner is the sole mutator: a handle whose lease
  * drops, or whose owner a later adoption replaced, defers every operation. No SQLite transaction spans native I/O or a
- * callback. Only `create`, the caller's new-instance authority, makes a missing file, and only that file is initialized.
+ * callback. Only `recordFactoryObservation` creates a catalog; a missing one is refused here.
  */
 export function openFactoryCatalog(options: {
   readonly path: string;
   readonly instanceId: string;
   readonly owner: FactoryCatalogOwner;
   readonly writer: FactoryNativeWriter;
-  readonly create?: boolean;
   /**
    * T3's two observations around this adoption, each `continuityOf` in its own fresh T3 read transaction: `pre` from
-   * the mark `readFactoryCatalogMark` returned, before asking T3 to adopt; `post` from `pre.latest`, after it adopted.
-   * Unless both prove the adoption it is refused, and nothing is written.
+   * the mark `readFactoryCatalogMark` returned, recorded by `recordFactoryObservation` before asking T3 to adopt;
+   * `post` from `pre.latest`, after it adopted. Unless both prove the adoption it is refused, and nothing is written.
    */
   readonly pre: ControlContinuity;
   readonly post: ControlContinuity;
@@ -729,53 +860,10 @@ export function openFactoryCatalog(options: {
   if (!names(mark) || mark.ownerOrdinal > pre.latest.ownerOrdinal + 1) {
     throw catalogError("control-unproven");
   }
-  /** The first observation began at the stored mark and, for a new owner, before its adoption. */
-  const requireStored = (stored: ControlMark | null) => {
-    if (
-      (stored === null ? pre.checked !== null : !continues(stored, pre)) ||
-      !continues(pre.latest, post) ||
-      (names(pre.latest) && !(stored !== null && names(stored)))
-    ) {
-      throw catalogError("control-unproven");
-    }
-  };
   const leased = options.owner.holdsLease.bind(options.owner);
   if (!leased()) throw new FactoryCatalogError({ code: "stale-owner" });
-  const created = checkPath(path) === undefined;
-  if (created) {
-    // A stored mark or any claim says a catalog existed here.
-    if (options.create !== true || pre.checked !== null || pre.claimed || post.claimed) {
-      throw new FactoryCatalogError({ code: "catalog-missing" });
-    }
-    requireStored(null);
-    if (SIDECARS.some((suffix) => lstat(path + suffix) !== undefined)) {
-      throw new FactoryCatalogError({ code: "not-a-catalog" });
-    }
-    const { O_CREAT, O_EXCL, O_WRONLY, O_NOFOLLOW } = NodeFS.constants;
-    NodeFS.closeSync(NodeFS.openSync(path, O_CREAT | O_EXCL | O_WRONLY | O_NOFOLLOW, 0o600));
-  }
-  const identity = checkPath(path)!;
-  const db = new NodeSqlite.DatabaseSync(path, {
-    open: false,
-    enableForeignKeyConstraints: true,
-    timeout: 1000,
-  });
-  /** Every transaction, reads included, first proves it still holds the opened file. */
-  const transaction = <A>(body: () => A, begin = "BEGIN IMMEDIATE") => {
-    db.exec(begin);
-    try {
-      const current = checkPath(path);
-      if (current?.dev !== identity.dev || current.ino !== identity.ino) {
-        throw new FactoryCatalogError({ code: "file-replaced" });
-      }
-      const result = body();
-      db.exec("COMMIT");
-      return result;
-    } finally {
-      if (db.isTransaction) db.exec("ROLLBACK");
-    }
-  };
-  /** Owner refusals first, then the stored mark: returns that mark only when this adoption may replace it. */
+  if (checkPath(path) === undefined) throw new FactoryCatalogError({ code: "catalog-missing" });
+  /** Owner refusals first, then the record: returns the stored mark only when this adoption may replace it. */
   const requireAdoptable = (connection: NodeSqlite.DatabaseSync) => {
     const meta = requireCatalog(connection, instanceId, self.intakeIncarnation);
     if (meta.owner_epoch > self.epoch) throw new FactoryCatalogError({ code: "stale-owner" });
@@ -784,57 +872,48 @@ export function openFactoryCatalog(options: {
       throw new FactoryCatalogError({ code: "owner-reused" });
     }
     const stored = storedMark(meta);
-    requireStored(stored);
+    // The first observation is the recorded one, taken before this owner's adoption unless it is installed.
+    if (
+      !sameMark(stored, pre.latest) ||
+      (pre.checked === null ? pre.latest.ownerOrdinal !== 0 : !follows(pre.checked, pre.latest)) ||
+      !continues(pre.latest, post) ||
+      (names(pre.latest) && meta.owner_epoch !== self.epoch)
+    ) {
+      throw catalogError("control-unproven");
+    }
+    if (meta.owner_epoch === 0 && (pre.claimed || post.claimed)) {
+      throw catalogError("catalog-missing");
+    }
     return stored;
   };
+  const { db, transaction } = connect(path, false, requireAdoptable, (connection) => {
+    // An equal mark names this owner, so it is already installed.
+    if (!sameMark(requireAdoptable(connection), mark)) {
+      connection
+        .prepare(
+          "UPDATE factory_catalog_meta SET owner_epoch = ?, owner_lease = ?, mark_sequence = ?, mark_owner_ordinal = ?, mark_owner_epoch = ?, mark_digest = ?",
+        )
+        .run(
+          self.epoch,
+          self.leaseEpoch,
+          mark.sequence,
+          mark.ownerOrdinal,
+          mark.ownerEpoch,
+          mark.digest,
+        );
+    }
+  });
+  /** This exact adopted owner, not retired by a later owner that T3's recorded history names. */
   const owns = () => {
     const meta = readMeta(db);
     return (
       meta?.instance_id === instanceId &&
       meta.owner_epoch === self.epoch &&
       meta.owner_lease === self.leaseEpoch &&
+      meta.mark_owner_ordinal === self.epoch &&
       meta.intake_incarnation === self.intakeIncarnation
     );
   };
-  try {
-    // Closing a writable SQLite handle can checkpoint a foreign WAL even after rollback.
-    if (!created && lstat(path + "-wal") !== undefined) {
-      using snapshot = new NodeSqlite.DatabaseSync(path, { readOnly: true, timeout: 1000 });
-      snapshot.exec("BEGIN");
-      requireAdoptable(snapshot);
-    }
-    db.open();
-    transaction(() => {
-      if (
-        created &&
-        db.prepare("PRAGMA application_id").get()?.application_id === 0 &&
-        db.prepare("PRAGMA user_version").get()?.user_version === 0 &&
-        db.prepare("SELECT 1 FROM sqlite_schema LIMIT 1").get() === undefined
-      ) {
-        db.exec(
-          `${SCHEMA} PRAGMA application_id = ${APPLICATION_ID}; PRAGMA user_version = ${SCHEMA_VERSION};`,
-        );
-        db.prepare("INSERT INTO factory_catalog_meta VALUES (1, ?, ?, ?, ?, ?, ?)").run(
-          instanceId,
-          self.epoch,
-          self.leaseEpoch,
-          self.intakeIncarnation,
-          mark.sequence,
-          mark.digest,
-        );
-        return;
-      }
-      if (!sameMark(requireAdoptable(db), mark)) {
-        db.prepare(
-          "UPDATE factory_catalog_meta SET owner_epoch = ?, owner_lease = ?, mark_sequence = ?, mark_digest = ?",
-        ).run(self.epoch, self.leaseEpoch, mark.sequence, mark.digest);
-      }
-    });
-    db.exec("PRAGMA journal_mode = WAL; PRAGMA synchronous = FULL;");
-  } catch (cause) {
-    if (db.isOpen) db.close();
-    throw sqliteRefusal(cause);
-  }
 
   /** Runs a mutation only for the adopted owner of this exact file, or returns null when stale. */
   const mutate = <A>(body: () => A): A | null => {

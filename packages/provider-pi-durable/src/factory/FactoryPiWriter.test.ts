@@ -22,6 +22,7 @@ import {
   FactoryNativeRefusal,
   openFactoryCatalog,
   readFactoryCatalogMark,
+  recordFactoryObservation,
   type FactoryCatalogOwner,
   type FactoryDelivery,
   type FactoryDeliveryGate,
@@ -125,15 +126,17 @@ async function makeWorld(
       intakeIncarnation: owner.intakeIncarnation,
       holdsLease: holds,
     });
-    const handle = openFactoryCatalog({
+    const adoption = adoptionOf(stored, epoch);
+    recordFactoryObservation({
       path,
       instanceId,
-      owner,
-      writer,
+      intakeIncarnation: owner.intakeIncarnation,
+      holdsLease: holds,
       // Synthetic new-instance authority, before any native storage exists for this catalog.
       create: catalogs.length === 0,
-      ...adoptionOf(stored, epoch),
+      observation: adoption.pre,
     });
+    const handle = openFactoryCatalog({ path, instanceId, owner, writer, ...adoption });
     catalogs.push(handle);
     const claimOf = (saved: FactorySavedInput) => {
       if (!claims.has(saved.receiptId)) claims.set(saved.receiptId, claimBy(owner, saved));
@@ -2388,7 +2391,14 @@ it("compares restored native and catalog files in both directions and never take
     [sql("UPDATE factory_delivery SET request_id='changed' WHERE rowid=1"), refused("changed")],
     [
       sql(
-        "UPDATE factory_catalog_meta SET owner_epoch=owner_epoch+1, mark_sequence=mark_sequence+1",
+        "UPDATE factory_catalog_meta SET owner_epoch=owner_epoch+1, mark_owner_ordinal=mark_owner_ordinal+1, mark_sequence=mark_sequence+1",
+      ),
+      stale,
+    ],
+    // A later owner recorded by the next boot, before it installed anything.
+    [
+      sql(
+        "UPDATE factory_catalog_meta SET mark_owner_ordinal=mark_owner_ordinal+1, mark_owner_epoch='lease-next', mark_sequence=mark_sequence+1",
       ),
       stale,
     ],
