@@ -27,6 +27,7 @@ import {
   openFactoryCatalog,
   readFactoryCatalogMark,
   recordFactoryObservation,
+  type FactoryCatalogDeliveryFact,
   type FactoryCatalogOwner,
   type FactoryDelivery,
   type FactoryDeliveryGate,
@@ -627,6 +628,61 @@ const attribute = (native: Native, nativeConversationId: number, inputIds: reado
   native.writer.attribute({ storageId: "storage-1", nativeConversationId, inputIds });
 /** The catalog proof the writer recorded, without its fixed scope. */
 const claimOf = ({ proof: { scope: _, ...claim } }: FactoryNativeRequest) => claim;
+
+/** The custody fact a delivery implies; both digests are recomputed here, never read back from the catalog. */
+const factOf = (
+  saved: FactorySavedInput,
+  d: FactoryDelivery,
+  state: "reserved" | "accepted",
+  admitted: boolean,
+): FactoryCatalogDeliveryFact => ({
+  sequence: saved.sequence,
+  receiptId: saved.receiptId,
+  deliveryId: d.deliveryId,
+  environmentId: saved.environmentId,
+  sourceNamespace: saved.sourceNamespace,
+  requestId: saved.requestId,
+  reservationDigest: sha(
+    JSON.stringify([
+      saved.receiptId,
+      saved.sequence,
+      saved.fingerprint,
+      saved.releaseEligible,
+      saved.heldByGeneration,
+    ]),
+  ),
+  nativeDigest: sha(
+    JSON.stringify([
+      "t3-factory-delivery-v2",
+      instanceId,
+      d.factoryId,
+      d.revisionId,
+      d.role,
+      d.reservationId,
+      d.conversationId,
+      d.deliveryId,
+      saved.receiptId,
+      saved.sequence,
+      saved.fingerprint,
+      saved.delivery,
+    ]),
+  ),
+  state,
+  admitted,
+  delivery: {
+    factoryId: d.factoryId,
+    revisionId: d.revisionId,
+    projectId: d.projectId,
+    workspaceRef: d.workspaceRef,
+    role: d.role,
+    reservationId: d.reservationId,
+    conversationId: d.conversationId,
+    storageId: d.storageId,
+    nativeRequestId: d.nativeRequestId,
+    nativeConversationId: state === "accepted" ? d.nativeConversationId : null,
+    nativeSubmissionId: state === "accepted" ? d.nativeSubmissionId : null,
+  },
+});
 
 it("binds in a commit of its own, verifies the binding after reopen and then admits once", async () => {
   await using world = await makeWorld(["answer 1"]);
@@ -2030,6 +2086,169 @@ it("keeps factories and roles apart, side first, and queues a busy second receip
   expect(world.runtime.calls()).toBe(4);
 });
 
+it("derives a sequence-ordered fact for every catalog delivery from the same passive native comparison", async () => {
+  await using world = await makeWorld(["answer b", "answer a2", "answer side"]);
+  const native = await world.openNative();
+  const catalog = world.catalog(native.writer);
+  define(catalog);
+  const comparison = (waiting: string[], bindings: number, admissions: number) => ({
+    outcome: waiting.length === 0 ? "matched" : "wait",
+    waiting,
+    bindings,
+    admissions,
+    lostReplies: 0,
+    reads: expect.any(Number),
+  });
+  expect(await catalog.compareForCustody({ limit: 1 })).toEqual({
+    outcome: "compared",
+    comparison: comparison([], 0, 0),
+    facts: [],
+  });
+  catalog.define({
+    commandId: "define-rev-a2",
+    factoryId: "factory-a",
+    revisionId: "rev-a2",
+    previousRevisionId: "rev-a1",
+    projectId: "project-1",
+    workspaceRef: "workspace:factory-a",
+    definitionDigest: sha("rev-a2"),
+  });
+  // Saved in this sequence order, then reserved in reverse: two stopped before any native input.
+  const side = receipt("occurrence-1", {
+    targetReservation: "side:nightly-1",
+    actor: { kind: "schedule", id: "schedule-1" },
+  });
+  const revised = receipt("request-1", { revisionId: "rev-a2" });
+  const held = receipt("request-2");
+  const other = receipt("request-3", { factoryId: "factory-b", revisionId: "rev-b1" });
+  const stopped = receipt("request-4");
+  const stop = gate({ recheck: () => "stopped" });
+  const scheduled = gate({
+    grant: {
+      instanceId,
+      factoryId: "factory-a",
+      operation: "deliver",
+      scheduleReservation: "nightly-1",
+    },
+  });
+  const delivered = new Map<FactorySavedInput, FactoryDelivery>();
+  for (const [saved, through] of [
+    [stopped, stop],
+    [other, gate({}, "factory-b")],
+    [held, stop],
+    [revised, gate()],
+    [side, scheduled],
+  ] as const) {
+    const result = await catalog.deliver(saved, through);
+    if (result.outcome === "accepted") delivered.set(saved, result.delivery);
+    else expect(result).toEqual({ outcome: "deferred", reason: "stopped" });
+  }
+  await native.harness.waitForIdle(world.context);
+  expect(world.runtime.calls()).toBe(3);
+  const ids = new Map(catalog.inspect().deliveries.map((d) => [d.receiptId, d.deliveryId]));
+  const reservedAs = (saved: FactorySavedInput): FactoryDelivery => {
+    const deliveryId = ids.get(saved.receiptId)!;
+    return {
+      ...delivered.get(revised)!,
+      deliveryId,
+      receiptId: saved.receiptId,
+      sequence: saved.sequence,
+      revisionId: saved.revisionId,
+      nativeRequestId: `t3f:${deliveryId}`,
+    };
+  };
+  const expected = {
+    outcome: "compared",
+    // Waiting keeps the catalog's reservation order; facts follow receipt sequence.
+    comparison: comparison([ids.get(stopped.receiptId)!, ids.get(held.receiptId)!], 3, 3),
+    facts: [
+      factOf(side, delivered.get(side)!, "accepted", true),
+      factOf(revised, delivered.get(revised)!, "accepted", true),
+      factOf(held, reservedAs(held), "reserved", false),
+      factOf(other, delivered.get(other)!, "accepted", true),
+      factOf(stopped, reservedAs(stopped), "reserved", false),
+    ],
+  };
+
+  using commits = changes(native.harness);
+  const before = catalog.inspect();
+  const scheduling = await native.scheduling();
+  const result = await catalog.compareForCustody({ limit: 5 });
+  expect(result).toEqual(expected);
+  if (result.outcome !== "compared") throw new Error(result.outcome);
+  expect(await catalog.compareNative({ limit: 5 })).toEqual(expected.comparison);
+  // An accepted fact carries each of the acknowledgement's fourteen fields exactly once.
+  for (const { deliveryId, receiptId, sequence, state, delivery } of result.facts) {
+    if (state !== "accepted") continue;
+    const acknowledged = [...delivered.values()].find((d) => d.deliveryId === deliveryId);
+    expect({ deliveryId, receiptId, sequence, ...delivery }).toEqual(acknowledged);
+  }
+  // No body, actor, path, lease or intake incarnation leaves the catalog.
+  const text = JSON.stringify(result);
+  for (const secret of ["Synthetic text", "person-1", "schedule-1", world.path(""), "lease-1"]) {
+    expect(text).not.toContain(secret);
+  }
+  expect(text).not.toContain("intake-incarnation-1");
+  // Detached: changing one result changes neither the catalog nor the next result.
+  Object.assign(result.facts[0]!.delivery, { projectId: "changed" });
+  (result.facts as unknown[]).length = 0;
+  (result.comparison.waiting as string[]).push("changed");
+  expect(await catalog.compareForCustody({ limit: 5 })).toEqual(expected);
+  // The exact bound answers; one row less exhausts both methods alike.
+  for (const method of ["compareNative", "compareForCustody"] as const) {
+    expect(await catalog[method]({ limit: 4 })).toEqual({
+      outcome: "refused",
+      reason: "exhausted",
+    });
+  }
+
+  // A catalog row that the native comparison accepts but no reader could use yields no facts at all.
+  const db = world.raw();
+  const tampered: Array<[string, string, string | number]> = [
+    ["factory_delivery", "environment_id", ""],
+    ["factory_delivery", "request_id", ""],
+    ["factory_delivery", "sequence", 0],
+    ["factory_delivery", "fingerprint", "not-a-digest"],
+    ["factory_delivery", "native_digest", sha("x").toUpperCase()],
+    ["factory_revision", "project_id", ""],
+    ["factory_revision", "workspace_ref", ""],
+  ];
+  for (const [table, column, value] of tampered) {
+    const original = db.prepare(`SELECT ${column} AS v FROM ${table} WHERE rowid = 1`).get()!.v!;
+    db.prepare(`UPDATE ${table} SET ${column} = ? WHERE rowid = 1`).run(value);
+    expect.soft(await catalog.compareNative({ limit: 5 })).toEqual(expected.comparison);
+    expect
+      .soft(await catalog.compareForCustody({ limit: 5 }))
+      .toEqual({ outcome: "refused", reason: "mismatch" });
+    db.prepare(`UPDATE ${table} SET ${column} = ? WHERE rowid = 1`).run(original);
+  }
+  db.close();
+  expect(await catalog.compareForCustody({ limit: 5 })).toEqual(expected);
+  expect(commits.count()).toBe(0);
+  expect(catalog.inspect()).toEqual(before);
+  expect(await native.scheduling()).toBe(scheduling);
+  expect(world.runtime.calls()).toBe(3);
+
+  // A catalog replaced during the native read refuses after the await, as `compareNative` does.
+  const copy = NodeFS.readFileSync(world.path("catalog.sqlite"));
+  const replacing = world.catalog(
+    {
+      ...native.writer,
+      survey: async (query: { readonly storageId: string }) => {
+        const read = await native.writer.survey(query);
+        NodeFS.renameSync(world.path("catalog.sqlite"), world.path("old.sqlite"));
+        NodeFS.writeFileSync(world.path("catalog.sqlite"), copy, { mode: 0o600 });
+        return read;
+      },
+    },
+    2,
+  );
+  await expect(replacing.compareForCustody({ limit: 5 })).rejects.toMatchObject({
+    code: "file-replaced",
+  });
+  expect(commits.count()).toBe(0);
+});
+
 it("rolls back admission on lease loss and leaves both receipts to recovery under the next owner", async () => {
   await using world = await makeWorld(["answer 1", "answer 2"]);
   let native = await world.openNative();
@@ -3086,16 +3305,64 @@ it("compares restored native and catalog files in both directions and never take
     await world.closeNative();
   };
   let calls = 0;
-  /** One passive comparison: no native commit, wake, model call or catalog change. */
+  let facts: readonly FactoryCatalogDeliveryFact[] | null = null;
+  /**
+   * One passive comparison: no native commit, wake, model call or catalog change. The custody variant gives the same
+   * verdict and, only on success, one fact per catalog row in sequence order, admitted unless the verdict waits on it.
+   */
   const compare = async (limit = 10) => {
     using reads = changes(native.harness);
     const before = catalog.inspect();
     const scheduling = await native.scheduling();
     const result = await catalog.compareNative({ limit });
+    const custody = await catalog.compareForCustody({ limit });
     expect(reads.count()).toBe(0);
     expect(catalog.inspect()).toEqual(before);
     expect(await native.scheduling()).toBe(scheduling);
     expect(world.runtime.calls()).toBe(calls);
+    facts = null;
+    if (custody.outcome !== "compared") {
+      expect(custody).toEqual(result);
+      return result;
+    }
+    expect(custody.comparison).toEqual({ ...result, reads: expect.any(Number) });
+    const { waiting } = custody.comparison;
+    expect(
+      custody.facts.map((fact) => [
+        fact.deliveryId,
+        fact.receiptId,
+        fact.sequence,
+        fact.environmentId,
+        fact.sourceNamespace,
+        fact.requestId,
+        fact.delivery.revisionId,
+        fact.delivery.conversationId,
+        fact.delivery.nativeRequestId,
+        fact.state,
+        fact.delivery.nativeConversationId,
+        fact.delivery.nativeSubmissionId,
+        fact.admitted,
+      ]),
+    ).toEqual(
+      before.deliveries
+        .toSorted((a, b) => a.sequence - b.sequence)
+        .map((row) => [
+          row.deliveryId,
+          row.receiptId,
+          row.sequence,
+          row.environmentId,
+          row.sourceNamespace,
+          row.requestId,
+          row.revisionId,
+          row.conversationId,
+          row.nativeRequestId,
+          row.state,
+          row.nativeConversationId,
+          row.nativeSubmissionId,
+          !waiting.includes(row.deliveryId),
+        ]),
+    );
+    facts = custody.facts;
     return result;
   };
   const counts = (admissions: number, lostReplies = 0, waiting: string[] = []) => ({
@@ -3146,6 +3413,7 @@ it("compares restored native and catalog files in both directions and never take
   const cutResult = await compare();
   // Three pages, three entries and both conversation records. A warm binding saves one entry read.
   expect.soft(cutResult).toEqual({ ...counts(1, 0, [reservedX]), reads: 8 });
+  const cutFacts = facts;
   const scans = await Promise.all([
     native.writer.survey({ storageId: "storage-1" }),
     native.writer.survey({ storageId: "storage-1" }),
@@ -3166,11 +3434,14 @@ it("compares restored native and catalog files in both directions and never take
   await native.harness.waitForIdle(world.context);
   calls = 2;
   expect(await compare()).toEqual(counts(2, 1));
-  expect(await catalog.lookupReceipt(x, reader(x))).toMatchObject({
-    outcome: "found",
-    state: "reserved",
-    inputStatus: "done",
-  });
+  const lostFacts = facts;
+  const recovered = await catalog.lookupReceipt(x, reader(x));
+  expect(recovered).toMatchObject({ outcome: "found", state: "reserved", inputStatus: "done" });
+  if (recovered.outcome !== "found") throw new Error(recovered.outcome);
+  // Lost reply and cut read alike except for the verified admission; a reserved row keeps null native IDs.
+  const wFact = factOf(w, first.delivery, "accepted", true);
+  expect(lostFacts).toEqual([wFact, factOf(x, recovered.delivery, "reserved", true)]);
+  expect(cutFacts).toEqual([wFact, factOf(x, recovered.delivery, "reserved", false)]);
   await close();
   const lost = save();
 
@@ -3179,6 +3450,7 @@ it("compares restored native and catalog files in both directions and never take
   restore({ native: afterW.native });
   await open();
   expect(await compare()).toEqual(cutResult);
+  expect(facts).toEqual(cutFacts);
   expect(await quiet(x)).toEqual(pending);
   await close();
   restore({ native: lost.native });
@@ -3208,6 +3480,7 @@ it("compares restored native and catalog files in both directions and never take
   expect(await quiet(x)).toEqual({ outcome: "accepted", delivery: observed.delivery });
   expect(observed.delivery.deliveryId).toBe(reservedX);
   expect(await compare()).toEqual(counts(2));
+  expect(facts).toEqual([wFact, factOf(x, observed.delivery, "accepted", true)]);
   await close();
   const afterX = save();
 
@@ -3500,21 +3773,23 @@ it("compares restored native and catalog files in both directions and never take
     ],
     [() => (held = false), stale],
   ];
-  for (const refusal of [undefined, "ambiguous"] as const) {
-    for (const [step, expected] of races) {
-      restore(afterX);
-      held = true;
-      await open(
-        undefined,
-        forged((survey) => {
-          step();
-          if (refusal) throw new FactoryNativeRefusal({ reason: refusal });
-          return survey;
-        }),
-        () => held,
-      );
-      expect.soft(await catalog.compareNative({ limit: 10 })).toEqual(expected);
-      await close();
+  for (const method of ["compareNative", "compareForCustody"] as const) {
+    for (const refusal of [undefined, "ambiguous"] as const) {
+      for (const [step, expected] of races) {
+        restore(afterX);
+        held = true;
+        await open(
+          undefined,
+          forged((survey) => {
+            step();
+            if (refusal) throw new FactoryNativeRefusal({ reason: refusal });
+            return survey;
+          }),
+          () => held,
+        );
+        expect.soft(await catalog[method]({ limit: 10 })).toEqual(expected);
+        await close();
+      }
     }
   }
   for (const reason of ["wrong-target", "unsupported", "ambiguous"] as const) {

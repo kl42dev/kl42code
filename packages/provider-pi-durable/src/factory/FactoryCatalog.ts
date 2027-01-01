@@ -359,6 +359,56 @@ export type FactoryNativeComparison =
         | "mismatch";
     }
   | { readonly outcome: "deferred"; readonly reason: "stale-owner" };
+type FactoryNativeMatch = Extract<
+  FactoryNativeComparison,
+  { readonly outcome: "matched" | "wait" }
+>;
+
+const DeliveryFact = Schema.Struct({
+  sequence: Positive,
+  receiptId: Text,
+  deliveryId: Text,
+  environmentId: Text,
+  sourceNamespace: Text,
+  requestId: Text,
+  /** `factory_delivery.fingerprint`: the catalog's digest of the receipt it reserved. */
+  reservationDigest: Digest,
+  /** `factory_delivery.native_digest`: the digest the native proof carries. */
+  nativeDigest: Digest,
+  state: Schema.Literals(["reserved", "accepted"]),
+  /** Accepted, or reserved with an admission this comparison verified natively: a lost reply. */
+  admitted: Schema.Boolean,
+  /** With the three IDs above, the fields of `FactoryDelivery`. Native IDs stay null while reserved, even if admitted. */
+  delivery: Schema.Struct({
+    factoryId: Text,
+    revisionId: Text,
+    projectId: Text,
+    workspaceRef: Text,
+    role: Schema.Literals(["main", "side"]),
+    reservationId: Text,
+    conversationId: Text,
+    storageId: Text,
+    nativeRequestId: Text,
+    nativeConversationId: Schema.NullOr(Positive),
+    nativeSubmissionId: Schema.NullOr(Positive),
+  }),
+});
+/**
+ * One catalog delivery, as the successful native comparison that returned it verified it: private input for a later
+ * per-receipt comparison with T3's record. It authorizes no send, claim, retry, release or completion, and proves
+ * nothing about T3. The caller must still verify the handle's adopted scope and that both stores stayed quiescent.
+ */
+export type FactoryCatalogDeliveryFact = typeof DeliveryFact.Type;
+const decodeDeliveryFact = Schema.decodeUnknownOption(DeliveryFact);
+
+/** `compareNative`'s verdict and, only when it matched or waits, one fact per catalog delivery by receipt sequence. */
+export type FactoryCustodyComparison =
+  | {
+      readonly outcome: "compared";
+      readonly comparison: FactoryNativeMatch;
+      readonly facts: ReadonlyArray<FactoryCatalogDeliveryFact>;
+    }
+  | Exclude<FactoryNativeComparison, FactoryNativeMatch>;
 
 export interface FactoryRevision {
   readonly revisionId: string;
@@ -1491,9 +1541,15 @@ export function openFactoryCatalog(options: {
    * and no delivery or lookup on this handle meanwhile. Reads at most `limit` rows of each table, before and after the
    * native read, and refuses if they changed. Writes, reserves, wakes and calls nothing.
    */
-  async function compareNative(options: {
-    readonly limit: number;
-  }): Promise<FactoryNativeComparison> {
+  async function compare(options: { readonly limit: number }): Promise<
+    | Exclude<FactoryNativeComparison, FactoryNativeMatch>
+    | {
+        readonly comparison: FactoryNativeMatch;
+        readonly deliveries: readonly Row[];
+        readonly logical: ReadonlyMap<unknown, Row>;
+        readonly admitted: ReadonlySet<unknown>;
+      }
+  > {
     const { limit } = options;
     if (!Number.isSafeInteger(limit) || limit < 1) throw new Error("Invalid Factory comparison");
     const refused = (reason: Extract<FactoryNativeComparison, { outcome: "refused" }>["reason"]) =>
@@ -1504,7 +1560,8 @@ export function openFactoryCatalog(options: {
           [
             db.prepare("SELECT * FROM factory_conversation ORDER BY rowid LIMIT ?").all(limit + 1),
             db
-              .prepare(`SELECT d.*, r.factory_id AS revision_factory_id
+              .prepare(`SELECT d.*, r.factory_id AS revision_factory_id,
+                          r.project_id AS revision_project_id, r.workspace_ref AS revision_workspace_ref
                         FROM factory_delivery d LEFT JOIN factory_revision r USING (revision_id)
                         ORDER BY d.rowid LIMIT ?`)
               .all(limit + 1),
@@ -1613,7 +1670,7 @@ export function openFactoryCatalog(options: {
     const missing = deliveries.filter((row) => !admitted.has(row.delivery_id));
     if (missing.some((row) => row.state !== "reserved")) return refused("catalog-only");
     const waiting = missing.map((row) => String(row.delivery_id));
-    return {
+    const comparison: FactoryNativeMatch = {
       outcome: waiting.length === 0 ? "matched" : "wait",
       waiting,
       bindings: survey.bindings.length,
@@ -1621,6 +1678,63 @@ export function openFactoryCatalog(options: {
       lostReplies,
       reads: survey.reads,
     };
+    return { comparison, deliveries, logical, admitted };
+  }
+
+  async function compareNative(options: {
+    readonly limit: number;
+  }): Promise<FactoryNativeComparison> {
+    const compared = await compare(options);
+    return "comparison" in compared ? compared.comparison : compared;
+  }
+
+  /**
+   * `compareNative` for a later custody reader, with no second read: on success, one detached fact per surviving
+   * delivery of the same snapshot, by strictly increasing receipt sequence. `admitted` comes from this comparison's
+   * verified native admissions alone. A row no reader could use refuses `mismatch`; every refusal carries no facts.
+   */
+  async function compareForCustody(options: {
+    readonly limit: number;
+  }): Promise<FactoryCustodyComparison> {
+    const compared = await compare(options);
+    if (!("comparison" in compared)) return compared;
+    const { comparison, deliveries, logical, admitted } = compared;
+    const mismatch = { outcome: "refused", reason: "mismatch" } as const;
+    const facts: FactoryCatalogDeliveryFact[] = [];
+    // `compare` already tied each row's state and native IDs to its conversation and admission.
+    for (const row of deliveries.toSorted((a, b) => Number(a.sequence) - Number(b.sequence))) {
+      const conversation = logical.get(row.conversation_id);
+      const fact = Option.getOrUndefined(
+        decodeDeliveryFact({
+          sequence: row.sequence,
+          receiptId: row.receipt_id,
+          deliveryId: row.delivery_id,
+          environmentId: row.environment_id,
+          sourceNamespace: row.source_namespace,
+          requestId: row.request_id,
+          reservationDigest: row.fingerprint,
+          nativeDigest: row.native_digest,
+          state: row.state,
+          admitted: admitted.has(row.delivery_id),
+          delivery: {
+            factoryId: row.revision_factory_id,
+            revisionId: row.revision_id,
+            projectId: row.revision_project_id,
+            workspaceRef: row.revision_workspace_ref,
+            role: conversation?.role,
+            reservationId: conversation?.reservation_id,
+            conversationId: row.conversation_id,
+            storageId: conversation?.storage_id,
+            nativeRequestId: row.native_request_id,
+            nativeConversationId: row.native_conversation_id,
+            nativeSubmissionId: row.native_submission_id,
+          },
+        }),
+      );
+      if (fact === undefined || fact.sequence <= (facts.at(-1)?.sequence ?? 0)) return mismatch;
+      facts.push(fact);
+    }
+    return { outcome: "compared", comparison, facts };
   }
 
   /**
@@ -1698,6 +1812,7 @@ export function openFactoryCatalog(options: {
     deliver,
     lookupReceipt,
     compareNative,
+    compareForCustody,
     advance,
     inspect,
     close,
