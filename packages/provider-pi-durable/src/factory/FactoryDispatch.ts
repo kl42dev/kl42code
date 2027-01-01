@@ -563,12 +563,11 @@ export function gatedTool(options: {
           callId: api.callId,
         });
         attemptId = typeof sent?.attemptId === "string" ? sent.attemptId : undefined;
-        return gate
-          .dispatch("tool", sent, () => {
-            handedOff = true;
-            return transport(args, toolApiOf(api), context);
-          })
-          .then(sanitizeToolResult);
+        const pending = gate.dispatch("tool", sent, () => {
+          handedOff = true;
+          return transport(args, toolApiOf(api), context);
+        });
+        return (async () => sanitizeToolResult(await pending))();
       } catch (error) {
         return Promise.resolve(parked(api.checkpoint, error, attemptId, handedOff));
       }
