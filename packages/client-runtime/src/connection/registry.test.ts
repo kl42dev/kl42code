@@ -112,7 +112,16 @@ import { TeamHostProtocol } from "./teamHostProtocol.ts";
 import type { RelayEnvironmentStatusResponse } from "@t3tools/contracts/relay";
 import { environmentCache } from "../state/environmentCache.ts";
 import { runDesktopCommitWithReconnectObserver } from "../state/server.ts";
-import { v2Projection, v2ShellSnapshot, v2ThreadId } from "../state/orchestrationV2TestFixtures.ts";
+import {
+  ITEM_ID,
+  LATER,
+  MESSAGE_ID,
+  streamingProjection,
+  v2Projection,
+  v2ShellSnapshot,
+  v2ThreadId,
+} from "../state/orchestrationV2TestFixtures.ts";
+import { createPeerLinkEnvironmentAtoms } from "../state/peerLinks.ts";
 import { createEnvironmentShellAtoms, EMPTY_SHELL_STATE } from "../state/shell.ts";
 import * as ShellSnapshotLoader from "../state/shellSnapshotHttp.ts";
 import { createTerminalEnvironmentAtoms } from "../state/terminal.ts";
@@ -3501,6 +3510,87 @@ describe("environments shared by a team", () => {
         yield* TestClock.adjust("1 second");
         expect(atoms.get(shell)).toEqual(EMPTY_SHELL_STATE);
         expect(atoms.get(thread)).toEqual(EMPTY_ENVIRONMENT_THREAD_STATE);
+      }).pipe(Effect.provide(Layer.merge(harness.layer, harness.layerCache)), Effect.scoped);
+    }),
+  );
+
+  it.effect.each([
+    { copy: "open", end: "refuses a new lease" },
+    { copy: "idle", end: "refuses a new lease" },
+    { copy: "open", end: "is removed" },
+  ])("clears the $copy linked reply when the sharing host $end", ({ copy, end }) =>
+    Effect.gen(function* () {
+      const ended = yield* Deferred.make<void>();
+      let denied = false;
+      const harness = yield* makeHarness(
+        [teamHostTarget({ ...TEAM_TARGET, profile: "full-access" })],
+        [],
+        [],
+        {
+          prepareTeamHost: (target) =>
+            denied ? Effect.fail(teamAccessEnded()) : Effect.succeed(leased(target)),
+          client: {
+            [WS_METHODS.peerLinksSubscribeThread]: () =>
+              Stream.concat(
+                Stream.make(
+                  {
+                    kind: "snapshot" as const,
+                    snapshotSequence: 10,
+                    projection: { ...streamingProjection("Hel"), turnItems: [] },
+                    turnItemsOmitLocalVisible: true as const,
+                  },
+                  {
+                    kind: "text-delta" as const,
+                    sequence: 11,
+                    target: "message" as const,
+                    id: MESSAGE_ID,
+                    mirrorItemId: ITEM_ID,
+                    offset: 3,
+                    chunk: "lo",
+                    occurredAt: LATER,
+                  },
+                ),
+                Stream.never,
+              ).pipe(Stream.ensuring(Deferred.succeed(ended, undefined))),
+          } as never,
+        },
+      );
+      yield* Effect.gen(function* () {
+        const registry = yield* EnvironmentRegistry.EnvironmentRegistry;
+        const { runtime, atoms, awaitValue } = yield* makeAtoms(registry);
+        yield* registry.start;
+        yield* awaitConnectionState(registry, environmentId, (s) => s.phase === "connected");
+        const peers = createPeerLinkEnvironmentAtoms(runtime);
+        const key = {
+          environmentId,
+          input: { environmentId: EnvironmentId.make("box"), threadId: v2ThreadId },
+        };
+        const kept = peers.lastThreadView(key);
+        const text = () => atoms.get(kept)?.thread.projection?.messages[0]?.text;
+        const live = peers.threadView(key);
+        const unmounts = [atoms.mount(kept), atoms.mount(live)];
+        yield* awaitValue(kept, (view) => view?.thread.sequence === 11);
+        expect(text()).toBe("Hello");
+        if (copy === "idle") for (const unmount of unmounts) unmount();
+        denied = true;
+        const { closed } = (yield* Ref.get(harness.sessions)).at(-1)!;
+        yield* Deferred.fail(
+          closed,
+          new ConnectionTransientError({ reason: "transport", detail: "Lease ended." }),
+        );
+        yield* awaitConnectionState(registry, environmentId, (s) => s.phase === "backoff");
+        // An outage alone keeps the text.
+        expect(text()).toBe("Hello");
+        if (end === "is removed") yield* registry.remove(environmentId);
+        else {
+          yield* registry.retryNow(environmentId);
+          yield* awaitConnectionState(registry, environmentId, (s) => s.phase === "blocked");
+        }
+        yield* Deferred.await(ended);
+        yield* TestClock.adjust("1 second");
+        expect(yield* Ref.get(harness.cacheClears)).toContain(environmentId);
+        expect(text()).toBeUndefined();
+        expect(Option.isNone(AsyncResult.value(atoms.get(live)))).toBe(true);
       }).pipe(Effect.provide(Layer.merge(harness.layer, harness.layerCache)), Effect.scoped);
     }),
   );

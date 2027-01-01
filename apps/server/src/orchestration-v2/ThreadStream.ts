@@ -1,7 +1,19 @@
-import type {
-  OrchestrationV2ThreadProjection,
-  OrchestrationV2ThreadStreamItem,
+import {
+  OrchestrationV2ConversationMessage,
+  OrchestrationV2PlanArtifact,
+  OrchestrationV2TurnItem,
+  type MessageId,
+  type OrchestrationV2ThreadProjection,
+  type OrchestrationV2ThreadStreamItem,
+  type OrchestrationV2ThreadTextDelta,
+  type PlanId,
+  type TurnItemId,
 } from "@t3tools/contracts";
+import * as Arr from "effect/Array";
+import * as DateTime from "effect/DateTime";
+import * as Effect from "effect/Effect";
+import * as Schema from "effect/Schema";
+import * as Stream from "effect/Stream";
 
 import { omitLocalVisibleTurnItems } from "@t3tools/shared/orchestrationV2BoundedSnapshot";
 import { dedupeSnapshotBodies } from "@t3tools/shared/orchestrationV2DedupedBodies";
@@ -13,6 +25,8 @@ import {
 import {
   capProjectionCheckpointFilesForWire,
   projectThreadProjectionForWire,
+  remember,
+  textDeltaMessageText,
 } from "./WireProjection.ts";
 
 export const THREAD_RESUME_MAX_REPLAY_EVENTS = 128;
@@ -115,4 +129,443 @@ export function decideThreadResume(input: {
     afterSequence: input.afterSequence,
     throughSequence: input.highWater,
   };
+}
+
+const sameConversationMessage = Schema.toEquivalence(OrchestrationV2ConversationMessage);
+const sameTurnItem = Schema.toEquivalence(OrchestrationV2TurnItem);
+const samePlanArtifact = Schema.toEquivalence(OrchestrationV2PlanArtifact);
+
+type StreamableTextTurnItem = Extract<
+  OrchestrationV2TurnItem,
+  { readonly type: "assistant_message" | "reasoning" | "proposed_plan" }
+>;
+type StreamableProposedPlan = Extract<
+  OrchestrationV2PlanArtifact,
+  { readonly kind: "proposed_plan" }
+>;
+type ThreadEventStreamItem = Extract<OrchestrationV2ThreadStreamItem, { readonly kind: "event" }>;
+
+function sameInstant(left: DateTime.Utc, right: DateTime.Utc): boolean {
+  return DateTime.toEpochMillis(left) === DateTime.toEpochMillis(right);
+}
+
+function sameNullableInstant(left: DateTime.Utc | null, right: DateTime.Utc | null): boolean {
+  return left === right || (left !== null && right !== null && sameInstant(left, right));
+}
+
+function isStreamableTextTurnItem(item: OrchestrationV2TurnItem): item is StreamableTextTurnItem {
+  return (
+    item.type === "assistant_message" || item.type === "reasoning" || item.type === "proposed_plan"
+  );
+}
+
+function isStreamableProposedPlan(
+  plan: OrchestrationV2PlanArtifact,
+): plan is StreamableProposedPlan {
+  return plan.kind === "proposed_plan" && (plan.status === "draft" || plan.status === "active");
+}
+
+function turnItemText(item: StreamableTextTurnItem): string {
+  return item.type === "proposed_plan" ? item.markdown : item.text;
+}
+
+function sameTurnItemExceptStreamingFields(
+  previous: StreamableTextTurnItem,
+  next: StreamableTextTurnItem,
+): boolean {
+  if (Object.keys(previous).length !== Object.keys(next).length) return false;
+  const { updatedAt } = previous;
+  const { streaming, status, completedAt } = next;
+  const settled = { updatedAt, streaming, status, completedAt };
+  if (previous.type === "proposed_plan" && next.type === "proposed_plan") {
+    return sameTurnItem(
+      { ...previous, ...settled, markdown: "" },
+      { ...next, updatedAt, markdown: "" },
+    );
+  }
+  if (previous.type === "proposed_plan" || next.type === "proposed_plan") return false;
+  return sameTurnItem({ ...previous, ...settled, text: "" }, { ...next, updatedAt, text: "" });
+}
+
+// Slice equality is a native compare; startsWith walks the whole prefix on every update.
+function extendsPrefix(text: string, prefix: string): boolean {
+  return text.length >= prefix.length && text.slice(0, prefix.length) === prefix;
+}
+
+function matchMessageDelta(
+  previous: OrchestrationV2ConversationMessage | undefined,
+  item: ThreadEventStreamItem & {
+    readonly event: Extract<ThreadEventStreamItem["event"], { readonly type: "message.updated" }>;
+  },
+) {
+  const next = item.event.payload;
+  if (
+    previous === undefined ||
+    !previous.streaming ||
+    previous.id !== next.id ||
+    previous.role !== next.role ||
+    !extendsPrefix(next.text, previous.text) ||
+    Object.keys(previous).length !== Object.keys(next).length ||
+    !sameConversationMessage(
+      { ...previous, text: "", updatedAt: previous.updatedAt, streaming: next.streaming },
+      { ...next, text: "", updatedAt: previous.updatedAt },
+    )
+  ) {
+    return null;
+  }
+  return {
+    offset: previous.text.length,
+    chunk: next.text.slice(previous.text.length),
+    done: !next.streaming,
+    occurredAt: item.event.occurredAt,
+    updatedAt: next.updatedAt,
+    next,
+  } as const;
+}
+
+function matchTurnItemDelta(
+  previous: StreamableTextTurnItem | undefined,
+  item: ThreadEventStreamItem & {
+    readonly event: Extract<ThreadEventStreamItem["event"], { readonly type: "turn-item.updated" }>;
+  },
+) {
+  const next = item.event.payload;
+  if (
+    previous === undefined ||
+    !isStreamableTextTurnItem(next) ||
+    previous.type !== next.type ||
+    !previous.streaming ||
+    previous.status !== "running" ||
+    (next.type === "assistant_message" && next.textOmitted === true)
+  ) {
+    return null;
+  }
+  let done = false;
+  if (next.streaming) {
+    if (next.status !== "running" || !sameNullableInstant(next.completedAt, previous.completedAt)) {
+      return null;
+    }
+  } else {
+    if (
+      next.status !== "completed" ||
+      next.completedAt === null ||
+      !sameInstant(next.completedAt, next.updatedAt)
+    ) {
+      return null;
+    }
+    done = true;
+  }
+  const previousText = turnItemText(previous);
+  const nextText = turnItemText(next);
+  if (
+    !extendsPrefix(nextText, previousText) ||
+    !sameTurnItemExceptStreamingFields(previous, next)
+  ) {
+    return null;
+  }
+  return {
+    offset: previousText.length,
+    chunk: nextText.slice(previousText.length),
+    done,
+    occurredAt: item.event.occurredAt,
+    updatedAt: next.updatedAt,
+    next,
+  } as const;
+}
+
+function matchPlanDelta(
+  previous: StreamableProposedPlan | undefined,
+  item: ThreadEventStreamItem & {
+    readonly event: Extract<ThreadEventStreamItem["event"], { readonly type: "plan.updated" }>;
+  },
+) {
+  const next = item.event.payload;
+  if (
+    previous === undefined ||
+    !isStreamableProposedPlan(next) ||
+    previous.status !== next.status ||
+    !extendsPrefix(next.markdown, previous.markdown) ||
+    Object.keys(previous).length !== Object.keys(next).length ||
+    !samePlanArtifact({ ...previous, markdown: "" }, { ...next, markdown: "" })
+  ) {
+    return null;
+  }
+  return {
+    offset: previous.markdown.length,
+    chunk: next.markdown.slice(previous.markdown.length),
+    occurredAt: item.event.occurredAt,
+    next,
+  } as const;
+}
+
+function makeLiveTextDeltaBatchEncoder(): (
+  items: Arr.NonEmptyReadonlyArray<OrchestrationV2ThreadStreamItem>,
+) => Arr.NonEmptyReadonlyArray<OrchestrationV2ThreadStreamItem> {
+  const messages = new Map<MessageId, OrchestrationV2ConversationMessage>();
+  const turnItems = new Map<TurnItemId, StreamableTextTurnItem>();
+  const plans = new Map<PlanId, StreamableProposedPlan>();
+
+  const clear = () => {
+    messages.clear();
+    turnItems.clear();
+    plans.clear();
+  };
+
+  const recordMessage = (message: OrchestrationV2ConversationMessage) => {
+    if (message.streaming) remember(messages, message.id, message);
+    else messages.delete(message.id);
+  };
+
+  const recordTurnItem = (turnItem: OrchestrationV2TurnItem) => {
+    if (
+      isStreamableTextTurnItem(turnItem) &&
+      turnItem.streaming &&
+      turnItem.status === "running" &&
+      !(turnItem.type === "assistant_message" && turnItem.textOmitted === true)
+    ) {
+      remember(turnItems, turnItem.id, turnItem);
+      return;
+    }
+    turnItems.delete(turnItem.id);
+  };
+
+  const recordPlan = (plan: OrchestrationV2PlanArtifact) => {
+    if (isStreamableProposedPlan(plan)) remember(plans, plan.id, plan);
+    else plans.delete(plan.id);
+  };
+
+  const seedFromSnapshot = (snapshot: ThreadSnapshotStreamItem) => {
+    clear();
+    const messageTextById = new Map(
+      snapshot.projection.messages.map((message) => [message.id, message.text] as const),
+    );
+    for (const message of snapshot.projection.messages) {
+      if (message.streaming) remember(messages, message.id, message);
+    }
+    for (const plan of snapshot.projection.plans) {
+      if (isStreamableProposedPlan(plan)) remember(plans, plan.id, plan);
+    }
+    // Snapshots can omit local visible turnItems and blank mirrored message text; mirror what the client restores.
+    const seedTurnItem = (turnItem: OrchestrationV2TurnItem) => {
+      if (
+        !isStreamableTextTurnItem(turnItem) ||
+        !turnItem.streaming ||
+        turnItem.status !== "running"
+      ) {
+        return;
+      }
+      if (turnItem.type === "assistant_message" && turnItem.textOmitted === true) {
+        const restoredText = messageTextById.get(turnItem.messageId);
+        if (restoredText === undefined) return;
+        const { textOmitted: _textOmitted, ...rest } = turnItem;
+        remember(turnItems, turnItem.id, { ...rest, text: restoredText });
+        return;
+      }
+      remember(turnItems, turnItem.id, turnItem);
+    };
+    for (const turnItem of snapshot.projection.turnItems) seedTurnItem(turnItem);
+    if (snapshot.turnItemsOmitLocalVisible === true) {
+      for (const row of snapshot.projection.visibleTurnItems) {
+        if (row.visibility === "local" || row.sourceThreadId === snapshot.projection.thread.id) {
+          seedTurnItem(row.item);
+        }
+      }
+    }
+  };
+
+  return (items) => {
+    const out: Array<OrchestrationV2ThreadStreamItem> = [];
+    for (let index = 0; index < items.length; index += 1) {
+      const item = items[index]!;
+      if (item.kind === "snapshot") {
+        seedFromSnapshot(item);
+        out.push(item);
+        continue;
+      }
+      if (item.kind !== "event") {
+        out.push(item);
+        continue;
+      }
+      const { event } = item;
+      if (event.type === "thread.deleted") {
+        clear();
+        out.push(item);
+        continue;
+      }
+      if (event.type === "message.updated") {
+        const matched = matchMessageDelta(messages.get(event.payload.id), { ...item, event });
+        if (matched === null) {
+          recordMessage(event.payload);
+          out.push(item);
+          continue;
+        }
+        const nextItem = items[index + 1];
+        if (
+          nextItem !== undefined &&
+          nextItem.kind === "event" &&
+          nextItem.event.type === "turn-item.updated" &&
+          nextItem.event.threadId === event.threadId &&
+          nextItem.sequence >= item.sequence &&
+          nextItem.event.payload.type === "assistant_message" &&
+          nextItem.event.payload.messageId === event.payload.id
+        ) {
+          const mirror = matchTurnItemDelta(turnItems.get(nextItem.event.payload.id), {
+            ...nextItem,
+            event: nextItem.event,
+          });
+          if (
+            mirror !== null &&
+            mirror.offset === matched.offset &&
+            mirror.chunk === matched.chunk &&
+            mirror.done === matched.done
+          ) {
+            recordMessage(matched.next);
+            recordTurnItem(mirror.next);
+            const occurredAt = mirror.occurredAt;
+            const delta: OrchestrationV2ThreadTextDelta = {
+              kind: "text-delta",
+              sequence: nextItem.sequence,
+              target: "message",
+              id: matched.next.id,
+              mirrorItemId: mirror.next.id,
+              offset: matched.offset,
+              chunk: matched.chunk,
+              occurredAt,
+              ...(sameInstant(matched.updatedAt, occurredAt)
+                ? {}
+                : { updatedAt: matched.updatedAt }),
+              ...(sameInstant(mirror.updatedAt, matched.updatedAt)
+                ? {}
+                : { mirrorUpdatedAt: mirror.updatedAt }),
+              ...(matched.done ? { done: true as const } : {}),
+            };
+            textDeltaMessageText.set(delta, matched.next.text);
+            out.push(delta);
+            index += 1;
+            continue;
+          }
+        }
+        recordMessage(matched.next);
+        const delta: OrchestrationV2ThreadTextDelta = {
+          kind: "text-delta",
+          sequence: item.sequence,
+          target: "message",
+          id: matched.next.id,
+          offset: matched.offset,
+          chunk: matched.chunk,
+          occurredAt: matched.occurredAt,
+          ...(sameInstant(matched.updatedAt, matched.occurredAt)
+            ? {}
+            : { updatedAt: matched.updatedAt }),
+          ...(matched.done ? { done: true as const } : {}),
+        };
+        textDeltaMessageText.set(delta, matched.next.text);
+        out.push(delta);
+        continue;
+      }
+      if (event.type === "plan.updated") {
+        const matched = matchPlanDelta(plans.get(event.payload.id), { ...item, event });
+        if (matched === null) {
+          recordPlan(event.payload);
+          out.push(item);
+          continue;
+        }
+        const nextItem = items[index + 1];
+        if (
+          nextItem !== undefined &&
+          nextItem.kind === "event" &&
+          nextItem.event.type === "turn-item.updated" &&
+          nextItem.event.threadId === event.threadId &&
+          nextItem.sequence >= item.sequence &&
+          nextItem.event.payload.type === "proposed_plan" &&
+          nextItem.event.payload.planId === event.payload.id
+        ) {
+          const mirror = matchTurnItemDelta(turnItems.get(nextItem.event.payload.id), {
+            ...nextItem,
+            event: nextItem.event,
+          });
+          if (
+            mirror !== null &&
+            !mirror.done &&
+            mirror.offset === matched.offset &&
+            mirror.chunk === matched.chunk
+          ) {
+            recordPlan(matched.next);
+            recordTurnItem(mirror.next);
+            const occurredAt = mirror.occurredAt;
+            const delta: OrchestrationV2ThreadTextDelta = {
+              kind: "text-delta",
+              sequence: nextItem.sequence,
+              target: "plan",
+              id: matched.next.id,
+              mirrorItemId: mirror.next.id,
+              offset: matched.offset,
+              chunk: matched.chunk,
+              occurredAt,
+              ...(sameInstant(mirror.updatedAt, occurredAt)
+                ? {}
+                : { mirrorUpdatedAt: mirror.updatedAt }),
+            };
+            out.push(delta);
+            index += 1;
+            continue;
+          }
+        }
+        recordPlan(matched.next);
+        const delta: OrchestrationV2ThreadTextDelta = {
+          kind: "text-delta",
+          sequence: item.sequence,
+          target: "plan",
+          id: matched.next.id,
+          offset: matched.offset,
+          chunk: matched.chunk,
+          occurredAt: matched.occurredAt,
+        };
+        out.push(delta);
+        continue;
+      }
+      if (event.type === "turn-item.updated") {
+        const matched = matchTurnItemDelta(turnItems.get(event.payload.id), { ...item, event });
+        if (matched === null) {
+          recordTurnItem(event.payload);
+          out.push(item);
+          continue;
+        }
+        recordTurnItem(matched.next);
+        const delta: OrchestrationV2ThreadTextDelta = {
+          kind: "text-delta",
+          sequence: item.sequence,
+          target: "turn-item",
+          id: matched.next.id,
+          offset: matched.offset,
+          chunk: matched.chunk,
+          occurredAt: matched.occurredAt,
+          ...(sameInstant(matched.updatedAt, matched.occurredAt)
+            ? {}
+            : { updatedAt: matched.updatedAt }),
+          ...(matched.done ? { done: true as const } : {}),
+        };
+        out.push(delta);
+        continue;
+      }
+      out.push(item);
+    }
+    return Arr.isReadonlyArrayNonEmpty(out) ? out : items;
+  };
+}
+
+/**
+ * Per-subscriber wire encoder: replaces append-only streaming text/reasoning/plan updates with
+ * compact `text-delta` items and fuses adjacent mirrored record+turn-item updates into one frame.
+ */
+export function withLiveTextDeltas<E, R>(
+  stream: Stream.Stream<OrchestrationV2ThreadStreamItem, E, R>,
+): Stream.Stream<OrchestrationV2ThreadStreamItem, E, R> {
+  return Stream.fromPull(
+    Effect.gen(function* () {
+      const pull = yield* Stream.toPull(stream);
+      const encodeBatch = makeLiveTextDeltaBatchEncoder();
+      return Effect.map(pull, encodeBatch);
+    }),
+  ).pipe(Stream.scoped);
 }
