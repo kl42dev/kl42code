@@ -380,8 +380,16 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer, TestClock.layer())
           relayIssuer: TEAM_RELAY_ISSUER,
           relaySigningPublicKey: teamRelay.relaySigningPublicKey,
           origins: [PERSONAL_HOST_ORIGIN],
+          profile: "trusted-operator",
         });
         assert.equal(team.status, 200);
+        assert.equal(
+          (yield* host.post("/api/connect/team-host/confirm", {
+            enrollmentId: TEAM_ENROLLMENT_ID,
+            teamId: "test-team",
+          })).status,
+          200,
+        );
 
         const phone = host.makeDevice();
         const member = host.makeDevice();
@@ -390,14 +398,14 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer, TestClock.layer())
         );
         const teamAssertion = yield* teamRelay.assertion("team", member.thumbprint);
         assert.equal((yield* member.exchange(teamAssertion)).status, 401);
-        const viewer = yield* host.token(
+        const shared = yield* host.token(
           yield* member.exchange(teamAssertion, { type: TEAM_HOST_SUBJECT_TOKEN_TYPE }),
         );
         for (const [method, path] of [
           ["GET", PERSONAL_HOST_PATH],
           ["POST", `${PERSONAL_HOST_PATH}/unenroll`],
         ] as const) {
-          const refused = yield* member.request(method, path, viewer.access_token);
+          const refused = yield* member.request(method, path, shared.access_token);
           assert.equal(refused.status, 403);
         }
 
@@ -410,7 +418,7 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer, TestClock.layer())
         assert.equal((yield* phone.renew(personal.access_token)).status, 401);
         const unused = yield* relay.assertion("unused", phone.thumbprint);
         assert.equal((yield* phone.exchange(unused)).status, 401);
-        assert.isTrue((yield* member.session(viewer.access_token)).authenticated);
+        assert.isTrue((yield* member.session(shared.access_token)).authenticated);
       }).pipe(Effect.scoped),
     );
 

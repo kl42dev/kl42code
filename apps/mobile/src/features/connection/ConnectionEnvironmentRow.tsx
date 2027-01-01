@@ -8,6 +8,11 @@ import {
   environmentAccessLabel,
   environmentTeams,
 } from "@t3tools/client-runtime/relay/connect-environments";
+import {
+  sharedWithText,
+  sharingWaitText,
+  sharingWaitsForOwner,
+} from "@t3tools/client-runtime/relay/team-host-sharing";
 import { summarizeProviderSignIn } from "@t3tools/client-runtime/state/provider-instance-display";
 import type { AtomCommandResult } from "@t3tools/client-runtime/state/runtime";
 import { type EnvironmentId, resolveEnvironmentMachineKind } from "@t3tools/contracts";
@@ -24,14 +29,16 @@ import { EnvironmentMachineSymbol } from "../../components/EnvironmentMachineSym
 import { Button } from "../../components/ui/Button";
 import { IconButton } from "../../components/ui/IconButton";
 import { ThemedSwitch } from "../../components/ui/ThemedSwitch";
+import { teamHostSharing } from "../../connection/personalHosts";
 import { cn } from "../../lib/cn";
 import type { ConnectedEnvironmentSummary } from "../../state/remote-runtime-types";
 import { serverEnvironment } from "../../state/server";
-import { environmentPresentations, useIsTeamShare } from "../../state/presentation";
+import { environmentPresentations } from "../../state/presentation";
+import { InactiveShares } from "../settings/EnvironmentSharingSection";
 import { ConnectionDiagnosisDetails, useConnectionDiagnosis } from "./ConnectionDiagnosisDetails";
 import { ConnectionFormField } from "./ConnectionFormField";
 import { ConnectionStatusDot } from "./ConnectionStatusDot";
-import { environmentStatusText } from "./environmentStatusText";
+import { environmentStatusText, summaryConnection } from "./environmentStatusText";
 import type { MessageResolver } from "../../i18n/messages";
 
 function connectionStatusLabel(
@@ -41,17 +48,7 @@ function connectionStatusLabel(
   if (!environment.isEnabled && environment.connectionState !== "unsupported") {
     return resolve(msg("Off", { $context: "environment is switched off" }));
   }
-  return environmentStatusText(
-    {
-      phase: environment.connectionState,
-      error: environment.connectionError,
-      ...(environment.i18nConnectionError === undefined
-        ? {}
-        : { i18nError: environment.i18nConnectionError }),
-      traceId: environment.connectionErrorTraceId,
-    },
-    resolve,
-  );
+  return environmentStatusText(summaryConnection(environment), resolve);
 }
 
 export function ConnectionEnvironmentRow(props: {
@@ -79,18 +76,29 @@ export function ConnectionEnvironmentRow(props: {
   const presentation = useAtomValue(
     environmentPresentations.presentationAtom(props.environment.environmentId),
   );
-  const isTeamShare = useIsTeamShare(props.environment.environmentId);
+  const isTeamHost = presentation?.entry.target._tag === "TeamHostConnectionTarget";
   const teams = presentation ? environmentTeams(presentation.entry) : null;
-  const routeIsManaged = props.environment.isRelayManaged || isTeamShare;
+  const sharing = useAtomValue(teamHostSharing.environment(props.environment.environmentId));
+  const routeIsManaged = props.environment.isRelayManaged || isTeamHost;
   const canRetry = presentation !== null && hasSavedBearerRoute(presentation.entry);
   const { diagnosis, state: connectionState } = useConnectionDiagnosis(
     props.environment.environmentId,
     presentation,
   );
   const enabled = props.environment.isEnabled && !unsupported;
-  const statusLabel = connectionStatusLabel(props.environment, m);
+  const waitsForOwner =
+    diagnosis === null &&
+    presentation !== null &&
+    sharingWaitsForOwner(presentation.entry.target, connectionState);
+  const statusLabel = waitsForOwner
+    ? sharingWaitText(m)
+    : connectionStatusLabel(props.environment, m);
   const statusTraceId = enabled ? props.environment.connectionErrorTraceId : null;
-  const hasConnectionFailure = enabled && props.environment.connectionError !== null;
+  const isWaiting =
+    waitsForOwner ||
+    props.environment.connectionAwaitingApproval === true ||
+    props.environment.connectionWaitingForConnect === true;
+  const hasConnectionFailure = enabled && !isWaiting && props.environment.connectionError !== null;
   const freeze = enabled
     ? hostFreezeNotice(props.environment.environmentLabel, serverConfig?.lastEventLoopStall, m)
     : null;
@@ -137,7 +145,13 @@ export function ConnectionEnvironmentRow(props: {
         >
           <View className="flex-row items-center gap-1.5">
             <ConnectionStatusDot
-              state={enabled || unsupported ? props.environment.connectionState : "available"}
+              state={
+                waitsForOwner
+                  ? "reconnecting"
+                  : enabled || unsupported
+                    ? props.environment.connectionState
+                    : "available"
+              }
               pulse={isRetrying}
               size={8}
             />
@@ -156,6 +170,7 @@ export function ConnectionEnvironmentRow(props: {
           <Text className="text-xs text-foreground-muted" numberOfLines={1}>
             {[
               teams && environmentAccessLabel(teams, m),
+              sharing && sharedWithText(sharing.shares, m),
               routeIsManaged ? null : props.environment.displayUrl.trim(),
             ]
               .filter(Boolean)
@@ -176,7 +191,7 @@ export function ConnectionEnvironmentRow(props: {
                 "text-xs",
                 hasConnectionFailure ? "text-danger-foreground" : "text-foreground-muted",
               )}
-              numberOfLines={props.expanded ? undefined : 1}
+              numberOfLines={props.expanded || isWaiting ? undefined : 1}
               selectable={props.expanded}
             >
               {statusLabel}
@@ -230,12 +245,25 @@ export function ConnectionEnvironmentRow(props: {
         </Pressable>
       </View>
 
+      {waitsForOwner ? (
+        <View className="flex-row px-4 pb-3">
+          <Button
+            size="compact"
+            label={gt("Retry")}
+            disabled={isRetrying}
+            onPress={() => props.onReconnect(props.environment.environmentId)}
+          />
+        </View>
+      ) : null}
+
       {props.onOpenProviders && enabled && props.environment.connectionState === "connected" ? (
         <ProviderSignInLine
           environmentId={props.environment.environmentId}
           onOpen={props.onOpenProviders}
         />
       ) : null}
+
+      {sharing ? <InactiveShares sharing={sharing} /> : null}
 
       {props.expanded ? (
         <Animated.View
@@ -251,7 +279,7 @@ export function ConnectionEnvironmentRow(props: {
           ) : null}
           {routeIsManaged ? (
             <Text className="text-sm text-foreground-muted">
-              {isTeamShare
+              {isTeamHost
                 ? gt("The owner manages updates, sharing and devices.")
                 : gt("Managed by {product}. Tunnel details update automatically.", {
                     product: "T3 Connect",

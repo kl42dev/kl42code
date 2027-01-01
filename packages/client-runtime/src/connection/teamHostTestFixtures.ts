@@ -1,5 +1,5 @@
-import { EnvironmentId } from "@t3tools/contracts";
-import { TEAM_HOST_PERMISSIONS, type TeamHostProfile } from "@t3tools/contracts/teamHostAccess";
+import { AuthTeamHostClientScopes, EnvironmentId } from "@t3tools/contracts";
+import { TEAM_HOST_PERMISSIONS } from "@t3tools/contracts/teamHostAccess";
 import * as Effect from "effect/Effect";
 
 import {
@@ -27,11 +27,12 @@ export const teamHostTarget = (
   });
 
 export const teamHostLease = (
-  profile: TeamHostProfile,
+  profile: TeamHostConnectionTarget["profile"],
   overrides: Partial<TeamHostHttpAuthorization> = {},
 ): TeamHostHttpAuthorization => ({
   _tag: "TeamHost",
-  permissions: TEAM_HOST_PERMISSIONS[profile],
+  permissions:
+    profile === "full-access" ? AuthTeamHostClientScopes : TEAM_HOST_PERMISSIONS[profile],
   expiresAtEpochMs: Number.MAX_SAFE_INTEGER,
   valid: Effect.void,
   ended: Effect.never,

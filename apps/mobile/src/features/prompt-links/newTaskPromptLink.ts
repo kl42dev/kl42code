@@ -7,7 +7,10 @@ import {
   type PartialState,
   type StackActionType,
 } from "@react-navigation/native";
-import { availableScratchWorkspaceRoot } from "@t3tools/client-runtime/operations/projects";
+import {
+  availableScratchWorkspaceRoot,
+  canCreateProjectInEnvironment,
+} from "@t3tools/client-runtime/operations/projects";
 import {
   findPromptLinkProjects,
   findPromptLinkPullRequestThread,
@@ -20,6 +23,7 @@ import {
   squashAtomCommandFailure,
 } from "@t3tools/client-runtime/state/runtime";
 import type { EnvironmentProject } from "@t3tools/client-runtime/state/shell";
+import { automaticDestination, latestThreadFirst } from "@t3tools/client-runtime/state/team-scope";
 import type { EnvironmentId, ThreadId } from "@t3tools/contracts";
 import type {
   LinkedPrompt,
@@ -36,8 +40,10 @@ import { rootNavigationRef } from "../../lib/rootNavigation";
 import { scopedThreadKey } from "../../lib/scopedEntities";
 import { appAtomRegistry } from "../../state/atom-registry";
 import { environmentProjects, projectEnvironment } from "../../state/projects";
+import { readIsTeamShare } from "../../state/presentation";
 import { composerPullRequests } from "../../state/pull-requests";
 import { environmentServerConfigsAtom } from "../../state/server";
+import { readTeamScope } from "../../state/team-scope";
 import { environmentThreadShells } from "../../state/threads";
 import {
   setComposerDraftText,
@@ -47,10 +53,8 @@ import {
 import { workspaceConnections, workspaceStateAtom } from "../../state/workspace";
 import { applyLinkedPromptToThreadDraft, showPromptLinkNotice } from "./prompt-link-actions";
 import {
-  latestThreadEnvironmentIds,
   promptLinkNotice,
   promptLinkRepositoryName,
-  promptLinkScratchEnvironmentId,
   promptLinkSearchFromParams,
   stepPendingPromptLink,
   withoutPromptLinkParams,
@@ -286,28 +290,56 @@ async function openProjectDraft(project: EnvironmentProject, request: LinkedDraf
   }
 }
 
-async function openScratchDraft(request: LinkedDraftRequest) {
-  const serverConfigs = appAtomRegistry.get(environmentServerConfigsAtom);
-  const environmentId = promptLinkScratchEnvironmentId(
-    latestThreadEnvironmentIds(appAtomRegistry.get(environmentThreadShells.threadShellsAtom)),
-    appAtomRegistry
-      .get(workspaceConnections.environmentsAtom)
-      .filter(
-        (environment) =>
-          availableScratchWorkspaceRoot(
-            environment.connectionState,
-            serverConfigs.get(environment.environmentId),
-          ) !== null,
-      )
-      .map((environment) => environment.environmentId),
-  );
-  if (environmentId === null) {
-    Dialog.alert(
-      m(msg("Could not start without a project")),
-      m(msg("No connected environment offers threads without a project.")),
-    );
-    return;
+/** Starts linked work on a machine that the thread list covers, or asks for one. */
+function startIn<T extends { readonly environmentId: EnvironmentId }>(
+  candidates: ReadonlyArray<T>,
+  start: (destination: T) => void,
+  unavailable: () => void,
+) {
+  const next = automaticDestination(readTeamScope(), candidates);
+  if (next.kind === "start") start(next.destination);
+  else if (next.kind === "none") unavailable();
+  else {
+    const environments = appAtomRegistry.get(workspaceConnections.environmentsAtom);
+    Dialog.choose({
+      title: m(msg("Choose a machine")),
+      message: m(msg("The list you are viewing has no machine ready for this link.")),
+      options: next.choices.map((choice) => ({
+        id: choice.environmentId,
+        label:
+          environments.find(({ environmentId }) => environmentId === choice.environmentId)
+            ?.environmentLabel ?? choice.environmentId,
+        onSelect: () => start(choice),
+      })),
+    });
   }
+}
+
+function openScratchDraft(request: LinkedDraftRequest) {
+  const serverConfigs = appAtomRegistry.get(environmentServerConfigsAtom);
+  startIn(
+    latestThreadFirst(
+      appAtomRegistry
+        .get(workspaceConnections.environmentsAtom)
+        .filter(
+          (environment) =>
+            availableScratchWorkspaceRoot(
+              environment.connectionState,
+              serverConfigs.get(environment.environmentId),
+            ) !== null,
+        ),
+      appAtomRegistry.get(environmentThreadShells.threadShellsAtom),
+    ),
+    ({ environmentId }) => void openScratchDraftOn(environmentId, request),
+    () =>
+      Dialog.alert(
+        m(msg("Could not start without a project")),
+        m(msg("No connected environment offers threads without a project.")),
+      ),
+  );
+}
+
+async function openScratchDraftOn(environmentId: EnvironmentId, request: LinkedDraftRequest) {
   const result = await runAtomCommand(
     appAtomRegistry,
     projectEnvironment.openScratch,
@@ -330,15 +362,28 @@ async function openScratchDraft(request: LinkedDraftRequest) {
 }
 
 function cloneRepository(repository: PromptLinkRepository, request: LinkedDraftRequest) {
+  const environments = appAtomRegistry.get(workspaceConnections.environmentsAtom);
+  // A shared environment never takes a new project.
+  const canClone = ({ environmentId }: { readonly environmentId: EnvironmentId }) =>
+    !readIsTeamShare(environmentId) &&
+    environments.some(
+      (environment) =>
+        environment.environmentId === environmentId &&
+        canCreateProjectInEnvironment(environment.connectionState),
+    );
   // The clone screen lets the user pick another environment before cloning.
-  const environmentId =
-    appAtomRegistry.get(environmentProjects.projectsAtom)[0]?.environmentId ??
-    appAtomRegistry.get(workspaceConnections.environmentsAtom)[0]?.environmentId ??
-    null;
-  if (environmentId === null) {
-    Dialog.alert(m(msg("Could not clone")), m(msg("Connect an environment first.")));
-    return;
-  }
+  startIn(
+    [...appAtomRegistry.get(environmentProjects.projectsAtom), ...environments].filter(canClone),
+    ({ environmentId }) => cloneRepositoryOn(environmentId, repository, request),
+    () => Dialog.alert(m(msg("Could not clone")), m(msg("Connect an environment first."))),
+  );
+}
+
+function cloneRepositoryOn(
+  environmentId: EnvironmentId,
+  repository: PromptLinkRepository,
+  request: LinkedDraftRequest,
+) {
   const prompt =
     request.pullRequest === null &&
     appAtomRegistry.get(environmentServerConfigsAtom).has(environmentId)
@@ -391,7 +436,7 @@ function resolveLink(linkSearch: string) {
 
   const repository = link.kind === "new" ? link.repository : link.pullRequest;
   if (repository === null) {
-    void openScratchDraft(request);
+    openScratchDraft(request);
     return;
   }
   const lastActivity = new Map<string, string>();
@@ -407,13 +452,17 @@ function resolveLink(linkSearch: string) {
     ),
     repository,
   );
-  const project = projects[0];
-  if (project) {
+  if (projects.length > 0) {
     const { pullRequest } = request;
     void (async () => {
       const thread = pullRequest && (await findServerPullRequestThread(projects, pullRequest));
       if (thread) openThread(thread, request.prompt);
-      else await openProjectDraft(project, request);
+      else
+        startIn(
+          projects,
+          (project) => void openProjectDraft(project, request),
+          () => {},
+        );
     })();
     return;
   }
@@ -423,7 +472,7 @@ function resolveLink(linkSearch: string) {
     [
       { text: m(msg("Cancel")), style: "cancel" },
       ...(request.prompt
-        ? [{ text: m(msg("Use without project")), onPress: () => void openScratchDraft(request) }]
+        ? [{ text: m(msg("Use without project")), onPress: () => openScratchDraft(request) }]
         : []),
       {
         text: m(msg("Clone", { $context: "verb, clones the repository" })),

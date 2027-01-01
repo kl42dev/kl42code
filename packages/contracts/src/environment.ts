@@ -87,6 +87,7 @@ export type ServerSelfUpdateCapability = typeof ServerSelfUpdateCapability.Type;
 export const ExecutionEnvironmentCapabilities = Schema.Struct({
   piDurableDevelopment: Schema.optionalKey(Schema.Boolean),
   ...ThreadToolsReadCapabilities.fields,
+  teamHostFullAccess: Schema.optionalKey(Schema.Literal(1)),
   teamHostAccess: Schema.optionalKey(Schema.Literal(1)),
   teamHostForegroundStop: Schema.optionalKey(Schema.Literal(1)),
   teamHostLinkApproval: Schema.optionalKey(Schema.Literal(1)),
@@ -224,6 +225,8 @@ export const ExecutionEnvironmentCapabilities = Schema.Struct({
       (`PEER_LINK_THREAD_STREAM_ROUTE`), so a client of the linking environment can read it. */
   linkThreadStream: Schema.optionalKey(Schema.Boolean),
   threadTasksV1: Schema.optionalKey(Schema.Literal(true)),
+  /** Stores thread links and thread notes, and serves both on the thread projection. */
+  threadLinksV1: Schema.optionalKey(Schema.Literal(true)),
   threadTaskActionsV1: Schema.optionalKey(Schema.Literal(true)),
   peerThreadTasksRelayV1: Schema.optionalKey(Schema.Literal(true)),
   linkThreadTasksReadV1: Schema.optionalKey(Schema.Literal(true)),

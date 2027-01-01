@@ -183,6 +183,17 @@ describe("connection presentation", () => {
       "Approve this device on Mac mini. It shows code K7QM-2XFD.",
     );
     expect(connectionStatusTitle(awaitingApproval)).toBe("Waiting for approval");
+    const replacingLease = supervisorState({
+      phase: "backoff",
+      attempt: 1,
+      retryAt: 1,
+      lastFailure: new ConnectionTransientError({
+        reason: "session-pending",
+        detail: "The team session is being replaced.",
+        hop: "server",
+      }),
+    });
+    expect(connectionStatusText(presentConnectionState(replacingLease))).toBe("Reconnecting...");
   });
 
   it("preserves an explicitly available environment while offline", () => {

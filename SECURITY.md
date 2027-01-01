@@ -39,14 +39,18 @@ once it has one.
 | Managed policy                                                                                   | Admin-deployed file, read at startup                                            | Ceilings and locks the server enforces for every client.                                                                                                                                                                                         |
 | Preview pages, HTML renders, file previews, agent output                                         | Rendered by clients                                                             | Untrusted content. It must never run script in the app's origin or reach Electron IPC or Node.                                                                                                                                                   |
 
-Direct Team Host sessions use an explicit per-team grant on a host-approved link.
-All linked teams can see the same shared threads. Trusted Operators can run agents
-under the host's OS account. Removing relay access stops fresh assertions. Detaching
-on the host also revokes that team's existing host sessions.
+Direct Team Host sessions require the owner's confirmation of Full access for
+each share. All linked teams can see the same threads. Members can run agents
+and terminals as the host's OS user and change provider logins for everyone.
+Device and sharing administration, relay trust, updates and restarts require
+owner scopes in the app. A shell on that account already confers equivalent
+authority. Only share with people you trust with the host account.
+Removing relay access stops fresh assertions. Sessions and their signed URLs
+lose access when the lease expires within five minutes. Detaching on the host
+also revokes that team's existing sessions.
 
 Guarded composer Stop requires a live operate grant at acceptance and again
-before issue. Its feedback belongs to the session that pressed Stop. A trusted
-Team Host operator sees only a coarse result before the original lease expires.
+before issue. Its feedback belongs to the session that pressed Stop.
 The receiving peer's private routes bind a single captured run to an authorized
 parent and child on the same link. A reply must pass the version, request key,
 outcome, size and time checks before it can confirm cancellation.

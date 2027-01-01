@@ -3,6 +3,7 @@ import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { expect, it } from "@effect/vitest";
 import {
+  AuthTeamHostClientScopes,
   AuthStandardClientScopes,
   CheckpointScopeId,
   CodexSettings,
@@ -22,7 +23,6 @@ import {
   ThreadId,
   ThreadToolsSnapshot,
 } from "@t3tools/contracts";
-import { TEAM_HOST_PERMISSIONS } from "@t3tools/contracts/teamHostAccess";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import * as McpProviderSessions from "@t3tools/provider-core/server/McpProviderSessions";
 import * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
@@ -151,21 +151,14 @@ const layerTest = (
     ),
   );
 
-it.effect("projects the same live attachment separately for all four direct audiences", () =>
+it.effect("restricts provider evidence to sessions with every owner scope", () =>
   Effect.gen(function* () {
     const service = yield* ThreadToolsService.ThreadToolsService;
-    const [full, scoped, viewer, operator] = yield* Effect.all(
+    const [full, scoped, member] = yield* Effect.all(
       [
         service.read({ threadId }, owner),
         service.read({ threadId }, { scopes: ["orchestration:read", "orchestration:operate"] }),
-        service.read(
-          { threadId },
-          { scopes: TEAM_HOST_PERMISSIONS.viewer, teamHost: { profile: "viewer" } },
-        ),
-        service.read(
-          { threadId },
-          { scopes: AuthStandardClientScopes, teamHost: { profile: "trusted-operator" } },
-        ),
+        service.read({ threadId }, { scopes: AuthTeamHostClientScopes }),
       ],
       { concurrency: "unbounded" },
     );
@@ -184,11 +177,11 @@ it.effect("projects the same live attachment separately for all four direct audi
     expect(full.deviceReadiness).toBe("unavailable");
     expect(full.catalog.model).toBe("unconfirmed");
     expect(full.policy.edit).toBe("read_only");
-    for (const narrow of [scoped, viewer, operator]) {
+    for (const narrow of [scoped, member]) {
       expect(narrow).toEqual({ ...full, provider: { visibility: "restricted" } });
     }
     expect(Buffer.byteLength(JSON.stringify(encode(full)))).toBeLessThanOrEqual(32 * 1024);
-    expect(full.groups.flatMap((group) => group.tools)).toHaveLength(99);
+    expect(full.groups.flatMap((group) => group.tools)).toHaveLength(102);
   }).pipe(
     Effect.provide(
       layerTest({
@@ -259,7 +252,7 @@ it.effect("keeps the T3 snapshot when optional observations reach their deadline
       native: { coverage: "unknown" },
       mcp: { coverage: "unknown" },
     });
-    expect(result.groups.flatMap((group) => group.tools)).toHaveLength(99);
+    expect(result.groups.flatMap((group) => group.tools)).toHaveLength(102);
   }),
 );
 

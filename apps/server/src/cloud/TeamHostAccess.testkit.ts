@@ -75,7 +75,7 @@ export const makeTeamRelay = Effect.fnUntraced(function* (environmentId: Environ
     typ = TEAM_HOST_LINK_CHALLENGE_TYP,
   ) {
     const iat = Math.floor((yield* DateTime.now).epochMilliseconds / 1_000);
-    const profile = overrides.profile ?? "viewer";
+    const profile = overrides.profile ?? "trusted-operator";
     return yield* signRelayJwt({
       privateKey,
       typ,
@@ -119,8 +119,8 @@ export const makeTeamRelay = Effect.fnUntraced(function* (environmentId: Environ
         enrollmentId: TEAM_ENROLLMENT_ID,
         grantId: "member-grant",
         grantVersion: 1,
-        profile: "viewer",
-        permissions: TEAM_HOST_PERMISSIONS.viewer,
+        profile: "trusted-operator",
+        permissions: TEAM_HOST_PERMISSIONS[overrides.profile ?? "trusted-operator"],
         cnf: { jkt },
         ...overrides,
       } satisfies TeamHostAssertionClaims,
@@ -133,7 +133,7 @@ export const makeTeamRelay = Effect.fnUntraced(function* (environmentId: Environ
     typ = TEAM_HOST_SCOPED_ASSERTION_TYP,
   ) {
     const iat = Math.floor((yield* DateTime.now).epochMilliseconds / 1_000);
-    const profile = overrides.profile ?? "viewer";
+    const profile = overrides.profile ?? "trusted-operator";
     return yield* signRelayJwt({
       privateKey,
       typ,

@@ -140,17 +140,6 @@ import { RpcGroup, RpcSerialization, RpcServer } from "effect/rpc";
 import * as CheckpointDiffQuery from "./checkpointing/CheckpointDiffQuery.ts";
 import * as NativeChildWorkQuery from "./orchestration-v2/NativeChildWorkQuery.ts";
 import * as ServerConfig from "./config.ts";
-import {
-  redactTeamHostCapabilityUrls,
-  teamHostLifecycle,
-  teamHostProviders,
-  teamHostProject,
-  teamHostServerConfig,
-  teamHostShellItem,
-  teamHostThreadEvent,
-  teamHostThreadProjection,
-  teamHostTurnItem,
-} from "./cloud/TeamHostView.ts";
 import * as EnvironmentTheme from "./environmentTheme.ts";
 import * as Keybindings from "./keybindings.ts";
 import * as ExternalLauncher from "./process/externalLauncher.ts";
@@ -307,10 +296,7 @@ import * as ThreadContextFiles from "./orchestration-v2/ThreadContextFiles.ts";
 import * as ThreadToolsService from "./orchestration-v2/ThreadToolsService.ts";
 import * as ThreadInstructions from "./orchestration-v2/ThreadInstructions.ts";
 import { RemoteComposerStopService } from "./orchestration-v2/RemoteComposerStopService.ts";
-import {
-  ThreadTaskStopService,
-  ThreadTasksPolicyService,
-} from "./orchestration-v2/ThreadTaskStopService.ts";
+import { ThreadTaskStopService } from "./orchestration-v2/ThreadTaskStopService.ts";
 import type { ThreadTasksAuthority } from "./orchestration-v2/ThreadTasksService.ts";
 import * as IssueTrackerConnections from "./issue/IssueTrackerConnections.ts";
 import * as PullRequestReviewGuideService from "./pullRequest/PullRequestReviewGuideService.ts";
@@ -1006,19 +992,16 @@ const enrichProjectShells = Effect.fn("ws.orchestrationV2.enrichProjectShells")(
 );
 
 export const subscribeOrchestrationV2Thread = Effect.fn("ws.orchestrationV2.subscribeThread")(
-  function* (
-    input: {
-      readonly threadId: ThreadId;
-      readonly afterSequence?: number;
-      readonly requestCompletionMarker?: boolean;
-      readonly acceptBoundedSnapshot?: boolean;
-      readonly acceptDeferredWork?: boolean;
-      readonly acceptCompactTurnItems?: boolean;
-      readonly acceptDedupedBodies?: boolean;
-      readonly acceptCompactIds?: boolean;
-    },
-    teamHost = false,
-  ) {
+  function* (input: {
+    readonly threadId: ThreadId;
+    readonly afterSequence?: number;
+    readonly requestCompletionMarker?: boolean;
+    readonly acceptBoundedSnapshot?: boolean;
+    readonly acceptDeferredWork?: boolean;
+    readonly acceptCompactTurnItems?: boolean;
+    readonly acceptDedupedBodies?: boolean;
+    readonly acceptCompactIds?: boolean;
+  }) {
     const threadManagement = yield* ThreadManagementService.ThreadManagementService;
     const serverSettings = yield* ServerSettings.ServerSettingsService;
     const dedupeBodies = input.acceptDedupedBodies === true;
@@ -1047,11 +1030,7 @@ export const subscribeOrchestrationV2Thread = Effect.fn("ws.orchestrationV2.subs
           threadId: input.threadId,
           afterSequence,
         })
-        .pipe(Stream.map(threadStreamEventItem), (stream) =>
-          teamHost
-            ? Stream.map(stream, (item) => ({ ...item, event: teamHostThreadEvent(item.event) }))
-            : stream,
-        );
+        .pipe(Stream.map(threadStreamEventItem));
 
     const withLiveTail = (
       initial: Parameters<typeof streamThreadWithContextPolicy>[0],
@@ -1088,9 +1067,7 @@ export const subscribeOrchestrationV2Thread = Effect.fn("ws.orchestrationV2.subs
           Stream.map((stored) => ({
             kind: "event" as const,
             sequence: stored.sequence,
-            event: projectDomainEventForWire(
-              teamHost ? teamHostThreadEvent(stored.event) : stored.event,
-            ),
+            event: projectDomainEventForWire(stored.event),
           })),
           Stream.runCollect,
           Effect.map((items) => Array.from(items)),
@@ -1125,9 +1102,7 @@ export const subscribeOrchestrationV2Thread = Effect.fn("ws.orchestrationV2.subs
         ),
       );
       const { snapshotSequence } = snapshot;
-      const rawProjection = teamHost
-        ? teamHostThreadProjection(snapshot.projection)
-        : snapshot.projection;
+      const rawProjection = snapshot.projection;
       const snapshotItem = useBoundedSnapshot
         ? buildBoundedThreadStreamSnapshot({
             ...snapshot,
@@ -1573,6 +1548,7 @@ export const layerWsRpc = (
     Effect.gen(function* () {
       const currentSessionId = currentSession.sessionId;
       const teamHost = currentSession.teamHost;
+      const teamSessionId = teamHost ? currentSessionId : undefined;
       const sql = yield* SqlClient.SqlClient;
       const threadManagement = yield* ThreadManagementService.ThreadManagementService;
       const threadTasks = yield* ThreadTasksService.ThreadTasksService;
@@ -1601,9 +1577,7 @@ export const layerWsRpc = (
       const { isAdmissionOpen: isSkillPlacementOpen } =
         yield* SkillOperationExecutor.SkillOperationExecutor;
       const withSkillPlacementOps = (config: ClientServerConfig): ClientServerConfig =>
-        teamHost === undefined && isSkillPlacementOpen()
-          ? { ...config, skillPlacementOps: 1 }
-          : config;
+        isSkillPlacementOpen() ? { ...config, skillPlacementOps: 1 } : config;
       const managedFolders = yield* ManagedProjectFolders.ManagedProjectFolders;
       const scratchThreadPromotion = yield* ScratchThreadPromotion.ScratchThreadPromotion;
       const eventLoopMonitor = yield* EventLoopMonitor.EventLoopMonitor;
@@ -1657,7 +1631,7 @@ export const layerWsRpc = (
       );
       const composerStopUnavailable = new ThreadTasksError({ reason: "unsupported" });
       const threadTasksAuthority = (): ThreadTasksAuthority => ({
-        audience: teamHost !== undefined ? teamHost.profile : "ordinary",
+        audience: "ordinary",
         sessionId: currentSessionId,
         principal: currentSession.subject,
         scopes: currentSession.scopes,
@@ -1786,8 +1760,6 @@ export const layerWsRpc = (
                 : [AuthOrchestrationReadScope];
           if (requiredScopes.some((scope) => !currentSession.scopes.includes(scope))) return false;
           if (teamHost === undefined) return true;
-          if (operation === "content") return false;
-          if (operation !== "read" && teamHost.profile !== "trusted-operator") return false;
           return yield* sessions
             .isTeamSessionActive(currentSessionId, teamHost.deadlineNanos)
             .pipe(Effect.orElseSucceed(() => false));
@@ -2026,22 +1998,6 @@ export const layerWsRpc = (
         readonly catalogsPerCwd?: ReadonlySet<string>;
         readonly catalogDigests?: boolean;
       }) {
-        if (teamHost !== undefined) {
-          return teamHostServerConfig({
-            environment: yield* serverEnvironment.getDescriptor,
-            auth: yield* serverAuth.getDescriptor(),
-            serverTime: DateTime.formatIso(yield* DateTime.now),
-            profile: teamHost.profile,
-            ...(teamHost.profile === "trusted-operator"
-              ? {
-                  operator: {
-                    settings: yield* serverSettings.getSettings,
-                    providers: yield* providerRegistry.getProviders,
-                  },
-                }
-              : {}),
-          });
-        }
         const keybindingsConfig = yield* keybindings.loadConfigState;
         const currentProviders = yield* providerRegistry.getProviders;
         const commandProviders = options.usageLimitsCommand
@@ -2168,7 +2124,7 @@ export const layerWsRpc = (
           enrichProjectShells(snapshot.projects).pipe(
             Effect.map(({ projects }) => ({
               ...snapshot,
-              projects: teamHost === undefined ? projects : projects.map(teamHostProject),
+              projects,
             })),
           ),
         ),
@@ -2206,7 +2162,7 @@ export const layerWsRpc = (
           projectService,
           projectCloneTracker,
           mutation,
-          currentSession.teamHost ? undefined : "client",
+          "client",
         );
       });
 
@@ -2297,11 +2253,6 @@ export const layerWsRpc = (
           nativeChildWork.getNativeChildWork(input),
         [ORCHESTRATION_V2_WS_METHODS.getTurnItem]: (input) =>
           threadManagement.getTurnItem(input).pipe(
-            Effect.map((response) =>
-              teamHost !== undefined && response.item !== null
-                ? { item: teamHostTurnItem(response.item) }
-                : response,
-            ),
             Effect.mapError(
               (cause) =>
                 new OrchestrationV2GetThreadProjectionError({
@@ -2474,11 +2425,7 @@ export const layerWsRpc = (
                   Effect.map(
                     (snapshot) =>
                       buildBoundedThreadProjection({
-                        projection: projectThreadProjectionForWire(
-                          teamHost === undefined
-                            ? snapshot.projection
-                            : teamHostThreadProjection(snapshot.projection),
-                        ),
+                        projection: projectThreadProjectionForWire(snapshot.projection),
                         snapshotSequence: snapshot.snapshotSequence,
                       }).projection,
                   ),
@@ -2642,15 +2589,13 @@ export const layerWsRpc = (
                 ),
             ),
           ),
-        [ORCHESTRATION_V2_WS_METHODS.subscribeShell]: (input) => {
-          const stream = Stream.unwrap(subscribeOrchestrationV2Shell(input));
-          return teamHost === undefined ? stream : stream.pipe(Stream.map(teamHostShellItem));
-        },
+        [ORCHESTRATION_V2_WS_METHODS.subscribeShell]: (input) =>
+          Stream.unwrap(subscribeOrchestrationV2Shell(input)),
         [ORCHESTRATION_V2_WS_METHODS.subscribeThread]: (input) =>
           Stream.unwrap(
             Effect.annotateCurrentSpan({ "orchestration_v2.thread_id": input.threadId }).pipe(
               Effect.andThen(threadViewers.view(input.threadId)),
-              Effect.andThen(subscribeOrchestrationV2Thread(input, teamHost !== undefined)),
+              Effect.andThen(subscribeOrchestrationV2Thread(input)),
             ),
           ),
         [ORCHESTRATION_V2_WS_METHODS.subscribeThreadTasks]: (input) =>
@@ -3593,7 +3538,8 @@ export const layerWsRpc = (
         [WS_METHODS.workspaceTaskFolder]: (input) =>
           taskFolders.find(input.worktreePath).pipe(Effect.map((taskFolder) => ({ taskFolder }))),
         [WS_METHODS.workspaceAddTaskFolderRepository]: (input) => taskFolders.addRepository(input),
-        [WS_METHODS.attachmentsCreateUploadUrl]: (input) => issueAttachmentUploadUrl(input),
+        [WS_METHODS.attachmentsCreateUploadUrl]: (input) =>
+          issueAttachmentUploadUrl(input, teamSessionId),
         [WS_METHODS.attachmentsDelete]: (input) => deletePendingAttachment(input.attachmentId),
         [WS_METHODS.agentSessionsScan]: () => agentSessionScanner.scan,
         [WS_METHODS.agentSessionsImport]: (input) =>
@@ -3613,10 +3559,14 @@ export const layerWsRpc = (
                 path.isAbsolute(input.resource.path) &&
                 !isNetworkPath(input.resource.path))
             ) {
-              return yield* issueAssetUrl({ resource: input.resource });
+              return yield* issueAssetUrl({
+                ...(teamSessionId && { teamSessionId }),
+                resource: input.resource,
+              });
             }
             if (input.resource._tag === "draft-workspace-file") {
               return yield* issueAssetUrl({
+                ...(teamSessionId && { teamSessionId }),
                 resource: input.resource,
                 workspaceRoot: input.resource.cwd,
               });
@@ -3641,6 +3591,7 @@ export const layerWsRpc = (
               // Clone projects precede their files; clients retry asset URLs after clone completion.
               const clone = yield* projectCloneTracker.get(project.value.projectId);
               return yield* issueAssetUrl({
+                ...(teamSessionId && { teamSessionId }),
                 resource: input.resource,
                 ...(project.value.faviconPath
                   ? { projectFaviconPath: project.value.faviconPath }
@@ -3676,6 +3627,7 @@ export const layerWsRpc = (
               });
             }
             return yield* issueAssetUrl({
+              ...(teamSessionId && { teamSessionId }),
               resource: input.resource,
               workspaceRoot: thread.thread.worktreePath ?? project.value.workspaceRoot,
             });
@@ -3935,7 +3887,6 @@ export const layerWsRpc = (
               const optedIn =
                 input.acceptRemoteComposerStop === true &&
                 currentSession.scopes.includes(AuthOrchestrationOperateScope) &&
-                (teamHost === undefined || teamHost.profile === "trusted-operator") &&
                 remoteComposerStop !== undefined &&
                 composerGate !== undefined &&
                 (yield* composerGate.enabled);
@@ -3946,47 +3897,6 @@ export const layerWsRpc = (
                       Stream.catch(() => Stream.empty),
                     )
                   : Stream.empty;
-              if (teamHost !== undefined) {
-                const config = yield* loadServerConfig({
-                  usageLimitsCommand: false,
-                  workspaceSnapshotsOnDemand: false,
-                  deferNetworkDiscovery: true,
-                });
-                const updates =
-                  teamHost.profile === "trusted-operator"
-                    ? providerRegistry.streamChanges.pipe(
-                        Stream.map((providers) => ({
-                          version: 1 as const,
-                          type: "providerStatuses" as const,
-                          payload: { providers: teamHostProviders(providers) },
-                        })),
-                      )
-                    : Stream.never;
-                const late = lateComposerReady.pipe(
-                  Stream.mapEffect(() =>
-                    loadServerConfig({
-                      usageLimitsCommand: false,
-                      workspaceSnapshotsOnDemand: false,
-                      deferNetworkDiscovery: true,
-                    }),
-                  ),
-                  Stream.map((latest): ServerConfigStreamEvent => ({
-                    version: 1,
-                    type: "snapshot",
-                    config: withRemoteComposerStopCapability(latest),
-                  })),
-                );
-                return Stream.concat(
-                  rpcInitialItems<ServerConfigStreamEvent>([
-                    {
-                      version: 1,
-                      type: "snapshot",
-                      config: composerReady ? withRemoteComposerStopCapability(config) : config,
-                    },
-                  ]),
-                  optedIn && !composerReady ? Stream.merge(updates, late) : updates,
-                );
-              }
               const usageLimitsCommand = input.usageLimitsCommand === true;
               const workspaceSnapshotsOnDemand = input.workspaceSnapshotsOnDemand === true;
               // Only providers that can scan a cwd answer the client's on-demand catalog fetch.
@@ -4190,10 +4100,7 @@ export const layerWsRpc = (
               const liveEvents = Stream.fromQueue(liveBuffer).pipe(
                 Stream.filter((event) => event.sequence > snapshot.sequence),
               );
-              const events = Stream.concat(rpcInitialItems(snapshotEvents), liveEvents);
-              return teamHost === undefined
-                ? events
-                : events.pipe(Stream.map((event) => teamHostLifecycle(event, teamHost.profile)));
+              return Stream.concat(rpcInitialItems(snapshotEvents), liveEvents);
             }),
           ),
         [WS_METHODS.subscribeAuthAccess]: (_input) =>
@@ -4289,20 +4196,6 @@ function trustedGatewayKeyTransport(request: HttpServerRequest.HttpServerRequest
   return loopback || (socket !== undefined && "encrypted" in socket && socket.encrypted === true);
 }
 
-const layerTeamHostRpcSerialization = Layer.succeed(RpcSerialization.RpcSerialization, {
-  ...RpcSerialization.json,
-  makeUnsafe: () => {
-    const parser = RpcSerialization.json.makeUnsafe();
-    return {
-      ...parser,
-      encode: (frame) => {
-        const encoded = parser.encode(frame);
-        return typeof encoded === "string" ? redactTeamHostCapabilityUrls(encoded) : encoded;
-      },
-    };
-  },
-});
-
 export const layer = Layer.unwrap(
   Effect.gen(function* () {
     const serverBrowser = yield* ServerBrowser.ServerBrowser;
@@ -4328,7 +4221,6 @@ export const layer = Layer.unwrap(
     const threadTaskStopOpt = yield* Effect.serviceOption(ThreadTaskStopService);
     const remoteComposerStopOpt = yield* Effect.serviceOption(RemoteComposerStopService);
     const composerGateOpt = yield* Effect.serviceOption(ServerEnvironment.PeerComposerStopGate);
-    const tasksPolicyOpt = yield* Effect.serviceOption(ThreadTasksPolicyService);
     const sql = yield* SqlClient.SqlClient;
     const library = yield* LibraryManagement.LibraryManagement;
     const rpcSocketsBySession = new Map<AuthSessionId, number>();
@@ -4368,7 +4260,6 @@ export const layer = Layer.unwrap(
           teamHost === undefined
             ? undefined
             : {
-                profile: teamHost.profile,
                 isActive: sessions
                   .isTeamSessionActive(session.sessionId, teamHost.deadlineNanos)
                   .pipe(Effect.orElseSucceed(() => false)),
@@ -4435,7 +4326,6 @@ export const layer = Layer.unwrap(
                           .pipe(Effect.ignore);
                   },
                   teamAdmission,
-                  Option.getOrUndefined(tasksPolicyOpt),
                 ),
                 rpcInstrumentationLayer,
               ),
@@ -4449,9 +4339,7 @@ export const layer = Layer.unwrap(
               ...readSettingsClient(url.value),
               trustedGatewayKeyTransport: trustedGatewayKeyTransport(request, url.value),
             }).pipe(
-              Layer.provideMerge(
-                teamHost === undefined ? RpcSerialization.layerJson : layerTeamHostRpcSerialization,
-              ),
+              Layer.provideMerge(RpcSerialization.layerJson),
               Layer.provide(
                 Layer.mergeAll(
                   Layer.succeed(ThreadToolsService.ThreadToolsService, threadTools),

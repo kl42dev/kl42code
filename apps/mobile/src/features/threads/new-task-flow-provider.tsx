@@ -123,6 +123,8 @@ import {
   type WorktreeRepositorySelection,
 } from "@t3tools/client-runtime/state/thread-repositories";
 import { useConnectionsReady, useWorkspaceEnvironments } from "../../state/workspace";
+import { inTeamScope } from "@t3tools/client-runtime/state/team-scope";
+import { useTeamScope } from "../../state/team-scope";
 
 type WorkspaceMode = "local" | "worktree";
 
@@ -257,6 +259,7 @@ export function NewTaskFlowProvider(
   }>,
 ) {
   const projects = useProjects();
+  const teamScope = useTeamScope();
   const messages = useMessages();
   const threads = useThreadShells();
   const { savedConnectionsById } = useSavedRemoteConnections();
@@ -265,7 +268,7 @@ export function NewTaskFlowProvider(
   const projectScopes = sortHomeProjectScopes({
     scopes: buildHomeProjectScopes(
       {
-        projects,
+        projects: inTeamScope(teamScope, projects),
         environmentId: null,
         projectGroupingMode: groupingSettings.sidebarProjectGroupingMode,
       },
@@ -353,7 +356,7 @@ export function NewTaskFlowProvider(
     (selectedEnvironmentIdOverride !== null &&
     projects.some((project) => project.environmentId === selectedEnvironmentIdOverride)
       ? selectedEnvironmentIdOverride
-      : (projects[0]?.environmentId ?? null));
+      : (inTeamScope(teamScope, projects)[0]?.environmentId ?? null));
   const projectsForEnvironment = pipe(
     projects,
     Arr.filter((project) => project.environmentId === selectedEnvironmentId),
@@ -928,8 +931,12 @@ export function NewTaskFlowProvider(
     };
   };
 
+  // The draft's own machine stays listed when its thread lies outside the scope.
+  const offersEnvironment = (environmentId: EnvironmentId) =>
+    environmentId === selectedProject?.environmentId || teamScope.includes(environmentId);
   const scratchEnvironments = connectedEnvironments.filter(
     (environment) =>
+      offersEnvironment(environment.environmentId) &&
       availableScratchWorkspaceRoot(
         environment.connectionState,
         serverConfigs.get(environment.environmentId),
@@ -970,7 +977,7 @@ export function NewTaskFlowProvider(
       );
     };
     for (const project of projects) {
-      if (!hostsSelectedRepository(project)) {
+      if (!offersEnvironment(project.environmentId) || !hostsSelectedRepository(project)) {
         continue;
       }
       if (seen.has(project.environmentId)) {

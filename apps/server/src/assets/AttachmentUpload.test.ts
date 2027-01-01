@@ -7,7 +7,7 @@ import * as NodePath from "node:path";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { describe, expect, it } from "@effect/vitest";
-import { ChatAttachmentId } from "@t3tools/contracts";
+import { AuthSessionId, ChatAttachmentId } from "@t3tools/contracts";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
@@ -141,8 +141,10 @@ describe("AttachmentUpload", () => {
   );
   it.effect("rejects tampered and malformed upload tokens", () =>
     Effect.gen(function* () {
-      const issued = yield* issueAttachmentUploadUrl(uploadInput);
+      const member = AuthSessionId.make("member");
+      const issued = yield* issueAttachmentUploadUrl(uploadInput, member);
       const token = issued.relativeUrl.slice(`${ATTACHMENT_UPLOAD_ROUTE_PREFIX}/`.length);
+      expect((yield* validateAttachmentUploadToken(token))?.teamSessionId).toBe(member);
       const [payload, signature] = token.split(".");
 
       expect(yield* validateAttachmentUploadToken(`${payload}x.${signature}`)).toBeNull();

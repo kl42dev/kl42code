@@ -231,6 +231,10 @@ export interface EnvironmentConnectionSummary {
   /** `connectionError` as marked text; display sites resolve it with `resolveMarkedText`. */
   readonly i18nConnectionError?: MarkedText;
   readonly connectionErrorTraceId: string | null;
+  /** Reconnecting only because the host has not approved this device yet. */
+  readonly connectionAwaitingApproval?: true;
+  /** Reconnecting only because Connect does not answer. */
+  readonly connectionWaitingForConnect?: true;
 }
 
 export function projectEnvironmentConnectionSummary(
@@ -249,6 +253,12 @@ export function projectEnvironmentConnectionSummary(
       ? {}
       : { i18nConnectionError: environment.connection.i18nError }),
     connectionErrorTraceId: environment.connection.traceId,
+    ...(environment.connection.awaitingApproval
+      ? { connectionAwaitingApproval: true as const }
+      : {}),
+    ...(environment.connection.waitingForConnect
+      ? { connectionWaitingForConnect: true as const }
+      : {}),
   };
 }
 
@@ -300,7 +310,9 @@ export function createEnvironmentSummaryAtoms(input: {
         previous.isEnabled === next.isEnabled &&
         previous.connectionState === next.connectionState &&
         previous.connectionError === next.connectionError &&
-        previous.connectionErrorTraceId === next.connectionErrorTraceId
+        previous.connectionErrorTraceId === next.connectionErrorTraceId &&
+        previous.connectionAwaitingApproval === next.connectionAwaitingApproval &&
+        previous.connectionWaitingForConnect === next.connectionWaitingForConnect
       )
         return previous;
       return next;

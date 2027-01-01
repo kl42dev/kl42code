@@ -25,11 +25,6 @@ import {
   AuthRelayWriteScope,
   AuthTerminalOperateScope,
   ORCHESTRATION_V2_WS_METHODS,
-  DEFAULT_THREAD_TASKS_POLICY,
-  type ApplyThreadTaskActionInputV1,
-  type ThreadTasksPolicy,
-  resolveThreadTaskPermission,
-  threadTaskPermissionClass,
   ThreadTasksError,
   type OrchestrationV2Command,
   type OrchestrationV2ThreadLaunchInput,
@@ -40,7 +35,6 @@ import {
   WS_METHODS,
   WsRpcGroup,
 } from "@t3tools/contracts";
-import type { TeamHostProfile } from "@t3tools/contracts/teamHostAccess";
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 import * as Layer from "effect/Layer";
@@ -387,105 +381,6 @@ const requiredScopesForRpcCall = (
     : scopes;
 };
 
-const viewerMethods = new Set<string>([
-  WS_METHODS.serverProbe,
-  WS_METHODS.serverGetConfig,
-  WS_METHODS.subscribeServerConfig,
-  WS_METHODS.subscribeServerLifecycle,
-  ORCHESTRATION_V2_WS_METHODS.subscribeShell,
-  ORCHESTRATION_V2_WS_METHODS.subscribeThread,
-  ORCHESTRATION_V2_WS_METHODS.subscribeThreadTasks,
-  ORCHESTRATION_V2_WS_METHODS.getThreadTaskStop,
-  ORCHESTRATION_V2_WS_METHODS.getArchivedShellSnapshot,
-  ORCHESTRATION_V2_WS_METHODS.getThreadFamily,
-  ORCHESTRATION_V2_WS_METHODS.getThreadTitles,
-  ORCHESTRATION_V2_WS_METHODS.getThreadLinkMetadata,
-  ORCHESTRATION_V2_WS_METHODS.getWorktreeThreadIds,
-  ORCHESTRATION_V2_WS_METHODS.getOlderSettledThreads,
-  ORCHESTRATION_V2_WS_METHODS.getThreadProjection,
-  ORCHESTRATION_V2_WS_METHODS.readThreadTools,
-  ORCHESTRATION_V2_WS_METHODS.contextRescuePreflight,
-  ORCHESTRATION_V2_WS_METHODS.contextRescueStatus,
-  ORCHESTRATION_V2_WS_METHODS.getTurnItem,
-  ORCHESTRATION_V2_WS_METHODS.getTurnDiff,
-  ORCHESTRATION_V2_WS_METHODS.getFullThreadDiff,
-  ORCHESTRATION_V2_WS_METHODS.searchThread,
-  ORCHESTRATION_V2_WS_METHODS.searchThreadStream,
-  ORCHESTRATION_V2_WS_METHODS.searchThreads,
-]);
-
-const trustedOperatorMethods = new Set<string>([
-  ORCHESTRATION_V2_WS_METHODS.dispatchGuardedRemoteComposerStop,
-  ORCHESTRATION_V2_WS_METHODS.subscribeRemoteComposerStop,
-  ORCHESTRATION_V2_WS_METHODS.contextRescueStart,
-  ORCHESTRATION_V2_WS_METHODS.contextRescueDiscard,
-  ORCHESTRATION_V2_WS_METHODS.launchThread,
-  ORCHESTRATION_V2_WS_METHODS.forceStopThread,
-  ORCHESTRATION_V2_WS_METHODS.stopWorkflow,
-  ORCHESTRATION_V2_WS_METHODS.getNativeChildWork,
-  ORCHESTRATION_V2_WS_METHODS.steerNativeChild,
-  ORCHESTRATION_V2_WS_METHODS.subscribeCommandOutput,
-  ORCHESTRATION_V2_WS_METHODS.subscribePromptSuggestion,
-  WS_METHODS.projectsEnsureScratch,
-]);
-
-const trustedOperatorCommands = new Set<OrchestrationV2Command["type"]>([
-  "thread.create",
-  "thread.stop",
-  "thread.visit",
-  "thread.metadata.update",
-  "thread.runtime-mode.set",
-  "thread.interaction-mode.set",
-  "thread.model-selection.set",
-  "thread.context-policy.set",
-  "thread.context-rescue-order.set",
-  "provider.switch",
-  "provider-session.detach",
-  "message.dispatch",
-  "prepared-run.retry",
-  "prepared-run.release",
-  "subagent.stop",
-  "run.interrupt",
-  "queued-message.promote-to-steer",
-  "queue.resume",
-  "queued-run.start",
-  "queued-run.reorder",
-  "queued-run.cancel",
-  "queued-run.edit",
-  "runtime-request.respond",
-  "thread.user-input.dismiss",
-]);
-
-function teamHostAllowsRpc(
-  profile: TeamHostProfile,
-  method: string,
-  payload: unknown,
-  tasksPolicy: ThreadTasksPolicy = DEFAULT_THREAD_TASKS_POLICY,
-) {
-  if (method === ORCHESTRATION_V2_WS_METHODS.applyThreadTaskAction) {
-    const { selection } = payload as ApplyThreadTaskActionInputV1;
-    return (
-      resolveThreadTaskPermission(profile, threadTaskPermissionClass(selection), tasksPolicy) !==
-      null
-    );
-  }
-  if (viewerMethods.has(method)) return true;
-  if (profile !== "trusted-operator") return false;
-  if (method === ORCHESTRATION_V2_WS_METHODS.dispatchCommand) {
-    // Dispatch also accepts commands that change guest access and server state.
-    const command = payload as OrchestrationV2Command;
-    return (
-      trustedOperatorCommands.has(command.type) &&
-      (command.type !== "message.dispatch" ||
-        (command.guestMessageId === undefined &&
-          command.scheduledTaskId === undefined &&
-          command.linkedSender === undefined &&
-          command.delegatedCompletion === undefined))
-    );
-  }
-  return trustedOperatorMethods.has(method);
-}
-
 /**
  * `onAuthorized` runs once after an authorized request succeeds; for a stream
  * RPC, that is when the stream completes. Every RPC passes through here, so it
@@ -494,24 +389,12 @@ function teamHostAllowsRpc(
 export const layer = (
   scopes: ReadonlyArray<AuthEnvironmentScope>,
   onAuthorized?: (method: string, payload: unknown) => Effect.Effect<void>,
-  teamHost?: { readonly profile: TeamHostProfile; readonly isActive: Effect.Effect<boolean> },
-  tasksPolicy: ThreadTasksPolicy = DEFAULT_THREAD_TASKS_POLICY,
+  teamHost?: { readonly isActive: Effect.Effect<boolean> },
 ) =>
   Layer.succeed(RpcScopeAuthorization)((effect, { rpc, payload }) => {
     const requiredScopes = requiredScopesForRpcCall(rpc._tag, payload);
     const requiredScope = requiredScopes.find((scope) => !scopes.includes(scope));
     if (requiredScope !== undefined) return Effect.fail(rpcAuthorizationError(requiredScope));
-    if (
-      teamHost !== undefined &&
-      !teamHostAllowsRpc(teamHost.profile, rpc._tag, payload, tasksPolicy)
-    ) {
-      return Effect.fail(
-        new EnvironmentAuthorizationError({
-          message: "This RPC is outside the team host profile.",
-          ...authScopeRequiredResponse(requiredScopeForRpcMethod(rpc._tag)),
-        }),
-      );
-    }
     const authorized =
       onAuthorized === undefined
         ? effect

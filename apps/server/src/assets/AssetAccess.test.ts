@@ -4,6 +4,7 @@ import * as NodeServices from "@effect/platform-node/NodeServices";
 import * as NodeHttpPlatform from "@effect/platform-node/NodeHttpPlatform";
 import * as NodeFSP from "node:fs/promises";
 import {
+  AuthSessionId,
   AssetAccessError,
   AssetCreateUrlInput,
   AssetPreviewTypeValidationError,
@@ -226,19 +227,28 @@ describe("AssetAccess", () => {
       const imagePath = `${environmentThemesDir}/frieren.png`;
       yield* fs.writeFile(imagePath, screenshotPng);
       const result = yield* issueAssetUrl({
+        teamSessionId: AuthSessionId.make("member"),
         resource: { _tag: "environment-theme-background", themeId: "frieren" },
       });
       const suffix = result.relativeUrl.slice(`${ASSET_ROUTE_PREFIX}/`.length);
       const separator = suffix.indexOf("/");
       const token = suffix.slice(0, separator);
-      const asset = yield* resolveAsset(token, suffix.slice(separator + 1));
+      const sessions = {
+        isTeamSessionActive: (id: AuthSessionId) => Effect.succeed(id === "member"),
+      };
+      expect(
+        yield* resolveAsset(token, suffix.slice(separator + 1), {
+          isTeamSessionActive: () => Effect.succeed(false),
+        }),
+      ).toBeNull();
+      const asset = yield* resolveAsset(token, suffix.slice(separator + 1), sessions);
       expect(asset).toMatchObject({ kind: "file", path: yield* fs.realPath(imagePath) });
       if (asset?.kind !== "file") return;
       const response = yield* assetFileResponse(asset);
       expect(response.headers["content-type"]).toBe("image/png");
 
       yield* fs.remove(imagePath);
-      expect(yield* resolveAsset(token, suffix.slice(separator + 1))).toBeNull();
+      expect(yield* resolveAsset(token, suffix.slice(separator + 1), sessions)).toBeNull();
     }).pipe(Effect.scoped, Effect.provide(layerTest)),
   );
 

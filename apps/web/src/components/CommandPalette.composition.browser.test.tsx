@@ -151,6 +151,10 @@ vi.mock("../state/environments", async (original) => ({
   usePrimaryEnvironmentId: () => "local",
   useEnvironmentProviders: () => new Map(),
 }));
+vi.mock("../state/teamScope", () => ({
+  useTeamScope: () => ({ team: null, includes: () => true, settled: true }),
+  readTeamScope: () => ({ team: null, includes: () => true, settled: true }),
+}));
 vi.mock("../state/entities", async (original) => ({
   ...(await original<typeof import("../state/entities")>()),
   useProjects: () => (scopes.startCodeThread ? [repo] : []),

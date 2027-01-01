@@ -15,7 +15,6 @@ import {
   type ThreadTaskStopSummaryV1,
 } from "@t3tools/contracts";
 import * as DateTime from "effect/DateTime";
-import { redactTeamHostCapabilityUrls } from "../cloud/TeamHostView.ts";
 import type { ThreadTasksSnapshot } from "./ThreadTasksService.ts";
 
 const utf8Encoder = new TextEncoder();
@@ -44,12 +43,10 @@ function boundUtf8String(raw: string, maxBytes: number): string {
 
 export function sanitizeTasksTitle(
   raw: string | null | undefined,
-  options?: { readonly maxBytes?: number; readonly redactTeamHost?: boolean },
+  options?: { readonly maxBytes?: number },
 ): string | undefined {
   if (raw === null || raw === undefined) return undefined;
-  const cleaned = (options?.redactTeamHost === true ? redactTeamHostCapabilityUrls(raw) : raw)
-    .replace(/\s+/gu, " ")
-    .trim();
+  const cleaned = raw.replace(/\s+/gu, " ").trim();
   if (cleaned.length === 0) return undefined;
   return boundUtf8String(cleaned, options?.maxBytes ?? 128);
 }

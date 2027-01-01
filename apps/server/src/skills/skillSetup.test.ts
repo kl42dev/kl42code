@@ -214,19 +214,13 @@ describe("skillSetup", () => {
         projectId: PRIMARY_PROJECT_ID,
       } as const;
 
-      for (const [authority, expectedReason] of [
-        ["viewer", "team-host"],
-        ["trusted-operator", "team-host"],
-        ["peer-link", "route-forbidden"],
-      ] as const) {
-        const refused = yield* fixture.setup.previewSetup({
-          session: { sessionId: PRIMARY_SESSION_ID, scopes: FULL_SCOPES, authority },
-          environmentId: TEST_ENVIRONMENT_ID,
-          destination: registeredDestination,
-          includeClaudeAlias: false,
-        });
-        assert.deepStrictEqual(refused, { status: "refused", reason: expectedReason });
-      }
+      const refused = yield* fixture.setup.previewSetup({
+        session: { sessionId: PRIMARY_SESSION_ID, scopes: FULL_SCOPES, authority: "peer-link" },
+        environmentId: TEST_ENVIRONMENT_ID,
+        destination: registeredDestination,
+        includeClaudeAlias: false,
+      });
+      assert.deepStrictEqual(refused, { status: "refused", reason: "route-forbidden" });
 
       const readOnlySession = ordinarySession(PRIMARY_SESSION_ID, READ_ONLY_SCOPES);
       const readOnlyPreview = yield* fixture.setup.previewSetup({

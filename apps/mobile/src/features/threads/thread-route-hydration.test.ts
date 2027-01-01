@@ -159,9 +159,14 @@ describe("unavailableThreadReplacement", () => {
   const scratch = { environmentId: "env-b", id: "scratch", scratch: true };
   const code = { environmentId: "env-b", id: "code", scratch: false };
   const elsewhere = { environmentId: "env-a", id: "other", scratch: false };
-  const replace = (mode: "chat" | "code", projects: ReadonlyArray<typeof scratch>) =>
+  const replace = (
+    mode: "chat" | "code",
+    projects: ReadonlyArray<typeof scratch>,
+    teamScope = { settled: true, includes: () => true },
+  ) =>
     unavailableThreadReplacement({
       mode,
+      teamScope,
       environmentId: "env-b",
       projects,
       isScratch: (project) => project.scratch,
@@ -174,5 +179,12 @@ describe("unavailableThreadReplacement", () => {
   it("opens a Code task in a real project of that environment, never in scratch", () => {
     expect(replace("code", [elsewhere, scratch, code])).toEqual({ kind: "draft", project: code });
     expect(replace("code", [elsewhere, scratch])).toEqual({ kind: "draft", project: undefined });
+  });
+
+  it.each([
+    ["another list is chosen", { settled: true, includes: () => false }],
+    ["the chosen list is not known yet", { settled: false, includes: () => true }],
+  ])("asks for the project while %s", (_name, teamScope) => {
+    expect(replace("code", [code], teamScope)).toEqual({ kind: "draft", project: undefined });
   });
 });

@@ -1,6 +1,7 @@
 import {
   AuthAccessWriteScope,
   AuthOrchestrationReadScope,
+  AuthTeamHostClientScopes,
   AuthRelayWriteScope,
   EnvironmentAuthInvalidError,
   EnvironmentHttpApi,
@@ -111,9 +112,11 @@ export const layerAdminAuth = Layer.effect(
         const required =
           group.identifier === "personalHost" && endpoint.identifier === "enroll"
             ? PERSONAL_HOST_ENROLL_SCOPES
-            : PROFILE_ENDPOINTS.has(endpoint.identifier)
-              ? [AuthAccessWriteScope, AuthRelayWriteScope, AuthOrchestrationReadScope]
-              : [AuthAccessWriteScope, AuthRelayWriteScope];
+            : endpoint.identifier === "confirm"
+              ? [AuthAccessWriteScope, AuthRelayWriteScope, ...AuthTeamHostClientScopes]
+              : PROFILE_ENDPOINTS.has(endpoint.identifier)
+                ? [AuthAccessWriteScope, AuthRelayWriteScope, AuthOrchestrationReadScope]
+                : [AuthAccessWriteScope, AuthRelayWriteScope];
         const missing = required.find((scope) => !scopes.has(scope));
         if (missing !== undefined) {
           return yield* failEnvironmentScopeRequired(missing);
@@ -156,6 +159,13 @@ const group = HttpApiBuilder.group(
           const { scopes } = yield* EnvironmentAuthenticatedPrincipal;
           yield* noStore;
           return yield* finish(teamHost.enroll(payload, scopes));
+        }),
+      )
+      .handle("confirm", ({ payload }) =>
+        Effect.gen(function* () {
+          const { scopes } = yield* EnvironmentAuthenticatedPrincipal;
+          yield* noStore;
+          return yield* finish(teamHost.confirm(payload, scopes));
         }),
       )
       .handle("unenroll", ({ payload }) =>

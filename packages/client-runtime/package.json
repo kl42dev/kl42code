@@ -227,9 +227,9 @@
       "types": "./src/relay/personalHostSettings.ts",
       "default": "./src/relay/personalHostSettings.ts"
     },
-    "./relay/team-host-admin": {
-      "types": "./src/relay/teamHostAdmin.ts",
-      "default": "./src/relay/teamHostAdmin.ts"
+    "./relay/team-host-sharing": {
+      "types": "./src/relay/teamHostSharing.ts",
+      "default": "./src/relay/teamHostSharing.ts"
     },
     "./state/auth": {
       "types": "./src/state/auth.ts",
@@ -386,6 +386,10 @@
     "./state/sidebar-groups": {
       "types": "./src/state/sidebarGroups.ts",
       "default": "./src/state/sidebarGroups.ts"
+    },
+    "./state/team-scope": {
+      "types": "./src/state/teamScope.ts",
+      "default": "./src/state/teamScope.ts"
     },
     "./state/chat-mode": {
       "types": "./src/state/chatMode.ts",

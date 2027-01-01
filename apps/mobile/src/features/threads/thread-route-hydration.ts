@@ -61,13 +61,18 @@ export function threadRouteOpensDraft(input: {
 
 /**
  * A chat that went away leaves the user in the Chat list. A Code thread's route becomes a new task
- * in a real project of its environment, never in the hidden scratch project.
+ * in a real project of its environment, never in the hidden scratch project. It asks for the project
+ * when the thread list does not cover that environment.
  */
 export function unavailableThreadReplacement<
   Project extends { readonly environmentId: string },
 >(input: {
   readonly mode: SidebarMode;
   readonly environmentId: string;
+  readonly teamScope: {
+    readonly settled: boolean;
+    readonly includes: (environmentId: Project["environmentId"]) => boolean;
+  };
   readonly projects: ReadonlyArray<Project>;
   readonly isScratch: (project: Project) => boolean;
 }): { readonly kind: "home" } | { readonly kind: "draft"; readonly project: Project | undefined } {
@@ -75,7 +80,11 @@ export function unavailableThreadReplacement<
   return {
     kind: "draft",
     project: input.projects.find(
-      (project) => project.environmentId === input.environmentId && !input.isScratch(project),
+      (project) =>
+        project.environmentId === input.environmentId &&
+        input.teamScope.settled &&
+        input.teamScope.includes(project.environmentId) &&
+        !input.isScratch(project),
     ),
   };
 }
