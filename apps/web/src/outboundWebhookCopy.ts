@@ -16,6 +16,7 @@ export const webhookEventLabels: Readonly<Record<SpineEventType, string>> = {
   "run.completed": msg("Turn completed"),
   "run.failed": msg("Turn failed"),
   "run.stopped": msg("Turn stopped"),
+  "thread.wakes_paused": msg("Automatic turns were paused"),
 };
 
 /** Also names events from a newer server and `webhook.test`, by their wire name. */

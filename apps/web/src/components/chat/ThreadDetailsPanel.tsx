@@ -27,6 +27,7 @@ import { ThreadDetailsProjectRow } from "./ThreadDetailsProjectRow";
 import { OpenInPicker } from "./OpenInPicker";
 import { ThreadDetailsSection } from "./ThreadDetailsSection";
 import { ThreadAutomationsPanel } from "./ThreadAutomationsPanel";
+import { ThreadPingsPanel } from "./ThreadPingsPanel";
 import { ThreadWebhooksSection } from "./ThreadWebhooksSection";
 import { ThreadRelationshipsPanel } from "./ThreadRelationshipsControl";
 import { ThreadRepositorySections } from "./ThreadRepositorySections";
@@ -340,6 +341,7 @@ export function ThreadDetailsPanel(props: ThreadDetailsPanelProps) {
 
               {density === "full" && !props.draftId && visible.automations && !isTeamShare ? (
                 <>
+                  <ThreadPingsPanel environmentId={props.environmentId} threadId={props.threadId} />
                   <ThreadAutomationsPanel
                     environmentId={props.environmentId}
                     threadId={props.threadId}

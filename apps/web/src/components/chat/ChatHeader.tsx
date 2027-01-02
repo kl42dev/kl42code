@@ -22,6 +22,7 @@ import {
 } from "react";
 import { isTrailingDoubleClick } from "../Sidebar.logic";
 import { Badge } from "../ui/badge";
+import { ThreadPingCountBadge } from "./ThreadPingsPanel";
 import { Button } from "../ui/button";
 import { MiddleTruncate } from "../ui/middle-truncate";
 import { Tooltip, TooltipPopup, TooltipTrigger } from "../ui/tooltip";
@@ -413,6 +414,12 @@ export const ChatHeader = memo(function ChatHeader({
                 </T>
               </TooltipPopup>
             </Tooltip>
+          ) : null}
+          {isServerThread ? (
+            <ThreadPingCountBadge
+              environmentId={activeThreadEnvironmentId}
+              threadId={activeThreadId}
+            />
           ) : null}
         </WorkspaceBreadcrumbItem>
       </WorkspaceBreadcrumb>
