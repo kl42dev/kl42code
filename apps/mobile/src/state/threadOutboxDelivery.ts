@@ -14,6 +14,7 @@ import {
   reportAtomCommandResult,
 } from "@t3tools/client-runtime/state/runtime";
 import { threadFamilyRead, type ThreadFamilyRead } from "@t3tools/client-runtime/state/threads";
+import { draftLaunchIssues } from "@t3tools/client-runtime/issue-presentation";
 import { deriveThreadTitleSeed } from "@t3tools/client-runtime/operations";
 import { managedRuntimeModeDenial } from "@t3tools/client-runtime/contract-labels";
 import {
@@ -574,6 +575,7 @@ export const restoreRejectedQueuedMessage = Effect.fn("ThreadOutbox.restoreRejec
                   ? { repositories: queuedMessage.creation.repositories }
                   : {}),
               },
+              ...(queuedMessage.creation.issue ? { issue: queuedMessage.creation.issue } : {}),
             }
           : {}),
       });
@@ -1240,6 +1242,8 @@ export function createThreadOutboxDelivery(): {
           ? {}
           : { worktreeRepositories: workspace.repositories }),
         worktreeBranchName: buildTemporaryWorktreeBranchName(randomHex),
+        // The queue keeps the issue as it was; the text can still be edited until here.
+        ...draftLaunchIssues(creation.issue, queuedMessage.text),
       }),
     });
     if (AsyncResult.isFailure(deliveryResult) && !hasAccess()) return;

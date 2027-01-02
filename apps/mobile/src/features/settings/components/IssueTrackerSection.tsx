@@ -6,14 +6,19 @@ import {
   issueTrackerBindings,
   issueTrackerScopeOptions,
   issueTrackerSummary,
+  mainIssueTrackerChoice,
+  usableIssueTrackers,
 } from "@t3tools/client-runtime/state/issue-trackers";
 import { squashAtomCommandFailure } from "@t3tools/client-runtime/state/runtime";
-import type {
-  EnvironmentId,
-  IssueTrackerConnection,
-  IssueTrackerConnectionList,
-  ProjectId,
+import type { EnvironmentProject } from "@t3tools/client-runtime/state/shell";
+import {
+  AuthSettingsWriteScope,
+  type EnvironmentId,
+  type IssueTrackerConnection,
+  type IssueTrackerConnectionList,
+  type ProjectId,
 } from "@t3tools/contracts";
+import { useAtomValue } from "@effect/atom-react";
 import { AsyncResult } from "effect/reactivity";
 import { useNavigation } from "@react-navigation/native";
 import { useGT, useMessages } from "gt-react-native";
@@ -32,8 +37,15 @@ import { SecretTextInput } from "../../../components/ui/SecretTextInput";
 import { useProjects } from "../../../state/entities";
 import { issueTrackerEnvironment } from "../../../state/issueTrackers";
 import { useEnvironmentQuery } from "../../../state/query";
+import { useEnvironmentsWithScope } from "../../../state/session";
 import { useAtomCommand } from "../../../state/use-atom-command";
 import type { SettingsTarget } from "../settings-environment-filter";
+import {
+  managedSettingReason,
+  planMobileScopedSettingsPatch,
+  resolveMobileSettingsTargets,
+} from "../settings-scoped-server";
+import { useSettingsWriter } from "../useSettingsWriter";
 import { SettingsProviderRow } from "./SettingsProviderRow";
 import { SettingsRow } from "./SettingsRow";
 import { SettingsSection } from "./SettingsSection";
@@ -243,7 +255,130 @@ export function IssueTrackerCredentialForm(props: {
   );
 }
 
-/** One row per project of the environment: which of the tracker's scopes it reads, if any. */
+/**
+ * One project's trackers: which one is its main one, and the standalone scopes each checkout
+ * reads. Absent while no standalone tracker is connected, as there is nothing to choose.
+ */
+export function ProjectIssueTrackerSection(props: {
+  readonly members: ReadonlyArray<EnvironmentProject>;
+  readonly environments: ReadonlyArray<SettingsTarget>;
+}) {
+  const gt = useGT();
+  const { members } = props;
+  const lists = useAtomValue(
+    issueTrackerEnvironment.connectionLists(members.map((member) => member.environmentId)),
+  );
+  const targets = resolveMobileSettingsTargets(props.environments, members);
+  const writable = useEnvironmentsWithScope(members, AuthSettingsWriteScope);
+  const writeSettings = useSettingsWriter();
+  const [saving, setSaving] = useState(false);
+  const choice = mainIssueTrackerChoice(
+    members,
+    new Map(props.environments.map((target) => [target.environmentId, target.serverConfig])),
+    lists,
+    useMessages(),
+  );
+  const rows = members.flatMap((member) =>
+    usableIssueTrackers(lists.get(member.environmentId)).map((tracker) => ({ member, tracker })),
+  );
+  if (choice === null && rows.length === 0) return null;
+
+  const options = choice?.options ?? null;
+  const value = targets[0]?.settings.defaultIssueTracker ?? null;
+  const mixed = targets.some((target) => target.settings.defaultIssueTracker !== value);
+  const label =
+    options?.find((option) => option.value === value)?.label ?? (value && choice?.unavailable);
+  const managed = managedSettingReason(targets, ["defaultIssueTracker"]);
+  const locked =
+    saving ||
+    managed !== undefined ||
+    targets.length === 0 ||
+    options === null ||
+    !targets.every((target) => writable.has(target.environment.environmentId));
+  const choose = async (next: string) => {
+    if (locked) return;
+    setSaving(true);
+    const defaultIssueTracker = options.find((option) => option.value === next)?.value ?? null;
+    await writeSettings(
+      targets,
+      planMobileScopedSettingsPatch(targets, true, { defaultIssueTracker }),
+    );
+    setSaving(false);
+  };
+  return (
+    <SettingsSection title={gt("Issue trackers")} footer={managed ?? choice?.description}>
+      {choice ? (
+        <Menu
+          title={gt("Main issue tracker")}
+          actions={[{ value: null, label: gt("Not set") }, ...(options ?? [])].map((option) => ({
+            id: option.value ?? UNBOUND,
+            title: option.label,
+            state: !mixed && option.value === value ? "on" : "off",
+            attributes: { disabled: locked },
+          }))}
+          onPressAction={({ nativeEvent }) => void choose(nativeEvent.event)}
+        >
+          <SettingsRow
+            icon="git.issue"
+            label={gt("Main issue tracker")}
+            valuePosition="trailing"
+            value={mixed ? gt("Mixed") : options === null ? undefined : (label ?? gt("Not set"))}
+            disabled={locked}
+          />
+        </Menu>
+      ) : null}
+      {rows.map(({ member, tracker }) => (
+        <CheckoutTrackerRow
+          key={`${member.environmentId}-${member.id}-${tracker.tracker}-${tracker.accountId ?? ""}`}
+          member={member}
+          tracker={tracker}
+          environmentLabel={
+            members.length > 1
+              ? props.environments.find(
+                  (environment) => environment.environmentId === member.environmentId,
+                )?.label
+              : undefined
+          }
+        />
+      ))}
+    </SettingsSection>
+  );
+}
+
+function CheckoutTrackerRow(props: {
+  readonly member: EnvironmentProject;
+  readonly tracker: IssueTrackerConnection;
+  readonly environmentLabel: string | undefined;
+}) {
+  const { environmentId, id } = props.member;
+  const { tracker } = props;
+  const query = useEnvironmentQuery(
+    issueTrackerEnvironment.connections({ environmentId, input: {} }),
+  );
+  const canEdit = useAtomValue(issueTrackerEnvironment.bindProject.permissionAtom(environmentId));
+  return (
+    <IssueTrackerProjectRows
+      environmentId={environmentId}
+      tracker={tracker}
+      bindings={issueTrackerBindings(query.data)}
+      connections={[...(query.data?.trackers ?? []), ...(query.data?.accounts ?? [])]}
+      refreshing={query.isPending}
+      refreshFailed={query.error !== null}
+      disabled={!canEdit}
+      checkout={{
+        projectId: id,
+        label: [tracker.displayName, tracker.workspace, props.environmentLabel]
+          .filter(Boolean)
+          .join(" · "),
+      }}
+    />
+  );
+}
+
+/**
+ * One row per project of the environment: which of the tracker's scopes it reads, if any.
+ * `checkout` narrows it to one project's row, named after the tracker.
+ */
 export function IssueTrackerProjectRows(props: {
   readonly environmentId: EnvironmentId;
   readonly tracker: IssueTrackerConnection;
@@ -252,13 +387,18 @@ export function IssueTrackerProjectRows(props: {
   readonly refreshing: boolean;
   readonly refreshFailed: boolean;
   readonly disabled: boolean;
+  readonly checkout?: { readonly projectId: ProjectId; readonly label: string };
 }) {
   const gt = useGT();
-  const { environmentId, tracker } = props;
+  const { environmentId, tracker, checkout } = props;
   const bind = useAtomCommand(issueTrackerEnvironment.bindProject, {
     label: `bind project to ${tracker.displayName}`,
   });
-  const projects = useProjects().filter((project) => project.environmentId === environmentId);
+  const projects = useProjects().filter(
+    (project) =>
+      project.environmentId === environmentId &&
+      (checkout === undefined || project.id === checkout.projectId),
+  );
   const [picks, setPicks] = useState<Partial<Record<ProjectId, ReadonlyArray<string>>>>({});
   const [saving, setSaving] = useState(false);
   const held = Object.values(picks).some((scopes) => scopes !== undefined);
@@ -322,8 +462,8 @@ export function IssueTrackerProjectRows(props: {
         onPressAction={({ nativeEvent }) => void change(project.id, toggle(nativeEvent.event))}
       >
         <SettingsRow
-          icon="folder"
-          label={project.title}
+          icon={checkout === undefined ? "folder" : "person.2"}
+          label={checkout?.label ?? project.title}
           valuePosition="trailing"
           value={
             value.length === 0

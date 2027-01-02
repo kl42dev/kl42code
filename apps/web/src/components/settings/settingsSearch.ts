@@ -1422,6 +1422,12 @@ export const SETTINGS_SEARCH_ITEMS = [
     searchTerms: [msg("tracked folders multi repo workspace code-workspace rescan add folder")],
   },
   {
+    id: "main-issue-tracker",
+    title: msg("Main issue tracker"),
+    to: "/settings/projects",
+    searchTerms: [msg("linear github issues tracker default team project")],
+  },
+  {
     id: "environment-icon",
     title: msg("Environment icon"),
     to: "/settings/access",

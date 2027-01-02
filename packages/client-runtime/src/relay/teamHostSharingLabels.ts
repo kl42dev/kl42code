@@ -3,6 +3,7 @@ import { msg } from "gt-i18n";
 import type { MFunctionType } from "gt-i18n/types";
 
 import type { ConnectionTarget, SupervisorConnectionState } from "../connection/model.ts";
+import { isTeamAccessRefusal } from "../connection/teamHostAuthorization.ts";
 import type { PersonalHostErrorReason } from "./personalHostClient.ts";
 import { personalHostEligibilityText, personalHostErrorText } from "./personalHostLabels.ts";
 import { commandFailure } from "./personalHostSettings.ts";
@@ -54,6 +55,16 @@ export const sharingWaitsForOwner = (
   (phase === "blocked" || phase === "connecting") &&
   lastFailure?._tag === "ConnectionBlockedError" &&
   lastFailure.failureCause === "approval_pending";
+
+/** For a member: whether the last answer, from Connect or the host, was that access is over. */
+export const sharingEnded = (
+  target: ConnectionTarget,
+  { lastFailure }: Pick<SupervisorConnectionState, "lastFailure">,
+) =>
+  target._tag === "TeamHostConnectionTarget" &&
+  lastFailure !== null &&
+  isTeamAccessRefusal(lastFailure) &&
+  lastFailure.failureCause !== "approval_pending";
 
 export const sharingWaitText = (m: MFunctionType) =>
   m(msg("Waiting for the owner to confirm sharing."));

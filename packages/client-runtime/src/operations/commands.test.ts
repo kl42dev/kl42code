@@ -1,4 +1,5 @@
 import {
+  IssueTrackerKind,
   ChatAttachmentId,
   CheckpointId,
   CheckpointRef,
@@ -91,11 +92,13 @@ const CONNECTED_STATE: SupervisorConnectionState = {
 const makeSupervisor = Effect.fn("TestEnvironmentCommands.makeSupervisor")(function* (input: {
   readonly commands: OrchestrationV2Command[];
   readonly onDispatch?: (command: OrchestrationV2Command) => void;
+  readonly dispatchReply?: Effect.Effect<void>;
   readonly projects: ProjectMutation[];
   readonly launches?: OrchestrationV2ThreadLaunchInput[];
   readonly projection?: OrchestrationV2ThreadProjection;
   readonly projectionRequests?: ThreadId[];
   readonly advertiseThreadStop?: boolean;
+  readonly advertiseThreadLaunchIssues?: boolean;
   readonly advertiseThreadLinks?: boolean;
   readonly advertiseMessageInteractionMode?: boolean;
   readonly guardedStops?: DispatchGuardedRemoteComposerStopInput[];
@@ -106,7 +109,7 @@ const makeSupervisor = Effect.fn("TestEnvironmentCommands.makeSupervisor")(funct
         input.commands.push(command);
         input.onDispatch?.(command);
         return { sequence: input.commands.length };
-      }),
+      }).pipe(Effect.tap(() => input.dispatchReply ?? Effect.void)),
     [ORCHESTRATION_V2_WS_METHODS.dispatchGuardedRemoteComposerStop]: (
       command: DispatchGuardedRemoteComposerStopInput,
     ) =>
@@ -155,6 +158,7 @@ const makeSupervisor = Effect.fn("TestEnvironmentCommands.makeSupervisor")(funct
         capabilities: {
           repositoryIdentity: true,
           ...(input.advertiseThreadStop === true ? { threadStop: true } : {}),
+          ...(input.advertiseThreadLaunchIssues === true ? { threadLaunchIssues: true } : {}),
           ...(input.advertiseThreadLinks === true ? { threadLinksV1: true } : {}),
           ...(input.advertiseMessageInteractionMode === false
             ? {}
@@ -424,6 +428,82 @@ describe("V2 environment commands", () => {
           branch: "feature",
         },
       });
+    }).pipe(Effect.provide(layerTestRandom)),
+  );
+
+  it.effect("links the launch's issues itself only where the server does not", () =>
+    Effect.gen(function* () {
+      const issue = {
+        tracker: IssueTrackerKind.make("linear"),
+        host: "linear.app",
+        scope: "ENG",
+        key: "ENG-7",
+        url: "https://linear.app/acme/issue/ENG-7",
+        displayKey: "ENG-7",
+        title: "Fix the parser",
+      };
+      for (const [advertiseThreadLaunchIssues, dispatchReply] of [
+        [true, Effect.void],
+        [false, Effect.void],
+        // A link that gets no answer does not hold up the send.
+        [false, Effect.never],
+      ] as const) {
+        const commands: OrchestrationV2Command[] = [];
+        const launches: OrchestrationV2ThreadLaunchInput[] = [];
+        const supervisor = yield* makeSupervisor({
+          commands,
+          projects: [],
+          launches,
+          advertiseThreadLaunchIssues,
+          dispatchReply,
+        });
+        const sending = yield* startThreadTurn({
+          commandId: CommandId.make("launch-from-issue"),
+          threadId: v2ThreadId,
+          message: {
+            messageId: MessageId.make("message-from-issue"),
+            role: "user",
+            text: "Work on ENG-7",
+            attachments: [],
+          },
+          runtimeMode: "full-access",
+          interactionMode: "default",
+          bootstrap: {
+            createThread: {
+              projectId: ProjectId.make("project-1"),
+              title: "Thread",
+              modelSelection: v2Projection.thread.modelSelection,
+              runtimeMode: "full-access",
+              interactionMode: "default",
+              branch: null,
+              worktreePath: null,
+              createdAt: "2026-06-20T00:00:00.000Z",
+              initialIssues: [{ ...issue, branchName: "theo/eng-7" }],
+            },
+          },
+        }).pipe(
+          Effect.provideService(EnvironmentSupervisor.EnvironmentSupervisor, supervisor),
+          Effect.forkChild,
+        );
+        yield* TestClock.adjust("5 seconds");
+        yield* Fiber.join(sending);
+
+        expect(launches[0]?.initialIssues).toEqual([{ ...issue, branchName: "theo/eng-7" }]);
+        expect(commands).toEqual(
+          advertiseThreadLaunchIssues
+            ? []
+            : [
+                {
+                  ...issue,
+                  type: "thread.issue.link",
+                  commandId: expect.any(String),
+                  threadId: v2ThreadId,
+                  projectId: "project-1",
+                  source: "manual",
+                },
+              ],
+        );
+      }
     }).pipe(Effect.provide(layerTestRandom)),
   );
 
