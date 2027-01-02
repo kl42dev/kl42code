@@ -18,6 +18,7 @@ import {
 } from "@t3tools/client-runtime/environment";
 import { DEFAULT_UNIFIED_SETTINGS } from "@t3tools/contracts/settings";
 import {
+  IssueTrackerKind,
   defaultInstanceIdForDriver,
   DEFAULT_MODEL,
   DEFAULT_MODEL_BY_PROVIDER,
@@ -2992,6 +2993,16 @@ describe("composerDraftStore checkout pull request", () => {
   const draftId = DraftId.make("draft-checkout");
   const url = "https://github.com/acme/widgets/pull/42";
   const checkout = { url, branch: "feature/pr-42" };
+  const issue = {
+    tracker: IssueTrackerKind.make("linear"),
+    host: "linear.app",
+    scope: "ENG",
+    key: "ENG-7",
+    url: "https://linear.app/acme/issue/ENG-7",
+    displayKey: "ENG-7",
+    title: "Fix the parser",
+    branchName: "theo/eng-7-fix-the-parser",
+  };
 
   beforeEach(() => {
     resetComposerDraftStore();
@@ -3052,6 +3063,7 @@ describe("composerDraftStore checkout pull request", () => {
     store().setDraftThreadContext(draftId, {
       checkoutPullRequest: checkout,
       worktreeRepositories: ["/work/api"],
+      issue,
     });
     // An unrelated change keeps the repository choice; an empty choice is still a choice.
     store().setDraftThreadContext(draftId, { envMode: "worktree" });
@@ -3062,6 +3074,8 @@ describe("composerDraftStore checkout pull request", () => {
     store().setDraftThreadContext(draftId, { projectRef: otherProjectRef });
     expect(store().getDraftSession(draftId)?.checkoutPullRequest).toBeUndefined();
     expect(store().getDraftSession(draftId)?.worktreeRepositories).toBeUndefined();
+    // An issue is not tied to a checkout, so it moves along.
+    expect(store().getDraftSession(draftId)?.issue).toEqual(issue);
   });
 
   it("persists the pull request and still restores drafts saved without one", async () => {
@@ -3094,6 +3108,7 @@ describe("composerDraftStore checkout pull request", () => {
               ...persistedDraftThread(threadId),
               checkoutPullRequest: checkout,
               worktreeRepositories: ["/work/api"],
+              issue,
             },
             [legacyDraftId]: persistedDraftThread(ThreadId.make("thread-legacy")),
           },
@@ -3112,7 +3127,11 @@ describe("composerDraftStore checkout pull request", () => {
       expect(checkoutPullRequestUrlToLink(legacy)).toBeNull();
       expect(
         partializeComposerDraftStoreState(store()).draftThreadsByThreadKey[draftId],
-      ).toMatchObject({ checkoutPullRequest: checkout, worktreeRepositories: ["/work/api"] });
+      ).toMatchObject({
+        checkoutPullRequest: checkout,
+        worktreeRepositories: ["/work/api"],
+        issue,
+      });
       expect(legacy).not.toHaveProperty("worktreeRepositories");
     } finally {
       await useComposerDraftStore.persist.clearStorage();

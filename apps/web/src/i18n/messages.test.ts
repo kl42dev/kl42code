@@ -25,6 +25,7 @@ it("finds the translation of shared texts that have a $context and values", asyn
             state: "active",
             teamId: "design",
             teamName: "Design",
+            administered: true,
             enrollmentId: "enrollment",
             approvalId: null,
           },
