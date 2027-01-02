@@ -503,7 +503,7 @@ describe("OutboundWebhookService", () => {
           // A retry that became due while archived wakes the worker as soon as the thread returns.
           yield* webhooks.setEnabled({ id: everything.webhook.id, enabled: false });
           world.answer = () => Effect.succeed(status(500));
-          yield* enqueue(webhooks, event("retry-archived"), { threadId });
+          yield* enqueue(webhooks, event("retry-archived"));
           yield* webhooks.drain;
           assert.equal(world.requests.length, 1);
           yield* webhooks.setThreadArchived(threadId, true);
