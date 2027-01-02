@@ -15837,11 +15837,23 @@ it.layer(layerSharedApplicationDataPlaneTest)("snooze projection", (it) => {
         busyTools.cause,
         `Thread ${busyThreadId} still has work in progress. Finish or stop it before switching tools.`,
       );
-      // A retry that changes nothing is not refused.
-      yield* setTools(busyThreadId, "unchanged", {});
-      yield* setTools(idleThreadId, "idle", { linear: false, github: true });
-
+      // A retry that changes nothing is not refused and appends no event.
       const read = threads.getThreadSnapshotWindow(idleThreadId, { rowLimit: 1 });
+      const busyBefore = yield* threads.getThreadSnapshotWindow(busyThreadId, { rowLimit: 1 });
+      const busyUnchanged = yield* setTools(busyThreadId, "unchanged", {});
+      assert.equal(busyUnchanged.sequence, busyBefore.projection.sequence);
+      assert.lengthOf(busyUnchanged.storedEvents, 0);
+      assert.isUndefined(
+        (yield* threads.getThreadSnapshotWindow(busyThreadId, { rowLimit: 1 })).projection.thread
+          .toolOverrides,
+      );
+      const idleChanged = yield* setTools(idleThreadId, "idle", { linear: false, github: true });
+      const idleUnchanged = yield* setTools(idleThreadId, "idle-reordered", {
+        github: true,
+        linear: false,
+      });
+      assert.equal(idleUnchanged.sequence, idleChanged.sequence);
+      assert.lengthOf(idleUnchanged.storedEvents, 0);
       assert.deepEqual((yield* read).projection.effectiveContextPolicy?.key, {
         source: "project",
         projectId: scratchProjectId,

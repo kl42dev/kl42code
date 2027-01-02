@@ -2375,7 +2375,8 @@ export const ClientServerSettingsPatch = ServerSettingsPatch.mapFields(
 /** Choosing what runs or where credentials go, or removing it, as opposed to switching it on or off. */
 const definesMcpServers = (servers: Readonly<Record<string, unknown>> | undefined) =>
   Object.values(servers ?? {}).some(
-    (entry) => entry === null || (typeof entry === "object" && "transport" in entry),
+    (entry) =>
+      entry === null || (typeof entry === "object" && ("transport" in entry || "eager" in entry)),
   );
 
 export function requiredScopesForServerSettingsPatch(
@@ -2404,6 +2405,7 @@ export function requiredScopesForServerSettingsPatch(
     (overrides) => overrides?.mcpServers,
   );
   if ([patch.mcpServers, ...projectMcpServers].some(definesMcpServers)) changesProviders = true;
+  if (patch.eagerMcpServers !== undefined) changesProviders = true;
   // A reference can name any secret the store holds; choosing where one goes is provider authority.
   if (containsSecretReference(patch)) changesProviders = true;
   // Removing a secret provider also clears the settings fields that read from it.

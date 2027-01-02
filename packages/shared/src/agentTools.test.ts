@@ -120,7 +120,9 @@ describe("MCP server settings", () => {
       AuthSettingsWriteScope,
     ]);
     expect(scopes(project({ linear: { enabled: false } }))).toEqual([AuthSettingsWriteScope]);
-    expect(scopes({ eagerMcpServers: ["linear"] })).toEqual([AuthSettingsWriteScope]);
+    expect(scopes({ eagerMcpServers: ["linear"] })).toEqual(both);
+    expect(scopes({ eagerMcpServers: [] })).toEqual(both);
+    expect(scopes(project({ linear: { enabled: true, eager: true } }))).toEqual(both);
   });
 
   it("lets a project's own server choose its startup", () => {

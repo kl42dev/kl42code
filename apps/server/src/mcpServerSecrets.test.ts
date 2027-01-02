@@ -145,6 +145,45 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("MCP server secre
     }).pipe(Effect.provide(settingsLayer(stored)));
   });
 
+  it.effect("isolates secrets across same-URL instances and project owners", () => {
+    const stored = new Map<string, string>();
+    return Effect.gen(function* () {
+      const service = yield* ServerSettingsModule.ServerSettingsService;
+      const url = "https://mcp.linear.app/mcp";
+      const written = yield* service.updateSettings({
+        mcpServers: {
+          "linear-ws1": { enabled: true, transport: http(url, "ws1-secret") },
+          "linear-ws2": { enabled: true, transport: http(url, "ws2-secret") },
+        },
+        projectSettingsOverrides: {
+          [projectId]: {
+            mcpServers: {
+              linear: { enabled: true, transport: http(url, "project-secret") },
+            },
+          },
+        },
+      });
+      const val = (entry: ServerSettings["mcpServers"][string] | undefined) =>
+        entry?.transport.type === "http" ? entry.transport.headers[0]?.value : undefined;
+      assert.equal(val(written.mcpServers["linear-ws1"]), "ws1-secret");
+      assert.equal(val(written.mcpServers["linear-ws2"]), "ws2-secret");
+      assert.equal(
+        val(written.projectSettingsOverrides[projectId]?.mcpServers?.linear),
+        "project-secret",
+      );
+      assert.equal(stored.size, 3);
+
+      const afterDelete = yield* service.updateSettings({ mcpServers: { "linear-ws1": null } });
+      assert.isUndefined(afterDelete.mcpServers["linear-ws1"]);
+      assert.equal(val(afterDelete.mcpServers["linear-ws2"]), "ws2-secret");
+      assert.equal(
+        val(afterDelete.projectSettingsOverrides[projectId]?.mcpServers?.linear),
+        "project-secret",
+      );
+      assert.equal(stored.size, 2);
+    }).pipe(Effect.provide(settingsLayer(stored)));
+  });
+
   it.effect("does not follow a destination edited by hand in settings.json", () => {
     const stored = new Map<string, string>();
     return Effect.gen(function* () {

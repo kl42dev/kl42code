@@ -6217,10 +6217,10 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           cause: `Thread ${command.threadId} is no longer empty.`,
         });
     }
-    if (
-      command.type === "thread.tool-overrides.set" &&
-      !threadToolOverridesEqual(command.toolOverrides, thread.toolOverrides)
-    ) {
+    if (command.type === "thread.tool-overrides.set") {
+      if (threadToolOverridesEqual(command.toolOverrides, thread.toolOverrides)) {
+        return thread;
+      }
       const records = yield* projectionStore
         .getThreadRecords(command.threadId, ["runs", "runtimeRequests"], { turnItemTypes: [] })
         .pipe(mapDispatchError(command));
@@ -7662,6 +7662,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         } satisfies PendingOrchestrationEffectV2,
       ]);
     }
+    return undefined;
   });
 
   const dispatchProviderSessionDetach = Effect.fn("orchestrationV2.dispatch.providerSessionDetach")(
@@ -19141,7 +19142,6 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       case "thread.active.reorder":
       case "thread.tag.set":
       case "thread.active-prompts.set":
-      case "thread.tool-overrides.set":
       case "thread.mark-unread":
       case "thread.pull-request.link":
       case "thread.pull-request.unlink":
@@ -19155,6 +19155,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       case "thread.model-selection.set":
       case "provider.switch":
         yield* dispatchThreadMutation(command, events, effects);
+        break;
+      case "thread.tool-overrides.set":
+        unchangedThread = yield* dispatchThreadMutation(command, events, effects);
         break;
       case "thread.metadata.update": {
         const continuation = metadataUpdateContinuation(command);
@@ -19604,7 +19607,11 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       );
     }
     let unchangedThread: OrchestrationV2AppThread | undefined;
-    if (command.type === "thread.context-policy.set" && storedEvents.length === 0) {
+    if (
+      (command.type === "thread.context-policy.set" ||
+        command.type === "thread.tool-overrides.set") &&
+      storedEvents.length === 0
+    ) {
       const latestSequence = yield* mapDispatchError(command)(
         eventSink.latestSequence({ threadId: command.threadId }),
       );
