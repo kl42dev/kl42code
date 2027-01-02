@@ -151,6 +151,8 @@ import * as DeviceService from "../device/DeviceService.ts";
 import * as PreviewManager from "../preview/Manager.ts";
 import * as TerminalManager from "../terminal/Manager.ts";
 import * as OutboundWebhookService from "../outboundWebhooks/OutboundWebhookService.ts";
+import * as ThreadEventWatches from "../threadPings/ThreadEventSubscriptionReactor.ts";
+import * as ThreadPings from "../threadPings/ThreadPingService.ts";
 import * as ResourceCleanupService from "./ResourceCleanupService.ts";
 import * as AnalyticsService from "../telemetry/AnalyticsService.ts";
 import * as TextGeneration from "../textGeneration/TextGeneration.ts";
@@ -2563,6 +2565,10 @@ const layerResourceCleanupTest = ResourceCleanupService.layer.pipe(
     Layer.mergeAll(
       Layer.mock(PreviewManager.PreviewManager)({ close: () => Effect.void }),
       Layer.mock(OutboundWebhookService.OutboundWebhookService)({
+        deleteForThread: () => Effect.void,
+      }),
+      Layer.mock(ThreadPings.ThreadPingService)({ deleteForThread: () => Effect.void }),
+      Layer.mock(ThreadEventWatches.ThreadEventSubscriptionReactor)({
         deleteForThread: () => Effect.void,
       }),
       Layer.mock(TerminalManager.TerminalManager)({ close: () => Effect.void }),

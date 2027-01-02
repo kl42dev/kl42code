@@ -138,6 +138,7 @@ import Migration0136 from "./Migrations/136_OrchestrationRosterAndLaunchNotices.
 import Migration0137 from "./Migrations/137_TeamHostFullAccess.ts";
 import Migration0138 from "./Migrations/138_LiveWindowReadIndexes.ts";
 import Migration0139 from "./Migrations/139_OutboundWebhooks.ts";
+import Migration0140 from "./Migrations/140_ThreadPingsAndWatches.ts";
 
 const migrationEntries = [
   [1, "OrchestrationEvents", Migration0001],
@@ -269,6 +270,7 @@ const migrationEntries = [
   [137, "TeamHostFullAccess", Migration0137],
   [138, "LiveWindowReadIndexes", Migration0138],
   [139, "OutboundWebhooks", Migration0139],
+  [140, "ThreadPingsAndWatches", Migration0140],
 ] as const;
 
 export const migrationManifest = migrationEntries.map(([id, name]) => [id, name] as const);

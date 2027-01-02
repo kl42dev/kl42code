@@ -45,6 +45,9 @@ function Card({
   rows = 1,
   automationRows = 0,
   serverOverflowRows = 0,
+  pingsRows = 0,
+  watchesRows = 0,
+  webhooksRows = 0,
 }: {
   threadRef: ScopedThreadRef;
   inline: boolean;
@@ -55,6 +58,10 @@ function Card({
   automationRows?: number;
   /** Rows of 100px that expanded server lists add, which density ignores. */
   serverOverflowRows?: number;
+  /** Rows of 100px in pings, watches and webhooks sections shown at full density. */
+  pingsRows?: number;
+  watchesRows?: number;
+  webhooksRows?: number;
 }) {
   return (
     // The web root renders in StrictMode, which re-runs ref callbacks on every mount.
@@ -91,6 +98,15 @@ function Card({
                   data-thread-details-server-overflow
                   style={{ height: serverOverflowRows * 100 }}
                 />
+              ) : null}
+              {density === "full" && pingsRows > 0 ? (
+                <section data-thread-pings-panel style={{ height: pingsRows * 100 }} />
+              ) : null}
+              {density === "full" && watchesRows > 0 ? (
+                <section data-thread-watches-panel style={{ height: watchesRows * 100 }} />
+              ) : null}
+              {density === "full" && webhooksRows > 0 ? (
+                <section data-thread-webhooks-panel style={{ height: webhooksRows * 100 }} />
               ) : null}
             </>
           )}
@@ -191,6 +207,24 @@ it("stays full while expanded server rows overflow", async () => {
   using fixture = setup();
   await using _screen = await render(
     <Card threadRef={threadB} inline fixture={fixture} rows={2} serverOverflowRows={4} />,
+  );
+  await expect
+    .element(page.getByRole("region", { name: "Thread details" }))
+    .toHaveAttribute("data-density", "full");
+});
+
+it("keeps full density when pings, watches and webhooks make the content tall", async () => {
+  using fixture = setup();
+  await using _screen = await render(
+    <Card
+      threadRef={threadB}
+      inline
+      fixture={fixture}
+      rows={2}
+      pingsRows={2}
+      watchesRows={2}
+      webhooksRows={2}
+    />,
   );
   await expect
     .element(page.getByRole("region", { name: "Thread details" }))

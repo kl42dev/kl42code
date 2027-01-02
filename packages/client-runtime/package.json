@@ -339,6 +339,10 @@
       "types": "./src/state/outboundWebhooks.ts",
       "default": "./src/state/outboundWebhooks.ts"
     },
+    "./state/threadPings": {
+      "types": "./src/state/threadPings.ts",
+      "default": "./src/state/threadPings.ts"
+    },
     "./state/peerLinks": {
       "types": "./src/state/peerLinks.ts",
       "default": "./src/state/peerLinks.ts"

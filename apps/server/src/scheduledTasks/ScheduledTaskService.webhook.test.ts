@@ -8,6 +8,8 @@ import {
   ScheduledTaskUpsertInput,
   ScheduledTaskWebhookDeliveryId,
   SecretRequestError,
+  ThreadId,
+  ThreadPingError,
 } from "@t3tools/contracts";
 import * as DateTime from "effect/DateTime";
 import * as SecureRandom from "effect/crypto/SecureRandom";
@@ -29,6 +31,7 @@ import * as ThreadManagementService from "../orchestration-v2/ThreadManagementSe
 import * as SecretRequests from "../secrets/SecretRequests.ts";
 import * as ManagedProjectFolders from "../project/ManagedProjectFolders.ts";
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
+import * as ThreadPings from "../threadPings/ThreadPingService.ts";
 import * as Scheduler from "../scheduling/Scheduler.ts";
 import * as ScheduledTaskService from "./ScheduledTaskService.ts";
 import { renderWebhookPrompt } from "./webhookTemplate.ts";
@@ -176,6 +179,7 @@ const withService = <A, E>(
     readonly sql?: SqlClient.SqlClient;
     readonly workers?: Map<string, Effect.Effect<void>>;
     readonly policy?: ManagedPolicyDocument;
+    readonly threadManagement?: Partial<ThreadManagementService.ThreadManagementService["Service"]>;
   } = {},
 ) =>
   Effect.gen(function* () {
@@ -240,7 +244,7 @@ const withService = <A, E>(
         namedProjectsRoot: "/projects",
         isScratchProject: () => Effect.succeed(false),
       }),
-      Layer.mock(ThreadManagementService.ThreadManagementService)({}),
+      Layer.mock(ThreadManagementService.ThreadManagementService)(options.threadManagement ?? {}),
       Layer.mock(SecretRequests.SecretRequests)({
         consume: ({ ref }) => {
           const value = secretsByRef.get(ref);
@@ -2198,3 +2202,237 @@ it.effect("filters run before replay and coalescing without claiming ignored del
     { workers },
   );
 });
+
+it.effect(
+  "a ping webhook leaves a ping, and checks a held request against when the relay took it",
+  () => {
+    const created: Array<ThreadPings.PingInsert> = [];
+    let full = false;
+    let gone = false;
+    const key = new TextEncoder().encode("standard-webhooks-key");
+    const signBody = (id: string, seconds: number, body: string | Uint8Array) => ({
+      "content-type": "application/json",
+      "webhook-id": id,
+      "webhook-timestamp": String(seconds),
+      "webhook-signature": `v1,${NodeCrypto.createHmac("sha256", key)
+        .update(`${id}.${seconds}.`)
+        .update(body)
+        .digest("base64")}`,
+    });
+    const sign = (id: string, seconds: number) => signBody(id, seconds, pullRequestBody);
+    return withService(
+      ({ service, launches, sql }) =>
+        Effect.gen(function* () {
+          const ping = {
+            schedule: {
+              type: "webhook",
+              deliver: "ping",
+              signature: {
+                header: "webhook-signature",
+                encoding: "base64",
+                prefix: "v1,",
+                secret: `whsec_${Buffer.from(key).toString("base64")}`,
+              },
+            },
+          };
+          const unbound = yield* service.upsert(yield* webhookTaskInput(ping)).pipe(Effect.flip);
+          assert.include(unbound.message, "needs a thread");
+          const { task } = yield* service.upsert(
+            yield* webhookTaskInput({ ...ping, threadId: "thread-ping", threadMode: "continue" }),
+          );
+          assert.equal(task.schedule.type === "webhook" && task.schedule.deliver, "ping");
+
+          const first = yield* service.triggerWebhook(
+            requestFor(task, { headers: sign("msg-1", 0) }),
+          );
+          assert.deepEqual(
+            [first._tag, "outcome" in first && first.outcome],
+            ["accepted", "accepted"],
+          );
+          assert.deepEqual(
+            created.map(({ threadId, sourceKind, sourceId, who, why, idempotencyKey }) => ({
+              threadId,
+              sourceKind,
+              sourceId,
+              who,
+              why,
+              idempotencyKey,
+            })),
+            [
+              {
+                threadId: ThreadId.make("thread-ping"),
+                sourceKind: "hook",
+                sourceId: task.id,
+                who: "Review PRs",
+                why: "Review this PR: https://github.com/org/repo/pull/45",
+                idempotencyKey: "msg-1",
+              },
+            ],
+          );
+          const again = yield* service.triggerWebhook(
+            requestFor(task, { headers: sign("msg-1", 0) }),
+          );
+          assert.equal("outcome" in again && again.outcome, "duplicate");
+
+          yield* TestClock.adjust("1 hour");
+          const stale = yield* service.triggerWebhook(
+            requestFor(task, { headers: sign("msg-2", 0) }),
+          );
+          assert.equal(stale._tag, "rejected_signature");
+          const held = yield* service.triggerWebhook(
+            requestFor(task, {
+              headers: sign("msg-2", 0),
+              relayDeliveryId: "held",
+              receivedAt: "1970-01-01T00:01:00.000Z",
+            }),
+          );
+          assert.equal(held._tag, "accepted");
+
+          full = true;
+          const refused = yield* service.triggerWebhook(
+            requestFor(task, { headers: sign("msg-3", 3600) }),
+          );
+          assert.deepEqual(
+            [refused._tag, "outcome" in refused && refused.outcome],
+            ["rate_limited", "queue_full"],
+          );
+          assert.equal(created.length, 3);
+          assert.equal(yield* Queue.size(launches), 0);
+          full = false;
+
+          // An archived thread takes no ping. The sender is told, and a relay may send it again.
+          gone = true;
+          const archived = requestFor(task, {
+            headers: sign("msg-4", 3600),
+            relayDeliveryId: "gone",
+          });
+          assert.equal((yield* service.triggerWebhook(archived))._tag, "target_unavailable");
+          const logged = (yield* service.listWebhookDeliveries({
+            id: task.id,
+            acceptAnyOutcome: true,
+          })).deliveries.map((delivery) => delivery.outcome);
+          assert.include(logged, "dispatch_failed");
+          gone = false;
+          const restored = yield* service.triggerWebhook(archived);
+          assert.deepEqual(
+            [restored._tag, "outcome" in restored && restored.outcome],
+            ["accepted", "accepted"],
+          );
+
+          // The task's own replay key suppresses repeats for 7 days and expires after that, even
+          // while the earlier ping is still stored; failed admissions leave the key retryable.
+          const keyed = { ...ping.schedule, dedupe: { replayKey: "{{body.pull_request.url}}" } };
+          yield* service.upsert(
+            yield* webhookTaskInput({
+              schedule: keyed,
+              threadId: "thread-ping",
+              threadMode: "continue",
+            }),
+          );
+          const before = created.length;
+          const firstKeyed = yield* service.triggerWebhook(
+            requestFor(task, { headers: sign("msg-5", 3600), relayDeliveryId: "msg-5" }),
+          );
+          const repeatKeyed = yield* service.triggerWebhook(
+            requestFor(task, { headers: sign("msg-6", 3600), relayDeliveryId: "msg-6" }),
+          );
+          assert.deepEqual(
+            [firstKeyed._tag, "outcome" in firstKeyed && firstKeyed.outcome],
+            ["accepted", "accepted"],
+          );
+          assert.deepEqual(
+            [repeatKeyed._tag, "outcome" in repeatKeyed && repeatKeyed.outcome],
+            ["accepted", "duplicate"],
+          );
+          assert.equal(created.length, before + 1);
+
+          yield* TestClock.adjust("7 days");
+          const afterCutoff = yield* service.triggerWebhook(
+            requestFor(task, {
+              headers: sign("msg-7", 3600 + 7 * 86_400),
+              relayDeliveryId: "msg-7",
+            }),
+          );
+          assert.deepEqual(
+            [afterCutoff._tag, "outcome" in afterCutoff && afterCutoff.outcome],
+            ["accepted", "accepted"],
+          );
+          assert.equal(created.length, before + 2);
+
+          const retryBody = JSON.stringify({
+            pull_request: {
+              html_url: "https://github.com/org/repo/pull/99",
+              url: "https://api.github.com/repos/org/repo/pulls/99",
+            },
+          });
+          const retryRequest = (id: string) =>
+            requestFor(task, {
+              bodyText: retryBody,
+              body: new TextEncoder().encode(retryBody),
+              headers: signBody(id, 3600 + 7 * 86_400, retryBody),
+              relayDeliveryId: id,
+            });
+          full = true;
+          const fullKeyed = yield* service.triggerWebhook(retryRequest("msg-8"));
+          assert.equal(fullKeyed._tag, "rate_limited");
+          full = false;
+          gone = true;
+          const goneKeyed = yield* service.triggerWebhook(retryRequest("msg-9"));
+          assert.equal(goneKeyed._tag, "target_unavailable");
+          gone = false;
+          const admittedKeyed = yield* service.triggerWebhook(retryRequest("msg-10"));
+          assert.deepEqual(
+            [admittedKeyed._tag, "outcome" in admittedKeyed && admittedKeyed.outcome],
+            ["accepted", "accepted"],
+          );
+          assert.equal(
+            (yield* sql`SELECT 1 FROM scheduled_task_webhook_replay_keys WHERE task_id = ${task.id}`)
+              .length,
+            2,
+          );
+
+          // Pings already share one wake, so a coalescing window would do nothing.
+          const coalescing = yield* service
+            .upsert(
+              yield* webhookTaskInput({
+                schedule: { ...keyed, dedupe: { coalesceKey: "{{body.pull_request.url}}" } },
+                threadId: "thread-ping",
+                threadMode: "continue",
+              }),
+            )
+            .pipe(Effect.flip);
+          assert.include(coalescing.message, "coalesc");
+        }),
+      {
+        threadManagement: {
+          getThreadShell: () =>
+            Effect.succeed({
+              projectId: "project-webhook",
+              deletedAt: null,
+              archivedAt: null,
+            } as never),
+        },
+      },
+    ).pipe(
+      Effect.provideService(ThreadPings.ThreadPingIntake, {
+        admitWake: () => Effect.succeed("allowed" as const),
+        create: (input) =>
+          Effect.suspend(() => {
+            if (full) {
+              return Effect.fail(
+                new ThreadPingError({ reason: "limit_reached", message: "Too many open pings." }),
+              );
+            }
+            if (gone) {
+              return Effect.fail(
+                new ThreadPingError({ reason: "thread_missing", message: "It is archived." }),
+              );
+            }
+            const duplicate = created.some((ping) => ping.idempotencyKey === input.idempotencyKey);
+            created.push(input);
+            return Effect.succeed({ ping: {} as never, duplicate });
+          }),
+      }),
+    );
+  },
+);

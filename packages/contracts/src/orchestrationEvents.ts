@@ -25,6 +25,8 @@ export const SpineEventType = Schema.Literals([
   "run.completed",
   "run.failed",
   "run.stopped",
+  /** The server woke the thread too often by itself and stopped; a person has to resume it. */
+  "thread.wakes_paused",
 ]);
 export type SpineEventType = typeof SpineEventType.Type;
 

@@ -413,6 +413,7 @@ const cleanupFixture = (
     let onLiveCheck: Effect.Effect<void> = Effect.void;
     let outboxStatus: string | null = null;
     let scheduledThreadIds: string[] = [];
+    let wakeThreadIds: string[] = [];
     let fullStatusCalls = 0;
     let statusCommands = 0;
     let gitInspections = 0;
@@ -563,7 +564,9 @@ const cleanupFixture = (
                           ].map((worktreePath) => ({ worktreePath }))
                         : strings.join("").includes("scheduled_tasks")
                           ? scheduledThreadIds.map((threadId) => ({ threadId }))
-                          : [],
+                          : strings.join("").includes("thread_pings")
+                            ? wakeThreadIds.map((threadId) => ({ threadId }))
+                            : [],
             )) as unknown as SqlClient.SqlClient),
       ),
       Effect.provideService(GitManager.GitManager, {
@@ -654,6 +657,9 @@ const cleanupFixture = (
       },
       setScheduledThreadIds: (next: string[]) => {
         scheduledThreadIds = next;
+      },
+      setWakeThreadIds: (next: string[]) => {
+        wakeThreadIds = next;
       },
       setDeletedThreads: (next: OrchestrationV2ThreadShell[]) => {
         deletedThreads = next;
@@ -3116,17 +3122,25 @@ describe("storage cleanup reports and local file policies", () => {
       scheduled: true,
       reason: "Thread has a scheduled task",
     },
+    {
+      name: "a ping or a watch that will wake it",
+      policy: "tracked-changes",
+      wakes: true,
+      reason: "Thread has a ping it was not told of, or a watch",
+    },
   ] as const)(
     "keeps an idle No project thread's scratch folder with $name",
     ({
       policy,
       repository,
       scheduled,
+      wakes,
       reason,
     }: {
       readonly policy?: WorktreeKeepWhen;
       readonly repository?: string;
       readonly scheduled?: boolean;
+      readonly wakes?: boolean;
       readonly reason: string;
     }) =>
       runCleanupTest(
@@ -3148,6 +3162,7 @@ describe("storage cleanup reports and local file policies", () => {
           fixture.setStoredWorktreePaths([]);
           if (policy !== undefined) fixture.setPolicy(policy);
           if (scheduled) fixture.setScheduledThreadIds(["thread-1"]);
+          if (wakes) fixture.setWakeThreadIds(["thread-1"]);
           fixture.setThreads([
             shell({ worktreePath: folder, settledAt: at(-20 * DAY_MS), status: "completed" }),
           ]);
@@ -3161,6 +3176,23 @@ describe("storage cleanup reports and local file policies", () => {
           expect(yield* fixture.fs.exists(`${folder}/notes.md`)).toBe(true);
         }),
       ),
+  );
+  it.effect("keeps an eligible checkout whose thread a ping or a watch will wake", () =>
+    runCleanupTest(
+      Effect.gen(function* () {
+        yield* TestClock.setTime(NOW_MS);
+        const fixture = yield* cleanupFixture();
+        fixture.setThreads([
+          shell({ branch: "feature", worktreePath: fixture.worktree, archivedAt: at(-DAY_MS) }),
+        ]);
+        fixture.setWakeThreadIds(["thread-1"]);
+        const report = yield* fixture.service.runNow;
+        expect(report.entries).toMatchObject([
+          { outcome: "kept", reason: "Thread has a ping it was not told of, or a watch" },
+        ]);
+        expect(yield* fixture.fs.exists(fixture.worktree)).toBe(true);
+      }),
+    ),
   );
   it.effect("keeps a thread's worktree folder that lost its .git link", () =>
     runCleanupTest(

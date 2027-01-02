@@ -46,3 +46,51 @@ export const verifyWebhookSignature = Effect.fn("webhookVerification.verifyWebho
     );
   },
 );
+
+/** A signature in this header is checked as Standard Webhooks, not as an HMAC of the body alone. */
+export const STANDARD_WEBHOOK_SIGNATURE_HEADER = "webhook-signature";
+const STANDARD_WEBHOOK_TOLERANCE_MS = 5 * 60_000;
+
+/**
+ * Standard Webhooks: HMAC-SHA256 over `id.timestamp.body`, and a timestamp within five minutes
+ * of `receivedAtMs`. That is when the request reached us, or the relay if it held it.
+ */
+export const verifyStandardWebhook = Effect.fn("webhookVerification.verifyStandardWebhook")(
+  function* (input: {
+    readonly secret: string;
+    readonly headers: Readonly<Record<string, string>>;
+    readonly body: Uint8Array;
+    readonly receivedAtMs: number;
+  }) {
+    const id = input.headers["webhook-id"];
+    const timestamp = input.headers["webhook-timestamp"];
+    const signatures = input.headers[STANDARD_WEBHOOK_SIGNATURE_HEADER];
+    if (id === undefined || timestamp === undefined || signatures === undefined) return false;
+    const seconds = /^\d+$/.test(timestamp) ? Number(timestamp) : Number.NaN;
+    if (!(Math.abs(input.receivedAtMs - seconds * 1_000) <= STANDARD_WEBHOOK_TOLERANCE_MS)) {
+      return false;
+    }
+    const secret = input.secret.startsWith("whsec_")
+      ? Base64.decode(input.secret.slice("whsec_".length))
+      : Result.succeed(utf8(input.secret));
+    if (Result.isFailure(secret)) return false;
+    const prefix = utf8(`${id}.${timestamp}.`);
+    const signed = new Uint8Array(prefix.byteLength + input.body.byteLength);
+    signed.set(prefix);
+    signed.set(input.body, prefix.byteLength);
+    const mac = yield* Mac.Mac;
+    const key = yield* Mac.key(Mac.hmacSha256, secret.success).pipe(Effect.option);
+    if (key._tag === "None") return false;
+    // A sender that is rotating its secret signs with both and lists every signature.
+    for (const candidate of signatures.trim().split(/\s+/)) {
+      if (!candidate.startsWith("v1,")) continue;
+      const tag = Base64.decode(candidate.slice("v1,".length));
+      if (Result.isFailure(tag)) continue;
+      const verified = yield* mac
+        .verify(key.value, tag.success, signed)
+        .pipe(Effect.orElseSucceed(() => false));
+      if (verified) return true;
+    }
+    return false;
+  },
+);

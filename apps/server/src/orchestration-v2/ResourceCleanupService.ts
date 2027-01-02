@@ -10,6 +10,8 @@ import { parseAttachmentFileExtension, resolveAttachmentPathById } from "../atta
 import * as ServerConfig from "../config.ts";
 import * as DeviceService from "../device/DeviceService.ts";
 import * as OutboundWebhookService from "../outboundWebhooks/OutboundWebhookService.ts";
+import * as ThreadEventWatches from "../threadPings/ThreadEventSubscriptionReactor.ts";
+import * as ThreadPings from "../threadPings/ThreadPingService.ts";
 import * as PreviewManager from "../preview/Manager.ts";
 import * as WsurfPreviewHost from "../preview/wsurf/WsurfPreviewHost.ts";
 import * as ScheduledTaskService from "../scheduledTasks/ScheduledTaskService.ts";
@@ -25,6 +27,7 @@ export class ResourceCleanupError extends Schema.TaggedError<ResourceCleanupErro
       "attachment",
       "scheduled-tasks",
       "webhooks",
+      "pings",
     ]),
     threadId: Schema.optional(Schema.String),
     attachmentId: Schema.optional(Schema.String),
@@ -36,6 +39,8 @@ export class ResourceCleanupService extends Context.Reference<{
   readonly cleanupScheduledTasks: (threadId: ThreadId) => Effect.Effect<void, ResourceCleanupError>;
   /** Deletes the webhooks scoped to the thread, with their signing secrets. */
   readonly cleanupWebhooks: (threadId: ThreadId) => Effect.Effect<void, ResourceCleanupError>;
+  /** Deletes the pings left in the thread and the watches it holds or is the target of. */
+  readonly cleanupPings: (threadId: ThreadId) => Effect.Effect<void, ResourceCleanupError>;
   readonly cleanupTerminals: (threadId: string) => Effect.Effect<void, ResourceCleanupError>;
   readonly cleanupPreviews: (threadId: string) => Effect.Effect<void, ResourceCleanupError>;
   /** Releases the thread's device claims, as `device_close` does; the devices stay booted. */
@@ -47,6 +52,7 @@ export class ResourceCleanupService extends Context.Reference<{
   defaultValue: () => ({
     cleanupScheduledTasks: () => Effect.void,
     cleanupWebhooks: () => Effect.void,
+    cleanupPings: () => Effect.void,
     cleanupTerminals: () => Effect.void,
     cleanupPreviews: () => Effect.void,
     cleanupDevices: () => Effect.void,
@@ -65,6 +71,8 @@ export const layer = Layer.effect(
     const config = yield* ServerConfig.ServerConfig;
     const scheduledTasks = yield* ScheduledTaskService.ScheduledTaskService;
     const webhooks = yield* OutboundWebhookService.OutboundWebhookService;
+    const pings = yield* ThreadPings.ThreadPingService;
+    const watches = yield* ThreadEventWatches.ThreadEventSubscriptionReactor;
     return {
       cleanupScheduledTasks: Effect.fn("ResourceCleanupService.cleanupScheduledTasks")(function (
         threadId: ThreadId,
@@ -88,6 +96,14 @@ export const layer = Layer.effect(
               (cause) => new ResourceCleanupError({ operation: "webhooks", threadId, cause }),
             ),
           );
+      }),
+      cleanupPings: Effect.fn("ResourceCleanupService.cleanupPings")(function (threadId: ThreadId) {
+        return watches.deleteForThread(threadId).pipe(
+          Effect.andThen(pings.deleteForThread(threadId)),
+          Effect.mapError(
+            (cause) => new ResourceCleanupError({ operation: "pings", threadId, cause }),
+          ),
+        );
       }),
       cleanupTerminals: Effect.fn("ResourceCleanupService.cleanupTerminals")(function (
         threadId: string,

@@ -7,6 +7,7 @@ import {
   ScheduledTaskError,
   ScheduledTaskId,
   ThreadId,
+  ThreadPingError,
   ScheduledTaskWebhookDeliveryId,
   type ScheduledTaskDeleteInput,
   type ScheduledTaskDeleteResult,
@@ -58,6 +59,7 @@ import * as ThreadManagementService from "../orchestration-v2/ThreadManagementSe
 import { OrchestratorDispatchError } from "../orchestration-v2/Orchestrator.ts";
 import { userFacingDispatchErrorMessage } from "../orchestration-v2/UserFacingErrors.ts";
 import * as SecretRequests from "../secrets/SecretRequests.ts";
+import * as ThreadPings from "../threadPings/ThreadPingService.ts";
 import * as ManagedPolicy from "../policy/ManagedPolicy.ts";
 import * as DueHint from "../scheduling/DueHint.ts";
 import * as Scheduler from "../scheduling/Scheduler.ts";
@@ -71,6 +73,8 @@ import {
 } from "./webhookTemplate.ts";
 import {
   acceptWebhookDedupe,
+  claimWebhookReplayKey,
+  webhookReplayKey,
   acceptImmediateWebhookDedupe,
   releaseWebhookReplay,
   decodePendingTask,
@@ -79,7 +83,12 @@ import {
   dedupeError,
 } from "./webhookDedupe.ts";
 import { describeFailedWebhookFilter, findFailedWebhookFilter } from "./webhookFilter.ts";
-import { constantTimeEquals, verifyWebhookSignature } from "./webhookVerification.ts";
+import {
+  constantTimeEquals,
+  STANDARD_WEBHOOK_SIGNATURE_HEADER,
+  verifyStandardWebhook,
+  verifyWebhookSignature,
+} from "./webhookVerification.ts";
 
 export const WEBHOOK_ROUTE_PREFIX = "/api/hooks";
 const isScheduledTaskError = Schema.is(ScheduledTaskError);
@@ -129,6 +138,8 @@ export class ScheduledTaskWebhookOrigin extends Context.Reference<Effect.Effect<
   },
 ) {}
 
+const WAKES_PAUSED = "Wakes are paused for this thread. Resume them in the thread's details.";
+
 class WebhookDeliverySkipped extends Schema.TaggedError<WebhookDeliverySkipped>()(
   "WebhookDeliverySkipped",
   { reason: Schema.String },
@@ -167,6 +178,7 @@ export type WebhookDeliveryOutcome =
   | "filtered"
   | "not_found"
   | "blocked_by_policy"
+  | "target_unavailable"
   | "error";
 
 export type WebhookTriggerResult =
@@ -178,6 +190,8 @@ export type WebhookTriggerResult =
   | { readonly _tag: "not_found" }
   | { readonly _tag: "rejected_signature" }
   | { readonly _tag: "disabled" }
+  /** The thread a ping webhook leaves its pings in is archived or gone. */
+  | { readonly _tag: "target_unavailable" }
   | { readonly _tag: "blocked_by_policy" }
   | {
       readonly _tag: "rate_limited";
@@ -543,6 +557,7 @@ export const layer = Layer.effect(
     const scheduler = yield* Scheduler.Scheduler;
     const readWebhookOrigin = yield* ScheduledTaskWebhookOrigin;
     const managedPolicy = yield* ManagedPolicy.ManagedPolicy;
+    const pingIntake = yield* ThreadPings.ThreadPingIntake;
     const webhookPolicyOrganization = ManagedPolicy.deniedBy(managedPolicy, "webhookTasks");
     // Existing webhook tasks stay stored but report why they do not run.
     const webhookPolicyBlock =
@@ -1237,6 +1252,13 @@ export const layer = Layer.effect(
                     ? "The task was paused before this delivery ran."
                     : null;
           if (reason !== null) return yield* new WebhookDeliverySkipped({ reason });
+          // Counted here, where a turn starts, so requests that share one turn count once.
+          if (
+            active.threadId !== null &&
+            (yield* pingIntake.admitWake(active.threadId)) === "paused"
+          ) {
+            return yield* new WebhookDeliverySkipped({ reason: WAKES_PAUSED });
+          }
         }
 
         let runningThreadId: string | null;
@@ -1796,6 +1818,12 @@ export const layer = Layer.effect(
       // Keep the existing next_run_at when the schedule itself is untouched:
       // editing a title or prompt must not postpone (or resurrect) a due
       // run — only schedule/enabled changes restart the clock.
+      const deliversPing =
+        input.schedule.type === "webhook" &&
+        (input.schedule.deliver ??
+          (existingTask?.schedule.type === "webhook"
+            ? existingTask.schedule.deliver
+            : undefined)) === "ping";
       const schedule: ScheduledTask["schedule"] =
         input.schedule.type === "webhook"
           ? {
@@ -1812,7 +1840,14 @@ export const layer = Layer.effect(
               ...(input.schedule.dedupe === undefined
                 ? existingTask?.schedule.type === "webhook" &&
                   existingTask.schedule.dedupe !== undefined
-                  ? { dedupe: existingTask.schedule.dedupe }
+                  ? {
+                      // A task switched to pings keeps its replay key and drops its window.
+                      dedupe: deliversPing
+                        ? existingTask.schedule.dedupe.replayKey === undefined
+                          ? {}
+                          : { replayKey: existingTask.schedule.dedupe.replayKey }
+                        : existingTask.schedule.dedupe,
+                    }
                   : {}
                 : { dedupe: input.schedule.dedupe }),
               ...webhookFilters(
@@ -1823,10 +1858,33 @@ export const layer = Layer.effect(
                     ? existingTask.schedule.filters
                     : undefined),
               ),
+              // Omitted keeps it too. `turn` is the default and is not stored.
+              ...(deliversPing ? { deliver: "ping" as const } : {}),
             }
           : input.schedule.type === "once"
             ? { type: "once", runAt: iso(DateTime.makeUnsafe(input.schedule.runAt)) }
             : input.schedule;
+      if (
+        schedule.type === "webhook" &&
+        schedule.deliver === "ping" &&
+        input.schedule.type === "webhook" &&
+        (input.schedule.dedupe?.coalesceKey !== undefined ||
+          input.schedule.dedupe?.coalesceWindowSeconds !== undefined)
+      ) {
+        return yield* taskError(
+          "A webhook that leaves pings does not coalesce requests: its pings already share one wake.",
+          { taskId: id },
+        );
+      }
+      if (
+        schedule.type === "webhook" &&
+        schedule.deliver === "ping" &&
+        (threadId === null || threadMode !== "continue")
+      ) {
+        return yield* taskError("A webhook that leaves pings needs a thread to leave them in.", {
+          taskId: id,
+        });
+      }
       const webhook =
         input.schedule.type === "webhook"
           ? yield* Effect.gen(function* () {
@@ -2777,12 +2835,23 @@ export const layer = Layer.effect(
           if (signature !== null) {
             const verified =
               row.webhook_secret !== null &&
-              (yield* verifyWebhookSignature({
-                signature,
-                secret: row.webhook_secret,
-                headers: request.headers,
-                body: request.body,
-              }).pipe(Effect.provideService(Mac.Mac, mac)));
+              (yield* (
+                signature.header === STANDARD_WEBHOOK_SIGNATURE_HEADER
+                  ? verifyStandardWebhook({
+                      secret: row.webhook_secret,
+                      headers: request.headers,
+                      body: request.body,
+                      // The relay proved when it took a request it then held. Without that
+                      // proof `receivedAt` is now, so an old signature is refused.
+                      receivedAtMs: DateTime.toEpochMillis(receivedAt),
+                    })
+                  : verifyWebhookSignature({
+                      signature,
+                      secret: row.webhook_secret,
+                      headers: request.headers,
+                      body: request.body,
+                    })
+              ).pipe(Effect.provideService(Mac.Mac, mac)));
             if (!verified) {
               yield* log("rejected_signature");
               yield* observe("rejected_signature");
@@ -2824,6 +2893,103 @@ export const layer = Layer.effect(
               deliveryId,
               outcome: "filtered" as const,
             });
+          }
+
+          if (schedule.deliver === "ping" && task.threadId !== null) {
+            const slot = yield* takeRateSlot(task.id, DateTime.toEpochMillis(now));
+            if (slot !== "allowed") {
+              if (slot === "first_rejected") yield* log("rate_limited");
+              yield* observe("rate_limited");
+              return yield* releaseClaim({
+                _tag: "rate_limited",
+                outcome: "rate_limited",
+              } as const);
+            }
+            // The wake frames what senders wrote, so the text is stored as it came.
+            const rendered = renderWebhookPrompt(task.prompt, request, "", true);
+            const configuredReplayKey = webhookReplayKey(task, request);
+            const transportIdempotencyKey =
+              request.headers["webhook-id"] ??
+              request.headers["x-github-delivery"] ??
+              request.headers["idempotency-key"] ??
+              request.relayDeliveryId;
+            const createPing = pingIntake.create({
+              threadId: task.threadId,
+              sourceKind: "hook",
+              sourceId: task.id,
+              who: task.title,
+              why: rendered.prompt,
+              payload: request.bodyText,
+              payloadBytes: request.body.byteLength,
+              ...(transportIdempotencyKey === undefined
+                ? {}
+                : { idempotencyKey: transportIdempotencyKey }),
+            });
+            const created = yield* (
+              configuredReplayKey === ""
+                ? createPing
+                : sql.withTransaction(
+                    Effect.gen(function* () {
+                      const claimed = yield* claimWebhookReplayKey(
+                        task.id,
+                        configuredReplayKey,
+                        deliveryId,
+                        DateTime.toEpochMillis(now),
+                      ).pipe(
+                        Effect.provideService(SqlClient.SqlClient, sql),
+                        Effect.mapError(
+                          (cause) =>
+                            new ThreadPingError({
+                              reason: "storage",
+                              message: "Could not persist webhook replay state.",
+                              cause,
+                            }),
+                        ),
+                      );
+                      if (!claimed) return { duplicate: true as const };
+                      return yield* createPing;
+                    }),
+                  )
+            )
+              // Keep Effect.result outside the transaction so refusals roll back the claim.
+              .pipe(Effect.result);
+            yield* refundRejectionSlot;
+            if (created._tag === "Failure") {
+              const { reason, message } = created.failure;
+              // The relay holds a request that is refused this way and sends it again.
+              if (reason === "limit_reached") {
+                yield* observe("queue_full");
+                return yield* releaseClaim({
+                  _tag: "rate_limited",
+                  outcome: "queue_full",
+                } as const);
+              }
+              if (reason === "storage") {
+                return yield* taskError("Could not store the ping.", {
+                  taskId: task.id,
+                  cause: created.failure,
+                });
+              }
+              yield* log("dispatch_failed", {
+                signatureVerified: signature !== null,
+                missing: rendered.missing,
+                renderedPrompt: rendered.prompt,
+                error: message,
+              });
+              yield* observe("target_unavailable");
+              // Unarchiving the thread makes it deliverable, so a relay may send it again.
+              return yield* releaseClaim({ _tag: "target_unavailable" } as const);
+            }
+            const outcome = created.success.duplicate
+              ? ("duplicate" as const)
+              : ("accepted" as const);
+            yield* log(outcome, {
+              signatureVerified: signature !== null,
+              missing: rendered.missing,
+              renderedPrompt: rendered.prompt,
+            });
+            yield* observe(outcome);
+            return { _tag: "accepted", deliveryId, outcome } as const;
           }
 
           const runWindow = (yield* Ref.get(webhookRateWindows)).get(task.id);

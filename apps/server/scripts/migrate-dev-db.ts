@@ -209,6 +209,10 @@ const CLEARED_TABLES: ReadonlyArray<string> = [
   "outbound_webhooks",
   "orchestration_event_spine",
   "orchestration_event_spine_seen",
+  // Nor wake the copied threads for what the developer's own threads were told or watch.
+  "thread_pings",
+  "thread_event_subscriptions",
+  "thread_wake_state",
   "orchestration_v2_effect_outbox",
   "orchestration_v2_thread_launch_workflows",
   "orchestration_command_receipts",

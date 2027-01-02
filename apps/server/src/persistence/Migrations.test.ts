@@ -132,6 +132,7 @@ describe("runMigrations", () => {
         assert.deepStrictEqual(yield* runMigrations(), [
           [138, "LiveWindowReadIndexes"],
           [139, "OutboundWebhooks"],
+          [140, "ThreadPingsAndWatches"],
         ]);
         assert.deepStrictEqual(
           yield* existingIndexes,
@@ -300,6 +301,7 @@ describe("runMigrations", () => {
               [137, "TeamHostFullAccess"],
               [138, "LiveWindowReadIndexes"],
               [139, "OutboundWebhooks"],
+              [140, "ThreadPingsAndWatches"],
             ],
           );
           if (from === 128 || from === 129 || from === 130) {

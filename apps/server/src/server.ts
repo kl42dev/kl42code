@@ -137,6 +137,8 @@ import * as ServerOwnership from "./serverOwnership.ts";
 import * as AgentAwarenessRelay from "./relay/AgentAwarenessRelay.ts";
 import { hasCloudPublicConfig } from "./cloud/publicConfig.ts";
 import * as OutboundWebhookService from "./outboundWebhooks/OutboundWebhookService.ts";
+import * as ThreadEventWatches from "./threadPings/ThreadEventSubscriptionReactor.ts";
+import * as ThreadPings from "./threadPings/ThreadPingService.ts";
 import * as WebhookTransport from "./outboundWebhooks/webhookTransport.ts";
 import * as ServerSettings from "./serverSettings.ts";
 import * as ManagedLimits from "./policy/managedLimits.ts";
@@ -899,8 +901,12 @@ const layerRuntimeCoreDependenciesBase = Layer.mergeAll(
     Effect.gen(function* () {
       const webhooks = yield* OutboundWebhookService.OutboundWebhookService;
       const spine = yield* OrchestrationEventSpine.OrchestrationEventSpine;
+      const pings = yield* ThreadPings.ThreadPingService;
+      const watches = yield* ThreadEventWatches.ThreadEventSubscriptionReactor;
       yield* webhooks.start();
       yield* spine.start();
+      yield* pings.start();
+      yield* watches.start();
     }),
   ).pipe(Layer.provide(OrchestrationEventSpine.layer), Layer.provide(ProjectionStoreV2.layer)),
   ProviderUsageLimitsIngestion.layer,

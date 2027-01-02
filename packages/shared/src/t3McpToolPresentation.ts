@@ -231,6 +231,12 @@ const T3_MCP_TOOLS: Readonly<Record<string, T3McpToolDefinition>> = {
   t3_thread_unlink: tool(["Unlink", "Unlinking", "Unlinked", "a T3 thread"], "thread-update"),
   t3_thread_note: tool(["Update", "Updating", "Updated", "the thread note"], "thread-update"),
   t3_thread_note_read: tool(["Read", "Reading", "Read", "the thread note"], "thread-read"),
+  t3_thread_ping: tool(["Update", "Updating", "Updated", "a thread ping"], "thread-update"),
+  t3_thread_ping_send: tool(["Ping", "Pinging", "Pinged", "a T3 thread"], "thread-send"),
+  t3_thread_ping_read: tool(["Read", "Reading", "Read", "thread pings"], "thread-read"),
+  t3_event_watch: tool(["Watch", "Watching", "Watched", "a T3 thread"], "thread-update"),
+  t3_event_watch_list: tool(["List", "Listing", "Listed", "thread watches"], "thread-list"),
+  t3_event_watch_remove: tool(["Remove", "Removing", "Removed", "a thread watch"], "thread-update"),
   t3_orchestration_roster: tool(
     ["Read", "Reading", "Read", "the orchestration roster"],
     "thread-list",
@@ -522,6 +528,14 @@ const ACTION_TOOLS: Readonly<Record<string, (action: string) => string | undefin
   t3_pending_request: (action) => `t3_pending_request_${action}`,
   t3_thread_link: (action) => (action === "unlink" ? "t3_thread_unlink" : undefined),
   t3_thread_note: (action) => (action === "read" ? "t3_thread_note_read" : undefined),
+  t3_thread_ping: (action) =>
+    action === "send"
+      ? "t3_thread_ping_send"
+      : action === "list" || action === "read"
+        ? "t3_thread_ping_read"
+        : undefined,
+  t3_event_watch: (action) =>
+    action === "list" || action === "remove" ? `t3_event_watch_${action}` : undefined,
   t3_thread_transfer: (action) =>
     ({ fork: "t3_thread_fork", merge_back: "t3_thread_merge_back", status: "t3_thread_transfers" })[
       action

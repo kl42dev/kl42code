@@ -22,6 +22,7 @@ import { ProjectToolkit } from "./toolkits/project/tools.ts";
 import { PullRequestsToolkit } from "./toolkits/pullRequests/tools.ts";
 import { ThemeToolkit } from "./toolkits/theme/tools.ts";
 import { ThreadToolkit } from "./toolkits/thread/tools.ts";
+import { ThreadPingToolkit } from "./toolkits/threadPing/tools.ts";
 import { ToolSearchToolkit } from "./toolkits/toolSearch/tools.ts";
 import { WorktreeToolkit } from "./toolkits/worktree/tools.ts";
 
@@ -48,6 +49,7 @@ const declarations = {
   ...PullRequestsToolkit.tools,
   ...ThemeToolkit.tools,
   ...ThreadToolkit.tools,
+  ...ThreadPingToolkit.tools,
   ...ToolSearchToolkit.tools,
   ...WorktreeToolkit.tools,
 };
@@ -106,6 +108,7 @@ const groups = {
     descriptor("t3_thread_launch", "write", "work", live),
     descriptor("t3_thread_link", "write", "resource", live),
     descriptor("t3_thread_note", "mixed", "depends_on_action", live, input),
+    descriptor("t3_thread_ping", "mixed", "depends_on_action", live, mode, origin, input),
     descriptor("t3_orchestration_roster", "read", "none"),
     descriptor("t3_thread_search", "read", "none"),
     descriptor("t3_thread_organize", "write", "resource", live, mode, origin),
@@ -122,6 +125,7 @@ const groups = {
     descriptor("schedule_task", "mixed", "depends_on_action", live, input),
     descriptor("delete_scheduled_task", "write", "resource", live, mode, origin),
     descriptor("run_scheduled_task_now", "write", "work", live, mode, origin),
+    descriptor("t3_event_watch", "mixed", "depends_on_action", live, mode, origin, input),
   ],
   projects: [
     descriptor("t3_project_list", "read", "none"),

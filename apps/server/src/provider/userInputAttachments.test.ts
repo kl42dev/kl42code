@@ -17,6 +17,8 @@ import * as ServerConfig from "../config.ts";
 import * as DocumentText from "./DocumentText.ts";
 import { extractDocumentText } from "./documentTextWorker.ts";
 import * as OutboundWebhookService from "../outboundWebhooks/OutboundWebhookService.ts";
+import * as ThreadEventWatches from "../threadPings/ThreadEventSubscriptionReactor.ts";
+import * as ThreadPings from "../threadPings/ThreadPingService.ts";
 import * as Cleanup from "../orchestration-v2/ResourceCleanupService.ts";
 import * as DeviceService from "../device/DeviceService.ts";
 import * as TerminalManager from "../terminal/Manager.ts";
@@ -507,6 +509,8 @@ describe("question answer paths", () => {
                 Layer.mock(DeviceService.DeviceService)({}),
                 Layer.mock(ScheduledTaskService.ScheduledTaskService)({}),
                 Layer.mock(OutboundWebhookService.OutboundWebhookService)({}),
+                Layer.mock(ThreadPings.ThreadPingService)({}),
+                Layer.mock(ThreadEventWatches.ThreadEventSubscriptionReactor)({}),
               ),
             ),
           ),

@@ -3,6 +3,7 @@ import {
   CommandId,
   ContextTransferId,
   EnvironmentId,
+  MessageId,
   NodeId,
   type OrchestrationV2Run,
   RunId,
@@ -186,6 +187,58 @@ it.layer(realOrchestratorTools())("work a link starts", (it) => {
       // Reads are not fenced.
       const read = yield* call(laptop, "t3_thread_read", { threadId: users });
       assert.equal(read.isError, false, JSON.stringify(read.content));
+    }),
+  );
+
+  it.effect("a link's thread pings and watches only that link's threads", () =>
+    Effect.gen(function* () {
+      const users = yield* usersOwnThread;
+      // Mid-turn, as an agent that calls a tool is.
+      const from = ThreadId.make("thread:laptop-pings");
+      yield* (yield* Orchestrator.OrchestratorV2).dispatch({
+        type: "thread.create",
+        commandId: CommandId.make("create:laptop-pings"),
+        threadId: from,
+        projectId,
+        title: "Pings from the laptop",
+        modelSelection: { instanceId, model: "gpt-5" },
+        runtimeMode: "auto",
+        interactionMode: "default",
+        branch: null,
+        worktreePath: null,
+        initialMessage: {
+          messageId: MessageId.make("message:laptop-pings"),
+          text: "Coordinate the release",
+          attachments: [],
+        },
+        linkOrigin: { sessionId: "laptop", label: "T3 Code · laptop", access: "auto" },
+        createdBy: "agent",
+        creationSource: "mcp",
+      });
+      const sibling = yield* launch(laptop, "The laptop's other thread");
+      const agent: McpInvocationContext.McpInvocationScope = {
+        environmentId: laptop.environmentId,
+        requestNamespace: "provider-session:pings",
+        thread: {
+          threadId: from,
+          providerSessionId: "provider-session:pings",
+          providerInstanceId: instanceId,
+        },
+        client: undefined,
+        capabilities: new Set(["orchestration"]),
+        issuedAt: 0,
+      };
+      const ping = (threadId: ThreadId) =>
+        call(agent, "t3_thread_ping", { action: "send", threadId, why: "Run the migration." });
+      const watch = (threadId: ThreadId) =>
+        call(agent, "t3_event_watch", { action: "add", threadId, events: ["thread.idle"] });
+
+      assert.equal(failureCode(yield* ping(users)), "capability_denied");
+      assert.equal(failureCode(yield* watch(users)), "capability_denied");
+      const sent = yield* ping(sibling);
+      assert.equal(sent.isError, false, JSON.stringify(sent.content));
+      const watched = yield* watch(sibling);
+      assert.equal(watched.isError, false, JSON.stringify(watched.content));
     }),
   );
 

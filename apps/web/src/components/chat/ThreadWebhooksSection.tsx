@@ -70,6 +70,7 @@ function ThreadWebhooks({ environmentId, threadId }: ThreadProps) {
       <ThreadDetailsSection
         headingId="thread-details-webhooks-heading"
         title={gt("Webhooks")}
+        data-thread-webhooks-panel
         actions={
           <>
             {canWrite ? (

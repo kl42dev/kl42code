@@ -37,6 +37,8 @@ import { ScheduledTaskService } from "../../scheduledTasks/ScheduledTaskService.
 import { SecretRequests } from "../../secrets/SecretRequests.ts";
 import { ServerSettingsService } from "../../serverSettings.ts";
 import { SourceControlRepositoryService } from "../../sourceControl/SourceControlRepositoryService.ts";
+import { ThreadEventSubscriptionReactor } from "../../threadPings/ThreadEventSubscriptionReactor.ts";
+import { ThreadPingService } from "../../threadPings/ThreadPingService.ts";
 import { GitVcsDriver } from "../../vcs/GitVcsDriver.ts";
 import { VcsStatusBroadcaster } from "../../vcs/VcsStatusBroadcaster.ts";
 import { DocumentText } from "../../provider/DocumentText.ts";
@@ -84,6 +86,8 @@ export const toolHandlerServices = Layer.mergeAll(
   Layer.mock(ThreadIssueService)({}),
   Layer.mock(ThreadLaunchService)({}),
   Layer.mock(ThreadManagementService)({}),
+  Layer.mock(ThreadEventSubscriptionReactor)({}),
+  Layer.mock(ThreadPingService)({}),
   Layer.mock(ThreadSearch)({}),
   Layer.mock(VcsStatusBroadcaster)({}),
 ).pipe(Layer.provideMerge(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)));

@@ -153,6 +153,17 @@ const createFixtureSource = Effect.fn("createMigrateDevDbFixtureSource")(functio
           VALUES ('whk_1', 'evt_1', 'thread.idle', '{}', 'pending', '2026-08-01', '2026-08-01')`;
         yield* sql`INSERT INTO orchestration_event_spine (id, sequence, updated_at)
           VALUES (1, 1, '2026-08-01')`;
+        yield* sql`INSERT INTO thread_pings
+          (ping_id, target_thread_id, source_kind, who, why, created_at, updated_at)
+          VALUES ('png_1', 'stopped-thread', 'hook', 'CI', 'Build failed', '2026-08-01',
+            '2026-08-01')`;
+        yield* sql`INSERT INTO thread_event_subscriptions
+          (subscription_id, subscriber_thread_id, target_thread_id, events_json, created_at,
+            expires_at)
+          VALUES ('evw_1', 'stopped-thread', 'other-thread', '["thread.idle"]', '2026-08-01',
+            '2099-08-01')`;
+        yield* sql`INSERT INTO thread_wake_state (thread_id, paused_reason, paused_at)
+          VALUES ('stopped-thread', 'user', '2026-08-01')`;
         yield* sql`INSERT INTO auth_personal_host_enrollments
           (enrollment_id, enrollment_json, challenge_digest, relay_revision)
           VALUES ('personal-1', '{}', 'digest', 1)`;
@@ -245,6 +256,7 @@ it.layer(NodeServices.layer)("migrate-dev-db", (it) => {
             tasks: number;
             webhooks: number;
             outboundWebhooks: number;
+            pings: number;
             transfers: number;
             links: number;
             personalHosts: number;
@@ -262,6 +274,9 @@ it.layer(NodeServices.layer)("migrate-dev-db", (it) => {
               (SELECT COUNT(*) FROM outbound_webhooks) +
                 (SELECT COUNT(*) FROM outbound_webhook_deliveries) +
                 (SELECT COUNT(*) FROM orchestration_event_spine) AS outboundWebhooks,
+              (SELECT COUNT(*) FROM thread_pings) +
+                (SELECT COUNT(*) FROM thread_event_subscriptions) +
+                (SELECT COUNT(*) FROM thread_wake_state) AS pings,
               (SELECT COUNT(*) FROM orchestration_v2_projection_context_transfers) AS transfers,
               (SELECT COUNT(*) FROM peer_environment_links) AS links,
               (SELECT COUNT(*) FROM auth_personal_host_enrollments) +
@@ -316,6 +331,7 @@ it.layer(NodeServices.layer)("migrate-dev-db", (it) => {
         tasks: 0,
         webhooks: 0,
         outboundWebhooks: 0,
+        pings: 0,
         transfers: 0,
         links: 0,
         personalHosts: 0,

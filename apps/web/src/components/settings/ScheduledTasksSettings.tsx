@@ -212,6 +212,7 @@ const EMPTY_DRAFT: DraftState = {
   replayKey: "",
   coalesceKey: "",
   coalesceWindowSeconds: "",
+  leavesPings: false,
   filters: [],
   savedFilters: [],
 };
@@ -2109,47 +2110,51 @@ function ScheduledTaskEditorForm({
                 <p className="text-xs text-muted-foreground">
                   <T>Requests with the same key run only once within 7 days.</T>
                 </p>
-                <Field
-                  label={gt("Coalesce key")}
-                  hint={gt("template, optional")}
-                  htmlFor="scheduled-task-coalesce-key"
-                >
-                  <Input
-                    id="scheduled-task-coalesce-key"
-                    placeholder="{{body.id}}"
-                    value={draft.coalesceKey}
-                    onChange={(event) =>
-                      setDraft((current) => ({ ...current, coalesceKey: event.target.value }))
-                    }
-                  />
-                </Field>
-                <Field
-                  label={gt("Coalesce window")}
-                  hint={gt("seconds, 10–3600")}
-                  htmlFor="scheduled-task-coalesce-window"
-                >
-                  <Input
-                    id="scheduled-task-coalesce-window"
-                    type="number"
-                    nativeInput
-                    min={10}
-                    max={3600}
-                    placeholder="120"
-                    value={draft.coalesceWindowSeconds}
-                    onChange={(event) =>
-                      setDraft((current) => ({
-                        ...current,
-                        coalesceWindowSeconds: event.target.value,
-                      }))
-                    }
-                  />
-                </Field>
-                <p className="text-xs text-muted-foreground">
-                  <T>
-                    Coalescing runs the latest payload once when the window from the first delivery
-                    closes. Empty keys run normally.
-                  </T>
-                </p>
+                {draft.leavesPings ? null : (
+                  <>
+                    <Field
+                      label={gt("Coalesce key")}
+                      hint={gt("template, optional")}
+                      htmlFor="scheduled-task-coalesce-key"
+                    >
+                      <Input
+                        id="scheduled-task-coalesce-key"
+                        placeholder="{{body.id}}"
+                        value={draft.coalesceKey}
+                        onChange={(event) =>
+                          setDraft((current) => ({ ...current, coalesceKey: event.target.value }))
+                        }
+                      />
+                    </Field>
+                    <Field
+                      label={gt("Coalesce window")}
+                      hint={gt("seconds, 10–3600")}
+                      htmlFor="scheduled-task-coalesce-window"
+                    >
+                      <Input
+                        id="scheduled-task-coalesce-window"
+                        type="number"
+                        nativeInput
+                        min={10}
+                        max={3600}
+                        placeholder="120"
+                        value={draft.coalesceWindowSeconds}
+                        onChange={(event) =>
+                          setDraft((current) => ({
+                            ...current,
+                            coalesceWindowSeconds: event.target.value,
+                          }))
+                        }
+                      />
+                    </Field>
+                    <p className="text-xs text-muted-foreground">
+                      <T>
+                        Coalescing runs the latest payload once when the window from the first
+                        delivery closes. Empty keys run normally.
+                      </T>
+                    </p>
+                  </>
+                )}
                 <div className="flex items-center justify-between gap-4">
                   <div className="min-w-0 space-y-1">
                     <Label htmlFor="scheduled-task-signature">

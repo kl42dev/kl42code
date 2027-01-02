@@ -198,6 +198,7 @@ describe("webhook route", () => {
       [{ _tag: "not_found" }, 404, "not_found"],
       [{ _tag: "rejected_signature" }, 401, "rejected_signature"],
       [{ _tag: "disabled" }, 409, "disabled"],
+      [{ _tag: "target_unavailable" }, 409, "target_unavailable"],
       [{ _tag: "blocked_by_policy" }, 403, "blocked_by_policy"],
       [{ _tag: "rate_limited", outcome: "rate_limited" }, 429, "rate_limited"],
       [{ _tag: "rate_limited", outcome: "queue_full" }, 429, "queue_full"],
@@ -209,7 +210,8 @@ describe("webhook route", () => {
         const response = await handler(post("/api/hooks/id/tok", "{}"));
         expect(response.status).toBe(status);
         expect(response.headers.get("x-t3-hook-outcome")).toBe(outcome);
-        if (status === 429) expect(await response.json()).toEqual({ error: outcome });
+        if (status === 429 || outcome === "target_unavailable")
+          expect(await response.json()).toEqual({ error: outcome });
       } finally {
         await dispose();
       }

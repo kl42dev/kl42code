@@ -14,6 +14,10 @@ function key(template: string | undefined, request: WebhookRequest): string {
     : NodeCrypto.createHash("sha256").update(rendered.prompt).digest("hex");
 }
 
+/** The task's own name for an event, or "" when it has none or the request lacks the field. */
+export const webhookReplayKey = (task: ScheduledTask, request: WebhookRequest) =>
+  key(task.schedule.type === "webhook" ? task.schedule.dedupe?.replayKey : undefined, request);
+
 export const releaseWebhookReplay = Effect.fn("ScheduledTaskService.releaseWebhookReplay")(
   function* (deliveryId: string) {
     const sql = yield* SqlClient.SqlClient;
@@ -41,6 +45,22 @@ const claimReplayKey = Effect.fn(function* (
   yield* sql`INSERT INTO scheduled_task_webhook_replay_keys (task_id, replay_key, delivery_id, expires_at)
     VALUES (${taskId}, ${replayKey}, ${deliveryId}, ${now + 7 * 24 * 60 * 60 * 1000})`;
 });
+
+/** Atomically claims a configured replay key for seven days; returns false when already active. */
+export const claimWebhookReplayKey = Effect.fn("ScheduledTaskService.claimWebhookReplayKey")(
+  function* (taskId: string, replayKey: string, deliveryId: string, now: number) {
+    if (replayKey === "") return true;
+    const sql = yield* SqlClient.SqlClient;
+    yield* sql`DELETE FROM scheduled_task_webhook_replay_keys WHERE expires_at <= ${now}`;
+    const rows = yield* sql<{ readonly delivery_id: string }>`
+      INSERT INTO scheduled_task_webhook_replay_keys (task_id, replay_key, delivery_id, expires_at)
+      VALUES (${taskId}, ${replayKey}, ${deliveryId}, ${now + 7 * 24 * 60 * 60 * 1000})
+      ON CONFLICT (task_id, replay_key) DO NOTHING
+      RETURNING delivery_id
+    `;
+    return rows.length > 0;
+  },
+);
 
 export const acceptWebhookDedupe = Effect.fn("ScheduledTaskService.acceptWebhookDedupe")(function* (
   task: ScheduledTask,
