@@ -624,10 +624,13 @@ export async function resumeAfterStop(files: Files) {
   });
   const staleRefusal = await refusal(second);
   await second.exit();
-  const released = controlRows(files.intake);
 
   await using third = await startWorker(files);
   await open(third, { conversations, generation: 1 });
+  // T3 records A's interrupted run, as it must before anything of this store is placed again.
+  const [run] = (await third.call<{ interrupted: InterruptedRun[] }>("recover")).interrupted;
+  await recordRuns(files.intake, [await third.call<KeylessReport>("report", { run })]);
+  const released = controlRows(files.intake);
   await third.call("resume");
   await third.call("submit", { conversation: "c1", request: "release", kind: "continue" });
   await third.call("idle");

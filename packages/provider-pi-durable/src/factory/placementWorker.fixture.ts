@@ -44,7 +44,8 @@ interface WorkerConfig {
   readonly instanceId: string;
 }
 type Command = { readonly id: number; readonly cmd: string } & Record<string, unknown>;
-type Barrier = { path: string; sql: string; when: "before" | "after"; fifo: string };
+// `locked`: only while this process holds T3's control lock, as a fenced native COMMIT does and a read never does.
+type Barrier = { path: string; sql: string; when: "before" | "after"; fifo: string; locked?: true };
 
 const config: WorkerConfig = JSON.parse(process.argv[2] ?? "");
 // Written synchronously, so the parent sees an event even while this process blocks inside SQLite.
@@ -52,6 +53,7 @@ const emit = (value: object) => NodeFS.writeSync(1, `${JSON.stringify(value)}\n`
 
 let barrier: Barrier | undefined;
 let controlLocks = 0;
+let locked = false;
 // Statements this process prepares on T3's file that name its recorded runs.
 let runReads = 0;
 const prepare = NodeSqlite.DatabaseSync.prototype.prepare;
@@ -62,7 +64,12 @@ NodeSqlite.DatabaseSync.prototype.prepare = function (this: NodeSqlite.DatabaseS
 const exec = NodeSqlite.DatabaseSync.prototype.exec;
 NodeSqlite.DatabaseSync.prototype.exec = function (this: NodeSqlite.DatabaseSync, sql: string) {
   if (sql === "BEGIN IMMEDIATE" && this.location() === config.intake) controlLocks++;
-  const hit = barrier?.sql === sql && this.location() === barrier.path ? barrier : undefined;
+  if (this.location() === config.intake && (sql === "BEGIN IMMEDIATE" || sql === "ROLLBACK"))
+    locked = sql === "BEGIN IMMEDIATE";
+  const hit =
+    barrier?.sql === sql && this.location() === barrier.path && (!barrier.locked || locked)
+      ? barrier
+      : undefined;
   if (hit !== undefined) barrier = undefined;
   const wait = () => {
     emit({ event: "barrier" });
@@ -445,6 +452,27 @@ const handlers: Record<string, (command: Command) => unknown> = {
     observation.detach();
   },
   release: (command) => gate(String(command.label)).resolve(),
+  /** Releases `label` and waits for `conversation`'s generation to end, while other conversations stay busy. */
+  async releaseToEnd(command) {
+    const id = conversation(command.conversation).id;
+    const ended = Promise.withResolvers<void>();
+    const observation = open().observeCommits({
+      advance({ changes }) {
+        for (const change of changes)
+          if (
+            change.type === "task" &&
+            change.value.kind === "pi.generation" &&
+            change.value.conversationId === id &&
+            change.value.state.status === "terminal"
+          )
+            ended.resolve();
+      },
+      end() {},
+    });
+    gate(String(command.label)).resolve();
+    await ended.promise;
+    observation.detach();
+  },
   barrier: (command) => {
     barrier = command.barrier as Barrier;
   },

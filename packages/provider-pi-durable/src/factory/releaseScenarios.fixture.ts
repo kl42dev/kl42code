@@ -315,7 +315,7 @@ export async function pendingRetry(files: Files, deadline: "future" | "due") {
   }
   const gate = fifo(files, "gate");
   await third.call("barrier", {
-    barrier: { path: files.session, sql: "COMMIT", when: "after", fifo: gate },
+    barrier: { path: files.session, sql: "COMMIT", when: "after", fifo: gate, locked: true },
   });
   void release(third, permit(run)).catch(() => undefined);
   // The writer is blocked right after the native COMMIT, so it cannot reply or reach a model call before the kill.
@@ -441,48 +441,8 @@ export async function ordinaryFailure(files: Files) {
   const freshAfterEmpty = users(await trace(worker)).at(-1);
 
   const failure3 = await fail("c3", "A3");
-  await worker.call("note", {
-    conversation: "c3",
-    request: exclusionRequestId("after-failure", failure3.taskId as never),
-  });
-  const collision = await advance(worker, "c3", failure3.taskId);
-
-  const failure5 = await fail("c5", "A5");
-  const afterTool = await advance(worker, "c5", failure5.taskId);
-  // A stored advance record past a tool round, with exact omissions, never replays.
-  await worker.call("forge", {
-    conversation: "c5",
-    request: exclusionRequestId("after-failure", failure5.taskId as never),
-    includeToolCalls: true,
-    kind: "t3.factory.after-failure",
-    data: {
-      conversationId: ids.c5,
-      taskId: failure5.taskId,
-      reason: "model_error",
-      first: failure5.first,
-      last: null,
-      queued: [],
-    },
-  });
-  const forgedAfterTool = await advance(worker, "c5", failure5.taskId);
-  // An exact advance record that names another conversation never replays.
   const failure6 = await fail("c6", "A6");
-  await worker.call("forge", {
-    conversation: "c6",
-    request: exclusionRequestId("after-failure", failure6.taskId as never),
-    kind: "t3.factory.after-failure",
-    data: {
-      conversationId: ids.c5,
-      taskId: failure6.taskId,
-      reason: "model_error",
-      first: failure6.first,
-      last: null,
-      queued: [],
-    },
-  });
-  const otherConversation = await advance(worker, "c6", failure6.taskId);
-
-  const stranded = [];
+  const strandedFailures = [];
   for (const n of [7, 8]) {
     const conversation = "c" + n;
     const label = "A" + n;
@@ -496,20 +456,7 @@ export async function ordinaryFailure(files: Files) {
     const failure = await worker.call<{ taskId: number; first: number }>("failure", {
       conversation,
     });
-    await worker.call("forge", {
-      conversation,
-      request: exclusionRequestId("after-failure", failure.taskId as never),
-      kind: "t3.factory.after-failure",
-      data: {
-        conversationId: ids[conversation],
-        taskId: failure.taskId,
-        reason: "model_error",
-        first: failure.first,
-        last: null,
-        queued: n === 7 ? [] : [old],
-      },
-    });
-    stranded.push(await advance(worker, conversation, failure.taskId));
+    strandedFailures.push({ n, conversation, old, failure });
   }
   // A queued summary can be applied without starting another run, leaving the failure visible to Pi.
   const c9 = { conversation: "c9" };
@@ -541,6 +488,64 @@ export async function ordinaryFailure(files: Files) {
   await worker.call("idle");
   const again = await advance(worker, "c10", mixed.taskId);
   const failure4 = await fail("c4", "A4");
+  // Each parks its conversation, which holds every later placement in this store; a done write still lands.
+  const failure5 = await fail("c5", "A5");
+  await worker.call("note", {
+    conversation: "c3",
+    request: exclusionRequestId("after-failure", failure3.taskId as never),
+  });
+  const collision = await advance(worker, "c3", failure3.taskId);
+
+  const afterTool = await advance(worker, "c5", failure5.taskId);
+  // A stored advance record past a tool round, with exact omissions, never replays.
+  await worker.call("forge", {
+    conversation: "c5",
+    request: exclusionRequestId("after-failure", failure5.taskId as never),
+    includeToolCalls: true,
+    kind: "t3.factory.after-failure",
+    data: {
+      conversationId: ids.c5,
+      taskId: failure5.taskId,
+      reason: "model_error",
+      first: failure5.first,
+      last: null,
+      queued: [],
+    },
+  });
+  const forgedAfterTool = await advance(worker, "c5", failure5.taskId);
+  // An exact advance record that names another conversation never replays.
+  await worker.call("forge", {
+    conversation: "c6",
+    request: exclusionRequestId("after-failure", failure6.taskId as never),
+    kind: "t3.factory.after-failure",
+    data: {
+      conversationId: ids.c5,
+      taskId: failure6.taskId,
+      reason: "model_error",
+      first: failure6.first,
+      last: null,
+      queued: [],
+    },
+  });
+  const otherConversation = await advance(worker, "c6", failure6.taskId);
+
+  const stranded = [];
+  for (const { n, conversation, old, failure } of strandedFailures) {
+    await worker.call("forge", {
+      conversation,
+      request: exclusionRequestId("after-failure", failure.taskId as never),
+      kind: "t3.factory.after-failure",
+      data: {
+        conversationId: ids[conversation],
+        taskId: failure.taskId,
+        reason: "model_error",
+        first: failure.first,
+        last: null,
+        queued: n === 7 ? [] : [old],
+      },
+    });
+    stranded.push(await advance(worker, conversation, failure.taskId));
+  }
   await worker.call("writer", { change: { epoch: "" } });
   const emptyEpoch = await advance(worker, "c4", failure4.taskId);
   // A writer whose own facts contradict its control never advances.
@@ -951,14 +956,6 @@ export async function forgedRecords(files: Files) {
   await first.call("resume");
   await first.call("submit", { conversation: "c12", request: "A12" });
   await first.call("idle");
-  await first.call("submit", { conversation: "c3", request: "F3" });
-  await first.next("entered");
-  await first.call("submit", { conversation: "c3", request: "G3" });
-  await first.call("release", { label: "F3+tool" });
-  await first.call("idle");
-  const failure = await first.call<{ taskId: number; first: number }>("failure", {
-    conversation: "c3",
-  });
   for (const [conversation, request] of [
     ["c1", "B1"],
     ["c2", "B2"],
@@ -975,6 +972,14 @@ export async function forgedRecords(files: Files) {
     await first.call("submit", { conversation, request });
     await first.next("entered");
   }
+  // c3 fails after every other run was placed: from then on nothing of this store is placed.
+  await first.call("submit", { conversation: "c3", request: "F3" });
+  await first.next("entered");
+  await first.call("submit", { conversation: "c3", request: "G3" });
+  await first.call("releaseToEnd", { label: "F3+tool", conversation: "c3" });
+  const failure = await first.call<{ taskId: number; first: number }>("failure", {
+    conversation: "c3",
+  });
   await first.call("submit", { conversation: "c1", request: "C1" });
   await first.call("submit", { conversation: "c5", request: "C5" });
   await first.call("compacted", { conversation: "c12" });
@@ -996,16 +1001,23 @@ export async function forgedRecords(files: Files) {
         (found) => found.run.conversationId === run.conversationId && found.run.first === run.first,
       )!,
     );
-  const note = (conversation: string, kind: string, taskId: number, data: object, edits?: object) =>
-    second.call("note", {
-      conversation,
+  // c3's and c6's parked queues hold every queue of this store, so no real release moves.
+  const drained = await release(second, permit(run12!));
+  const released = await release(second, permit(run4!));
+  await second.exit();
+
+  // Written around the fence, which refuses a release-kind entry in a held store; each omits its range's model entries.
+  await using forger = await startWorker(files);
+  const { storeIncarnation, storageId } = run1!;
+  const note = (conversation: string, kind: string, taskId: number, data: object) =>
+    forger.call("unfenced", {
+      conversationId: conversations[conversation],
       request: exclusionRequestId(
         kind === "release" ? "release" : "after-failure",
         taskId as never,
       ),
       kind: `t3.factory.${kind}`,
-      data,
-      edits,
+      data: kind === "release" ? { storeIncarnation, storageId, ...data } : data,
     });
   const bound = (run: InterruptedRun, last: number) => ({
     conversationId: run.conversationId,
@@ -1016,9 +1028,7 @@ export async function forgedRecords(files: Files) {
     core: coreOf(run),
   });
   await note("c1", "release", run1!.taskId, bound(run1!, 0));
-  await note("c2", "release", run2!.taskId, bound(run2!, run2!.first), [
-    { target: run2!.first, action: "omit" },
-  ]);
+  await note("c2", "release", run2!.taskId, bound(run2!, run2!.first));
   await note("c3", "after-failure", failure.taskId, {
     conversationId: 123456,
     taskId: failure.taskId,
@@ -1036,25 +1046,20 @@ export async function forgedRecords(files: Files) {
     digest: string | null = run.queueDigest,
   ) => {
     const { conversationId, taskId, reason, inputs, queued, toolCalls } = run;
-    return second.call("forge", {
-      conversation,
-      request: exclusionRequestId("release", taskId),
-      kind: "t3.factory.release",
-      data: {
-        permissionId: "permission-1",
-        actor: "person-1",
-        ...OPEN_CLAIM,
-        conversationId,
-        taskId,
-        reason,
-        first: start,
-        last,
-        ...(digest !== null && { queueDigest: digest }),
-        inputs,
-        queued,
-        toolCalls,
-        core: coreOf({ ...run, first: start as never }),
-      },
+    return note(conversation, "release", taskId, {
+      permissionId: "permission-1",
+      actor: "person-1",
+      ...OPEN_CLAIM,
+      conversationId,
+      taskId,
+      reason,
+      first: start,
+      last,
+      ...(digest !== null && { queueDigest: digest }),
+      inputs,
+      queued,
+      toolCalls,
+      core: coreOf({ ...run, first: start as never }),
     });
   };
   await forge("c5", run5!, run5!.first);
@@ -1063,9 +1068,7 @@ export async function forgedRecords(files: Files) {
   await forge("c9", run9!, run9!.first, run9!.last, null);
   await forge("c10", run10!, run10!.first, run10!.last, " ");
   await forge("c11", run11!, run11!.first, run11!.last, "queue-v1:" + "0".repeat(64));
-  const drained = await release(second, permit(run12!));
-  const released = await release(second, permit(run4!));
-  await second.exit();
+  await forger.exit();
 
   await using third = await startWorker(files);
   await open(third, { conversations, ...options });
@@ -1082,7 +1085,7 @@ export async function forgedRecords(files: Files) {
       interrupted: recovered.interrupted.map((run) => run.toolCalls.length),
       parked: recovered.parked.map((parked) => [parked.reason, parked.run?.reason]),
     },
-    released: released.outcome,
+    released,
     again: {
       interrupted: again.interrupted.length,
       parked: again.parked.map((parked) => [
@@ -1091,11 +1094,7 @@ export async function forgedRecords(files: Files) {
         parked.queued.length,
       ]),
     },
-    writeOnly: [
-      run12!.queued.length,
-      drained.outcome,
-      (await release(third, permit(run12!))).outcome,
-    ],
+    writeOnly: [run12!.queued.length, drained, await release(third, permit(run12!))],
     expected: [run1, run2, failure, run5, run7, run8, run9, run10, run11].map((run) => run!.taskId),
     refused: {
       inverted: await release(third, permit(run1!)),
@@ -1105,11 +1104,10 @@ export async function forgedRecords(files: Files) {
       shifted: await release(third, permit(run7!)),
       truncatedRecord: await release(third, permit(run8!)),
     },
-    // Both the empty queue and the drained compaction write retain a valid release.
     admits: await Promise.all(
       Object.keys(conversations).map((conversation) => third.call("admits", { conversation })),
     ),
-    replayed: (await replay4()).submissionId === released.submissionId,
+    replayed: await replay4(),
     malformed: {
       nanLimit: await malformed({ scanLimit: "NaN" }, replay4),
       infiniteLimit: await malformed({ scanLimit: "Infinity" }, replay4),
@@ -2156,8 +2154,8 @@ export async function queueOnlyRecord(files: Files) {
 
 /**
  * Storage written around the fence holds c2's release entry with exact authority but no core, or with T3's recorded
- * core under the retired `legacy` tag: c2's queue parks ambiguous, admits no fresh input and never replays, while c1's
- * recorded release stays valid.
+ * core under the retired `legacy` tag: c2's queue parks ambiguous and never replays, while c1's recorded release stays
+ * valid. Neither admits fresh input while c2 is not accounted for.
  */
 export async function corelessRelease(files: Files, legacy?: "release-core-v1") {
   await t3(files.intake, "establish", "established");
@@ -2247,5 +2245,99 @@ export async function corelessRelease(files: Files, legacy?: "release-core-v1") 
     ],
     replay: [await replay(run1), await replay(run2)],
     calls: (await trace(third)).calls,
+  };
+}
+
+export const HOLD_SHAPES = {
+  "ineligible-failure": { gated: ["A"], tools: ["A"], failing: ["A+tool"], replay: "unsafe" },
+  "unsafe-context": { gated: ["A+tool"], tools: ["A"], replay: "unsafe" },
+  "queued-without-failure": { afterRun: true },
+  unrecorded: { gated: ["A"] },
+};
+
+/**
+ * c2's writer died in X with Y kept and T3 recorded that run; c3 is idle. Then c1 is left as `shape` says with B kept,
+ * and the writer dies again. While c1 is not accounted for, no queue of the store starts, also after a reopen, and
+ * passive reads still answer. Once T3 records an interrupted c1, c3 takes fresh input and c2 releases Y, while c1's B
+ * waits for its own release and A never repeats.
+ */
+export async function sharedStorageHold(files: Files, shape: keyof typeof HOLD_SHAPES) {
+  await t3(files.intake, "establish", "established");
+  const requests = { requests: { c1: ["A", "B"], c2: ["X", "Y"], c3: ["Z"] } };
+  await using first = await startWorker(files);
+  await open(first, { gated: ["X"] });
+  const conversations: Record<string, unknown> = {};
+  for (const name of ["c1", "c2", "c3"]) conversations[name] = await first.call("create", { name });
+  await first.call("resume");
+  await first.call("submit", { conversation: "c2", request: "X" });
+  await first.next("entered");
+  await first.call("submit", { conversation: "c2", request: "Y" });
+  await first.kill();
+
+  await using second = await startWorker(files);
+  await open(second, { conversations, ...HOLD_SHAPES[shape] });
+  const x = (await recover(second)).interrupted[0]!;
+  await recordRecovered(files, second, x);
+  await second.call("resume");
+  await second.call("submit", { conversation: "c1", request: "A" });
+  await second.next("entered");
+  if (shape === "unsafe-context") await second.call("compacted", { conversation: "c1" });
+  await second.call("submit", { conversation: "c1", request: "B" });
+  if (shape === "ineligible-failure") {
+    await second.call("release", { label: "A" });
+    await second.call("idle");
+  }
+  await second.kill();
+
+  const name = (id: unknown) => Object.keys(conversations).find((key) => conversations[key] === id);
+  const held = async (worker: Worker) => {
+    const recovered = await recover(worker);
+    const waiting = {
+      interrupted: recovered.interrupted.map((run) => name(run.conversationId)).toSorted(),
+      parked: recovered.parked.map((queue) => [name(queue.conversationId), queue.reason]),
+      admits: await worker.call("admits", { conversation: "c3" }),
+      release: await release(worker, permit(x)),
+    };
+    // Fresh input placed around the writer's intake check still meets the fence.
+    const submitted = await worker.call<{ error?: string }>("submit", {
+      conversation: "c3",
+      request: "Z",
+    });
+    // The refusal event precedes the reply that reports it.
+    const placed =
+      submitted?.error === undefined ? "placed" : (await worker.next("refused")).reason;
+    return { ...waiting, placed, calls: (await trace(worker)).calls };
+  };
+  await using third = await startWorker(files);
+  await open(third, { conversations });
+  const before = await held(third);
+  await third.kill();
+
+  await using fourth = await startWorker(files);
+  await open(fourth, { conversations });
+  const reopened = await held(fourth);
+  await fourth.kill();
+  if (shape !== "unrecorded") return { held: before, reopened };
+
+  await using fifth = await startWorker(files);
+  await open(fifth, { conversations });
+  const runs = (await recover(fifth)).interrupted;
+  const a = runs.find((run) => run.conversationId === conversations.c1)!;
+  await recordRecovered(files, fifth, a);
+  await fifth.call("resume");
+  const accounted = {
+    admits: await fifth.call("admits", { conversation: "c3" }),
+    released: (await release(fifth, permit(x))).outcome,
+  };
+  await fifth.call("idle");
+  await fifth.call("submit", { conversation: "c3", request: "Z" });
+  await fifth.call("idle");
+  const waiting = (await fifth.call<Record<string, Receipt>>("state", requests)).B!.status;
+  const own = (await release(fifth, permit(a))).outcome;
+  await fifth.call("idle");
+  return {
+    held: before,
+    reopened,
+    accounted: { ...accounted, waiting, own, calls: (await trace(fifth)).calls },
   };
 }

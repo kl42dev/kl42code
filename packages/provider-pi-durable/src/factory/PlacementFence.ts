@@ -34,6 +34,7 @@ import {
   type OpenedFile,
 } from "./FactoryControlProof.ts";
 import { takeIssuedSurvey } from "./FactoryNativeReader.ts";
+import { RELEASE_KIND, storageHold, storageReader, type StoreScope } from "./FactoryStorageHold.ts";
 import {
   acknowledges,
   placedInputs,
@@ -51,8 +52,7 @@ export type ReservationProof = ReturnType<ReturnType<typeof reservationReader>["
 type Executor = Parameters<Parameters<NodeSqliteDatabase["transaction"]>[0]>[0];
 
 const BUSY_TIMEOUT_MS = 5000;
-/** The entry kind of a person's release of a kept queue; every one is admitted only for its exact claim. */
-export const RELEASE_KIND = "t3.factory.release";
+export { RELEASE_KIND, type StoreScope };
 
 const Reason = Schema.Literals([
   "held",
@@ -78,6 +78,8 @@ const Reason = Schema.Literals([
   // A release's run has no record T3 made for this store, or its core differs from that record.
   "run-unrecorded",
   "run-mismatch",
+  // Another conversation of this native storage is not accounted for, so no queue there starts.
+  "storage-held",
 ]);
 type PlacementRefusalReason = typeof Reason.Type;
 
@@ -140,7 +142,12 @@ export interface PlacementBinding {
 
 export type PlacementControl = ReturnType<typeof openPlacementControl>;
 const controls = new WeakSet<PlacementControl>();
-type Exclusive = (place: boolean, claims?: ReadonlyArray<unknown>, inputs?: InputGate) => Admit;
+type Exclusive = (
+  place: boolean,
+  claims?: ReadonlyArray<unknown>,
+  inputs?: InputGate,
+  hold?: Awaited<ReturnType<typeof storageHold>>,
+) => Admit;
 // Each control's lock for the fenced storages opened on it; never part of the control a caller holds.
 const exclusives = new WeakMap<PlacementControl, Exclusive>();
 
@@ -415,9 +422,20 @@ export function openPlacementControl(binding: PlacementBinding) {
   };
 
   let writable = false;
-  const exclusive: Exclusive = (place, claims, inputs) => (commit) =>
+  const exclusive: Exclusive = (place, claims, inputs, hold) => (commit) =>
     inside("BEGIN IMMEDIATE", () => {
       verdict(place, claims, true);
+      // Only a commit that starts work carries a hold, read before this transaction.
+      if (hold?.blocked) throw refuse("storage-held");
+      for (const key of hold?.interruptedKeys ?? []) {
+        try {
+          recordedRun(key);
+        } catch (error) {
+          if (isPlacementRefusal(error) && error.reason === "run-unrecorded")
+            throw refuse("storage-held");
+          throw error;
+        }
+      }
       // A mode=rw open can fall back to read-only, where BEGIN IMMEDIATE need not exclude Stop.
       // Prove the actual handle once inside the rollback-only transaction without changing a row.
       if (!writable) {
@@ -581,13 +599,10 @@ const advancesWork = (writes: Batch) =>
             write.value.startedAt === undefined &&
             write.value.restarts === undefined))),
   );
+// A queue starts only by placing a submission. Running work, summaries and enqueued input go on under a storage hold.
+const places = (write: Batch[number]) =>
+  write.type === "submission" && write.value.status === "placed";
 
-/** Which store a fenced storage is: its T3 file and instance, and the ID its trusted opener gave it. */
-export type StoreScope = Readonly<{
-  storeIncarnation: string;
-  instanceId: string;
-  storageId: string;
-}>;
 const fences = new WeakMap<Storage, { control: PlacementControl; scope: StoreScope }>();
 const receiptModes = new WeakMap<Storage, PlacedInputs>();
 /** The control that admits every commit of `storage`, when it was opened fenced. */
@@ -645,14 +660,18 @@ export async function openFencedSqliteStorage(
           : [],
       );
     const gate = placed?.gate(batches);
+    const hold =
+      claims.length > 0 || batches.flat().some(places)
+        ? await storageHold({ storage: native }, storageReader(native, context), scope, context)
+        : undefined;
     database.bindNext(
       claims.length > 0
         ? claims.every(
             (claim) => (claim as { storageId?: unknown } | null)?.storageId === storageId,
           )
-          ? exclusive(true, claims, gate)
+          ? exclusive(true, claims, gate, hold)
           : foreignRelease
-        : exclusive(batches.some(advancesWork), undefined, gate),
+        : exclusive(batches.some(advancesWork), undefined, gate, hold),
     );
     // Pi may commit only a prefix. It acknowledges each stored batch in order before the next commit.
     const result = commit(

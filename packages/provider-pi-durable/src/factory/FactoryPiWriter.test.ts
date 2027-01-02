@@ -1097,17 +1097,11 @@ it("recovers lost acknowledgements read-only on a paused store and defers fresh 
   for (const { record } of tasks) await native.harness.abortTask(record.id, world.context);
   for (const { record } of tasks) await native.harness.waitForTask(record.id, world.context);
   expect(world.runtime.calls()).toBe(2);
-  for (const [saved, through, index] of [
-    [a2, gate(), 0],
-    [side, sideGate, 1],
-  ] as const) {
-    expect(await catalog.deliver(saved, through)).toMatchObject({
-      outcome: "accepted",
-      delivery: { deliveryId: reserved[index]!.deliveryId },
-    });
-    await native.harness.waitForIdle(world.context);
-  }
-  expect(world.runtime.calls()).toBe(4);
+  // B's aborted run is interrupted and T3 never recorded it, so both still wait.
+  expect(await catalog.deliver(a2, gate())).toEqual(waiting);
+  expect(await catalog.deliver(side, sideGate)).toEqual(waiting);
+  expect(world.runtime.calls()).toBe(2);
+  // The side's binding commits before admission; its input waits.
   expect(await bindings(native)).toHaveLength(priorBindings.length + 1);
   expect(await status(1)).toBe("queued");
 
@@ -2741,18 +2735,17 @@ it.each(["one-at-a-time", "all"] as const)(
     expect(await native.scheduling()).toBe("running");
     const waiting = { outcome: "deferred", reason: "recovery-pending" };
     expect(await send("D")).toEqual(waiting);
-    // The lost acknowledgement recovers read-only, and an unrelated conversation takes fresh work.
+    // The lost acknowledgement recovers read-only; until T3 records the run, no conversation of the store takes fresh work.
     const b2 = deliveries.find((d) => d.requestId === "B2")!;
     expect(await send("B2")).toMatchObject({
       outcome: "accepted",
       delivery: { deliveryId: b2.deliveryId, nativeConversationId: conversationId },
     });
-    expect(await catalog.deliver(other, gate({}, "factory-b"))).toMatchObject(accepted);
-    await native.harness.waitForIdle(world.context);
+    expect(await catalog.deliver(other, gate({}, "factory-b"))).toEqual(waiting);
     expect(await send("D")).toEqual(waiting);
     expect(await state()).toEqual(before);
-    expect([seen, tool.count]).toEqual([[["X"]], 1]);
-    // Work elsewhere and a recovered lost reply leave the observed run intact; its tool call stays possible.
+    expect([seen, tool.count]).toEqual([[], 1]);
+    // A recovered lost reply leaves the observed run intact; its tool call stays possible.
     const observed = { storageId: "storage-1", run: run! };
     const record = await native.writer.attributeRun(observed);
     expect([
@@ -2773,6 +2766,11 @@ it.each(["one-at-a-time", "all"] as const)(
     expect(await recordReports(world, "observation-1", [record])).toBe("recorded");
     const reserved = catalog.inspect().deliveries.find((d) => d.requestId === "D")!;
     expect(reserved.state).toBe("reserved");
+    // Once T3 recorded the run, an unrelated conversation takes fresh work; this one waits for a person.
+    expect(await catalog.deliver(other, gate({}, "factory-b"))).toMatchObject(accepted);
+    await native.harness.waitForIdle(world.context);
+    expect(await send("D")).toEqual(waiting);
+    expect([seen, tool.count]).toEqual([[["X"]], 1]);
 
     // Settling live work left scheduling running. A second recovery requires reopening paused.
     if (followUpMode === "all") {
@@ -2825,8 +2823,9 @@ it("admits fresh input after an empty-queue release across restart, never over a
   const sent = Object.fromEntries(
     ["x1", "y1", "z1", "x2", "y2", "z2"].map((id) => [id, request(id, `logical-${id[0]}`)]),
   );
-  // The one input of the run T3 records is a real T3 receipt.
-  sent.x1 = (await claimedRequest(world, "x1", "logical-x")).request;
+  // The inputs of the runs T3 records are real T3 receipts; T3 claims y1 once x1's placement is acknowledged.
+  const x1 = await claimedRequest(world, "x1", "logical-x");
+  sent.x1 = x1.request;
   const deliver = (id: string) => native.writer.deliver(sent[id]!, check(sent[id]!));
   // z fails first: once x and y sleep in their retries the Harness is never idle again.
   const z = ((await deliver("z1")) as { nativeConversationId: ConversationId })
@@ -2834,7 +2833,11 @@ it("admits fresh input after an empty-queue release across restart, never over a
   await native.harness.waitForIdle(world.context);
   for (const id of ["x1", "y1"]) {
     const sleeping = retrySleeping(native.harness);
-    await deliver(id);
+    const placed = await deliver(id);
+    if (id === "x1") {
+      await acknowledgeDirect(world, x1, placed);
+      sent.y1 = (await claimedRequest(world, "y1", "logical-y")).request;
+    }
     await sleeping;
   }
   native = await world.openNative();
@@ -2844,10 +2847,13 @@ it("admits fresh input after an empty-queue release across restart, never over a
     [[], []],
   ]);
   const [x, y] = interrupted;
-  expect(await recordRuns(world, native, "observation-1", x!)).toBe("recorded");
+  expect(await recordRuns(world, native, "observation-1", x!, y!)).toBe("recorded");
   expect(await releaseQueued(releaseWriter(native), permit(x!), world.context)).toMatchObject({
     outcome: "released",
   });
+  // y's recorded run and z's visible failure leave the store accounted for, so x takes fresh input.
+  const placed = await deliver("x2");
+  await native.harness.waitForIdle(world.context);
   /** A record committed outside admission and the fence, as damaged storage could hold, omitting `[first, last]`. */
   const forge = async (
     harness: Harness,
@@ -2915,8 +2921,6 @@ it("admits fresh input after an empty-queue release across restart, never over a
   ]);
   for (const id of ["y2", "z2"]) await expect(deliver(id)).rejects.toThrow(recoveryPending);
   expect(await native.scheduling()).toBe("paused");
-  const placed = await deliver("x2");
-  await native.harness.waitForIdle(world.context);
   expect(await deliver("x2")).toEqual(placed);
   for (const id of ["y2", "z2"]) await expect(deliver(id)).rejects.toThrow(recoveryPending);
   expect(seen).toEqual([["x2"]]);
@@ -5249,7 +5253,8 @@ it("refuses to seed a genuine two-conversation survey whose queued admissions sh
   );
   seen.length = 0;
   const released = await releaseQueued(releaseWriter(native), permit(run!, "lease-2"), context);
-  expect(released).toEqual({ outcome: "refused", reason: "input-unproven" });
+  // The damaged conversation's queue holds the whole store before the release reaches its inputs.
+  expect(released).toEqual({ outcome: "refused", reason: "storage-held" });
   expect(seen).toEqual([]);
 });
 

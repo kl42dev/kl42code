@@ -10,6 +10,7 @@ import {
   CROSSED_CASES,
   crossedPair,
   forgedRecords,
+  HOLD_SHAPES,
   interruptedTool,
   mismatchedRecords,
   ordinaryFailure,
@@ -21,6 +22,7 @@ import {
   releasedStop,
   SCOPED_CASES,
   scopedStores,
+  sharedStorageHold,
   strandedQueue,
 } from "./releaseScenarios.fixture.ts";
 
@@ -247,7 +249,8 @@ it.skipIf(!hostSupported)(
         advanced: "released",
         replayed: "replayed",
         after: true,
-        reopened: true,
+        // Parked siblings hold the whole store after the reopen.
+        reopened: false,
         foreign: false,
       },
       parked: [
@@ -268,8 +271,6 @@ it.skipIf(!hostSupported)(
         "A2",
         "D2",
         "A3",
-        "A5",
-        "A5+tool",
         "A6",
         "old7",
         "A7",
@@ -283,6 +284,8 @@ it.skipIf(!hostSupported)(
         "compaction",
         "B10",
         "A4",
+        "A5",
+        "A5+tool",
       ],
     });
   },
@@ -488,9 +491,10 @@ it.skipIf(!hostSupported)(
           ["unsafe-context", "aborted"],
         ],
       },
-      released: "released",
+      // c3's and c6's parked queues hold every queue of the store, so c4 and c12 stay unreleased.
+      released: refused("storage-held"),
       again: {
-        interrupted: 0,
+        interrupted: 2,
         parked: [
           ["ambiguous-release", task1, 1],
           ["ambiguous-release", task2, 0],
@@ -504,7 +508,7 @@ it.skipIf(!hostSupported)(
           ["ambiguous-release", task11, 0],
         ],
       },
-      writeOnly: [1, "released", "replayed"],
+      writeOnly: [1, refused("storage-held"), refused("storage-held")],
       expected: [id, id, id, id, id, id, id, id, id],
       refused: {
         inverted: refused("collision"),
@@ -514,8 +518,8 @@ it.skipIf(!hostSupported)(
         shifted: refused("changed-identity"),
         truncatedRecord: refused("collision"),
       },
-      admits: [false, false, false, true, false, false, false, false, false, false, false, true],
-      replayed: true,
+      admits: [false, false, false, false, false, false, false, false, false, false, false, false],
+      replayed: refused("storage-held"),
       malformed: {
         nanLimit: refused("malformed"),
         infiniteLimit: refused("malformed"),
@@ -752,7 +756,8 @@ it.skipIf(!hostSupported).each([undefined, "release-core-v1"] as const)(
       released: "released",
       interrupted: 0,
       parked: [["c2", "ambiguous-release"]],
-      admits: [true, false],
+      // c2 is not accounted for, so c1 of the same store waits too.
+      admits: [false, false],
       replay: ["replayed", "changed-identity"],
       calls: [],
     });
@@ -893,6 +898,34 @@ it.skipIf(!hostSupported).each(Object.keys(SCOPED_CASES) as Array<keyof typeof S
         original: refused("wrong-store"),
         state: state(true),
       },
+    });
+  },
+);
+
+it.skipIf(!hostSupported).each(Object.keys(HOLD_SHAPES) as Array<keyof typeof HOLD_SHAPES>)(
+  "holds every queue of a store while one conversation is not accounted for: %s",
+  async (shape) => {
+    using files = fixtureFiles();
+    const held = {
+      interrupted: shape === "unrecorded" ? ["c1", "c2"] : ["c2"],
+      parked: shape === "unrecorded" ? [] : [["c1", shape]],
+      admits: false,
+      release: refused("storage-held"),
+      placed: "storage-held",
+      calls: [],
+    };
+    expect(await sharedStorageHold(files, shape)).toEqual({
+      held,
+      reopened: held,
+      ...(shape === "unrecorded" && {
+        accounted: {
+          admits: true,
+          released: "released",
+          waiting: "queued",
+          own: "released",
+          calls: ["Y", "Z", "B"],
+        },
+      }),
     });
   },
 );
