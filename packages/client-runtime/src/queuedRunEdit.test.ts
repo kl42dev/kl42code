@@ -1,12 +1,13 @@
 import { RunId } from "@t3tools/contracts";
 import { Atom, AtomRegistry } from "effect/reactivity";
-import { describe, expect, it } from "vite-plus/test";
+import { describe, expect, it, vi } from "vite-plus/test";
 
 import {
   makeQueuedRunEditStore,
   makeQueuedRunsAtom,
   queuedRunEditBlockedReason,
   resolveQueuedEditExit,
+  watchQueuedRunEditHold,
   type QueuedRunStatus,
 } from "./queuedRunEdit.ts";
 
@@ -290,4 +291,53 @@ describe("makeQueuedRunsAtom", () => {
     registry.set(detail, []);
     expect(exits).toEqual(["env:thread"]);
   });
+});
+
+it("repeats a queued edit hold while visible and renews immediately after reconnect", () => {
+  vi.useFakeTimers();
+  try {
+    let visible = true;
+    let connection: object | null = {};
+    let changed = () => {};
+    const send = vi.fn();
+    const close = watchQueuedRunEditHold({
+      read: () => (visible ? connection : null),
+      subscribe: (listener) => {
+        changed = listener;
+        return () => {
+          changed = () => {};
+        };
+      },
+      send,
+    });
+
+    expect(send.mock.calls).toEqual([[true]]);
+    vi.advanceTimersByTime(30_000);
+    expect(send.mock.calls).toEqual([[true], [true]]);
+
+    visible = false;
+    changed();
+    vi.advanceTimersByTime(90_000);
+    expect(send).toHaveBeenCalledTimes(2);
+    connection = {};
+    changed();
+    expect(send).toHaveBeenCalledTimes(2);
+
+    visible = true;
+    changed();
+    expect(send).toHaveBeenCalledTimes(3);
+    connection = null;
+    changed();
+    vi.advanceTimersByTime(30_000);
+    expect(send).toHaveBeenCalledTimes(3);
+    connection = {};
+    changed();
+    expect(send.mock.calls).toEqual([[true], [true], [true], [true]]);
+
+    close();
+    vi.advanceTimersByTime(30_000);
+    expect(send.mock.calls).toEqual([[true], [true], [true], [true], [false]]);
+  } finally {
+    vi.useRealTimers();
+  }
 });

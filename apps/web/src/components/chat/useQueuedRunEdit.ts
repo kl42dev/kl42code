@@ -3,6 +3,7 @@ import { thrownErrorMessage } from "@t3tools/client-runtime/errors";
 import { m } from "~/i18n/messages";
 import { useAtomValue } from "@effect/atom-react";
 import {
+  createQueuedRunEditHold,
   makeQueuedRunEditStore,
   makeQueuedRunsAtom,
 } from "@t3tools/client-runtime/queued-run-edit";
@@ -38,7 +39,8 @@ import {
   stripAttachmentOnlyBootstrapPrompt,
 } from "@t3tools/shared/composerContextReferences";
 import { Atom } from "effect/reactivity";
-import type { RefObject } from "react";
+import { useEffect, type RefObject } from "react";
+import { connectionAtomRuntime } from "../../connection/runtime";
 import { useAssetUrls } from "../../assets/assetUrls";
 import {
   queuedRunEditDraftId,
@@ -65,7 +67,7 @@ import type { TerminalContextDraft } from "../../lib/terminalContext";
 import type { ComposerSubmissionIntent } from "../../composer-logic";
 import type { ReviewCommentContext } from "../../reviewCommentContext";
 import { appAtomRegistry } from "../../rpc/atomRegistry";
-import { environmentServerConfigsAtom } from "../../state/server";
+import { environmentServerConfigsAtom, serverEnvironment } from "../../state/server";
 import {
   environmentThreadDetails,
   environmentThreadShells,
@@ -99,6 +101,19 @@ const queuedRunEdits = makeQueuedRunEditStore<EditingQueuedRun>({
   registry: appAtomRegistry,
   label: "web-queued-run-edits",
 });
+
+const retainQueuedRunEditHold = createQueuedRunEditHold(
+  connectionAtomRuntime,
+  serverEnvironment,
+  appAtomRegistry,
+  {
+    read: () => document.visibilityState === "visible",
+    subscribe: (changed) => {
+      document.addEventListener("visibilitychange", changed);
+      return () => document.removeEventListener("visibilitychange", changed);
+    },
+  },
+);
 
 interface QueuedRunEditContent {
   readonly prompt: string;
@@ -236,6 +251,12 @@ export function useQueuedRunEdit(input: {
   const editKey = scopedThreadKey(routeThreadRef);
   const storedEdit = useAtomValue(queuedRunEdits.atom)[editKey] ?? null;
   const editing = activeThreadId === null ? null : storedEdit;
+  const editingRunId = editing?.runId;
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- Renews the server hold while this editor is visible.
+  useEffect(() => {
+    if (activeThreadId === null || editingRunId === undefined) return;
+    return retainQueuedRunEditHold({ environmentId, threadId: activeThreadId }, editingRunId);
+  }, [activeThreadId, editingRunId, environmentId]);
   const isSaving = useAtomValue(queuedRunEdits.savingAtom)[editKey] === true;
   const draftTarget =
     editing === null ? threadDraftTarget : queuedRunEditDraftId(routeThreadRef, editing.runId);
