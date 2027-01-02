@@ -9,6 +9,7 @@ import type {
   OrchestrationV2TurnItem,
 } from "@t3tools/contracts";
 import { withMessageSenderNote } from "@t3tools/contracts";
+import { sentMessageFromToolItem } from "@t3tools/shared/toolOutput";
 
 import * as Config from "effect/Config";
 
@@ -140,6 +141,10 @@ export function historicalMessage(
   item: OrchestrationV2TurnItem,
 ): OrchestrationV2HistoricalMessage | null {
   let text: string;
+  const sentMessage =
+    item.type === "dynamic_tool" && item.status === "completed"
+      ? sentMessageFromToolItem(item)
+      : undefined;
   switch (item.type) {
     case "user_message":
       text = withMessageSenderNote(item, item.text);
@@ -166,6 +171,10 @@ export function historicalMessage(
     case "proposed_plan":
       text = item.markdown;
       break;
+    case "dynamic_tool":
+      if (sentMessage === undefined) return null;
+      text = sentMessage;
+      break;
     default:
       return null;
   }
@@ -177,7 +186,8 @@ export function historicalMessage(
     itemId: item.id,
     providerThreadId: item.providerThreadId,
     status: item.status,
-    kind: item.type,
+    // What the agent told the user is conversation, however it was sent.
+    kind: sentMessage === undefined ? item.type : "assistant_message",
   };
 }
 

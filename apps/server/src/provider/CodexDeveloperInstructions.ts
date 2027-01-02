@@ -13,6 +13,8 @@ export interface T3CodeToolAvailability {
   readonly browser: boolean;
   readonly device: boolean;
   readonly linkedEnvironmentsEnabled?: boolean;
+  /** Its brief comes with its messages, so it gets none of the general sections. */
+  readonly captain?: boolean;
 }
 
 const normalizeAvailability = (

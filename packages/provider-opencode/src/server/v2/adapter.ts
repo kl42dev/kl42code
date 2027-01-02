@@ -68,6 +68,7 @@ import * as OpenCode2Client from "./OpenCode2Client.ts";
 import * as OpenCode2Server from "./OpenCode2Server.ts";
 import * as OpenCodeRuntime from "../OpenCodeRuntime.ts";
 import { readableProviderErrorMessage } from "../providerErrorMessage.ts";
+import * as McpProviderSession from "@t3tools/provider-core/server/mcpSession";
 import * as McpProviderSessions from "@t3tools/provider-core/server/McpProviderSessions";
 import {
   t3InstructionSections,
@@ -729,6 +730,7 @@ export function buildOpenCode2Instructions(input: {
   readonly hasT3Mcp: boolean;
   readonly device: boolean;
   readonly linkedEnvironmentsEnabled: boolean | undefined;
+  readonly captain?: boolean;
   readonly model: string;
   readonly runtimePolicy: ProviderAdapter.ProviderAdapterV2RuntimePolicy;
   readonly activePrompts: string | undefined;
@@ -4568,6 +4570,7 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (instanceId: Pr
         hasT3Mcp: mcpAvailable,
         device: mcpSession?.capabilities?.has("device") === true,
         linkedEnvironmentsEnabled: mcpSession?.linkedEnvironmentsEnabled,
+        captain: McpProviderSession.isCaptainSession(mcpSession),
         model: turnInput.modelSelection.model,
         runtimePolicy: turnInput.runtimePolicy,
         activePrompts: turnInput.activePrompts,

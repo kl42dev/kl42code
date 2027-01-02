@@ -1,5 +1,8 @@
 import { ACTIVE_PROMPTS_EXTENSION_SOURCE } from "@t3tools/provider-core/server/activePrompts";
-import { T3_LINKED_ENVIRONMENTS_ENV } from "@t3tools/provider-core/server/mcpSession";
+import {
+  T3_CAPTAIN_ENV,
+  T3_LINKED_ENVIRONMENTS_ENV,
+} from "@t3tools/provider-core/server/mcpSession";
 import {
   GIT_METADATA_APPROVAL_REASON,
   GIT_METADATA_EXTENSION_SOURCE,
@@ -35,6 +38,7 @@ const RUNTIME_MODE_ENV = ${JSON.stringify(T3_PI_RUNTIME_MODE_ENV)};
 const EXTENSION_PATH_ENV = ${JSON.stringify(T3_PI_MCP_EXTENSION_PATH_ENV)};
 const ORCHESTRATION_INSTRUCTIONS = ${JSON.stringify(t3ExtensionSystemPrompt(T3_INSTRUCTION_DRIVERS.pi, false))};
 const LINKED_ORCHESTRATION_INSTRUCTIONS = ${JSON.stringify(t3ExtensionSystemPrompt(T3_INSTRUCTION_DRIVERS.pi, true))};
+const CAPTAIN_ENV = ${JSON.stringify(T3_CAPTAIN_ENV)};
 const SERVICE_TIER_COMMAND = ${JSON.stringify(PI_T3_SERVICE_TIER_COMMAND)};
 const PROTOCOL = "2025-06-18";
 const READ_ONLY_TOOLS = new Set(["read", "grep", "find", "ls"]);
@@ -432,7 +436,9 @@ export default async function t3McpExtension(pi: ExtensionAPI) {
   const supportsExposure = "registerMcpServer" in pi && typeof pi.registerMcpServer === "function";
   const directTools = new Set(["orchestrator_capabilities", "delegate_task", "task_status"]);
   const ALIAS_PREFIX = "mcp__t3_code__";
-  let deferOptionalTools = supportsExposure;
+  // A captain has few tools and must speak through one of them, so all of them load up front.
+  const captain = env(CAPTAIN_ENV) === "1";
+  let deferOptionalTools = supportsExposure && !captain;
   const isDeferred = (name: string) => deferOptionalTools && !directTools.has(name);
   // An alias follows its public tool: gone when --exclude-tools removed it,
   // off while a direct one is off.
@@ -521,7 +527,7 @@ export default async function t3McpExtension(pi: ExtensionAPI) {
   const reconcileDiscovery = (ctx: Pick<ExtensionContext, "model">) => {
     if (!supportsExposure) return;
     // A disabled or replaced search builtin cannot discover deferred tools.
-    const hasToolSearch = hasBuiltinToolSearch();
+    const hasToolSearch = !captain && hasBuiltinToolSearch();
     const exposureChanged = deferOptionalTools !== hasToolSearch;
     deferOptionalTools = hasToolSearch;
     if (exposureChanged) registerTools();
@@ -563,6 +569,7 @@ export default async function t3McpExtension(pi: ExtensionAPI) {
   // Keep guidance in the system prompt so leading slash commands still expand.
   pi.on("before_agent_start", async (event, ctx) => {
     reconcileDiscovery(ctx);
+    if (captain) return undefined;
     const active = await t3ActivePrompts(endpoint, token, skillFiles(pi));
     const orchestration = process.env[${JSON.stringify(T3_LINKED_ENVIRONMENTS_ENV)}] === "true" ? LINKED_ORCHESTRATION_INSTRUCTIONS : ORCHESTRATION_INSTRUCTIONS;
     const instructions = orchestration + (active === "" ? "" : "\\n\\n" + active);

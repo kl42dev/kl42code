@@ -9,6 +9,8 @@ import * as Path from "effect/Path";
 import * as Schema from "effect/Schema";
 
 import {
+  isCaptainSession,
+  T3_CAPTAIN_ENV,
   T3_LINKED_ENVIRONMENTS_ENV,
   type McpProviderSessionConfig,
 } from "@t3tools/provider-core/server/mcpSession";
@@ -438,6 +440,7 @@ export function buildOmpRpcLaunch(input: {
   const environment = { ...input.environment };
   // MCP credentials belong to this T3 session; discard inherited server/parent credentials.
   delete environment[T3_LINKED_ENVIRONMENTS_ENV];
+  delete environment[T3_CAPTAIN_ENV];
   delete environment[T3_MCP_URL_ENV];
   delete environment[T3_MCP_BEARER_ENV];
   delete environment[T3_OMP_MCP_EXTENSION_PATH_ENV];
@@ -462,6 +465,7 @@ export function buildOmpRpcLaunch(input: {
             [T3_LINKED_ENVIRONMENTS_ENV]: String(
               input.mcpSession.linkedEnvironmentsEnabled === true,
             ),
+            ...(isCaptainSession(input.mcpSession) ? { [T3_CAPTAIN_ENV]: "1" } : {}),
             [T3_MCP_URL_ENV]: input.mcpSession.endpoint,
             [T3_MCP_BEARER_ENV]: bearerTokenFromAuthorizationHeader(
               input.mcpSession.authorizationHeader,

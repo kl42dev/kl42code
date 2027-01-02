@@ -237,6 +237,8 @@ const ACP_PROMPT_ACTIVITY_UPDATES: ReadonlySet<string> = new Set([
 ]);
 
 export interface AcpAdapterV2RuntimeInput {
+  /** The thread is a captain, which hears none of T3's general instructions. */
+  readonly captain?: boolean;
   readonly cwd: string;
   readonly runtimePolicy: ProviderAdapter.ProviderAdapterV2RuntimePolicy;
   readonly extraRoots?: ReadonlyArray<string>;
@@ -1051,6 +1053,7 @@ function negotiatedCapabilities(
 }
 
 interface AcpMcpContext {
+  readonly captain?: boolean;
   readonly servers: ReadonlyArray<EffectAcpSchema.McpServer>;
   readonly acpServers: ReadonlyArray<EffectAcpSchema.McpServer>;
   readonly httpServers: ReadonlyArray<EffectAcpSchema.McpServer>;
@@ -1133,6 +1136,7 @@ function acpMcpContext(
             },
           ]
         : [],
+    captain: McpProviderSession.isCaptainSession(session),
     endpoint: session.endpoint,
     authorization: session.authorizationHeader,
     processEnvironment: {
@@ -3405,6 +3409,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
             ...(input.runtimePolicy.workspace === undefined
               ? {}
               : { extraRoots: input.runtimePolicy.workspace.extraRoots }),
+            ...(mcpContext.captain === true ? { captain: true } : {}),
             mcpServers: mcpContext.servers,
             acpMcpServers: mcpContext.acpServers,
             httpMcpServers: mcpContext.httpServers,
@@ -10074,6 +10079,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
             hasBrowserTools: mcpSession?.browserToolsAvailable === true,
             hasDeviceTools: mcpSession?.capabilities?.has("device") === true,
             linkedEnvironmentsEnabled: mcpSession?.linkedEnvironmentsEnabled ?? false,
+            captain: McpProviderSession.isCaptainSession(mcpSession),
             ...(turnInput.activePrompts === undefined
               ? {}
               : { activePrompts: turnInput.activePrompts }),

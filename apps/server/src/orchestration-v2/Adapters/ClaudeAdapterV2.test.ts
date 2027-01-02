@@ -476,6 +476,45 @@ describe("ClaudeAdapterV2 runtime query policy", () => {
     assert.isNull(bare.extraArgs?.["plugin-dir"]);
   });
 
+  it("leaves a captain only T3's tools, whatever the launch arguments say", () => {
+    const captain = (managedMcpConfig: boolean) =>
+      ClaudeAdapterV2.makeClaudeQueryOptions({
+        modelSelection: CLAUDE_TEST_MODEL_SELECTION,
+        nativeThreadId: "native-captain",
+        resume: false,
+        cwd: "/workspace",
+        captain: true,
+        managedMcpConfig,
+        toolSearchOverride: "true",
+        environment: { PATH: "/bin" },
+        mcpServers: { "t3-code": { type: "http", url: "http://127.0.0.1/mcp" } },
+        settings: {
+          ...DEFAULT_CLAUDE_SETTINGS,
+          launchArgs: "--tools Bash --mcp-config ./mine.json --plugin-dir ./a --verbose",
+        },
+      });
+    const options = captain(false);
+    assert.deepEqual(options.tools, []);
+    assert.isTrue(options.strictMcpConfig);
+    assert.deepEqual(Object.keys(options.mcpServers ?? {}), ["t3-code"]);
+    assert.isUndefined(options.plugins);
+    assert.deepEqual(options.env, { PATH: "/bin", ENABLE_CLAUDEAI_MCP_SERVERS: "false" });
+    assert.equal(
+      (options.settings as { env?: Record<string, string> }).env?.ENABLE_TOOL_SEARCH,
+      "false",
+    );
+    for (const flag of ["tools", "mcp-config", "plugin-dir"]) {
+      assert.notProperty(options.extraArgs, flag);
+    }
+    assert.property(options.extraArgs, "verbose");
+    assert.notInclude(
+      (options.systemPrompt as { readonly append?: string }).append,
+      "T3 Code orchestration",
+    );
+    // Claude refuses the strict flag next to an enterprise MCP config.
+    assert.isUndefined(captain(true).strictMcpConfig);
+  });
+
   it("gives delegated children Claude's subagent prompt cache TTL", () => {
     const lineage = (relationshipToParent: "fork" | "subagent" | null) => ({
       lineage: {

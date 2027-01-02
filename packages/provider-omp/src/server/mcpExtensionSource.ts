@@ -1,5 +1,8 @@
 import { ACTIVE_PROMPTS_EXTENSION_SOURCE } from "@t3tools/provider-core/server/activePrompts";
-import { T3_LINKED_ENVIRONMENTS_ENV } from "@t3tools/provider-core/server/mcpSession";
+import {
+  T3_CAPTAIN_ENV,
+  T3_LINKED_ENVIRONMENTS_ENV,
+} from "@t3tools/provider-core/server/mcpSession";
 import {
   GIT_METADATA_APPROVAL_REASON,
   GIT_METADATA_EXTENSION_SOURCE,
@@ -297,6 +300,8 @@ export default async function t3McpExtension(omp: ExtensionAPI) {
   if (endpoint === undefined || token === undefined) return;
   const client = createMcpClient(endpoint, token);
   await client.connect(AbortSignal.timeout(10_000));
+  // A captain has few tools and must speak through one of them, so all of them load up front.
+  const captain = env(${JSON.stringify(T3_CAPTAIN_ENV)}) === "1";
   const catalog = await client.listTools(AbortSignal.timeout(10_000));
   for (const tool of catalog) {
     const name = "mcp__t3-code__" + tool.name;
@@ -304,7 +309,7 @@ export default async function t3McpExtension(omp: ExtensionAPI) {
     omp.registerTool({
       name, label: tool.name, description: tool.description ?? tool.name,
       parameters: jsonSchemaToTypebox(tool.inputSchema),
-      loadMode: ["orchestrator_capabilities", "delegate_task", "task_status"].includes(tool.name) ? "essential" : "discoverable",
+      loadMode: captain || ["orchestrator_capabilities", "delegate_task", "task_status"].includes(tool.name) ? "essential" : "discoverable",
       approval: tool.annotations?.readOnlyHint === true ? "read" : "exec",
       async execute(_toolCallId, params, signal) {
         const result = await client.callTool(tool.name, (params ?? {}) as Record<string, unknown>, signal);
@@ -316,6 +321,7 @@ export default async function t3McpExtension(omp: ExtensionAPI) {
     });
   }
   omp.on("before_agent_start", async (event) => {
+    if (captain) return undefined;
     const active = await t3ActivePrompts(endpoint, token, skillFiles(omp));
     const extra = (process.env[${JSON.stringify(T3_LINKED_ENVIRONMENTS_ENV)}] === "true" ? LINKED_ORCHESTRATION_INSTRUCTIONS : ORCHESTRATION_INSTRUCTIONS) + (active === "" ? "" : "\\n\\n" + active);
     // OMP 18.18+ passes the prompt as parts and keeps a returned string as one part; accept both.

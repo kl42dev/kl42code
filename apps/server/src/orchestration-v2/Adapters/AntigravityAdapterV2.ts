@@ -187,7 +187,9 @@ export function makeAntigravityAcpAdapterFlavor(
           options.makeRuntime({
             ...input,
             clientFileReads: true,
-            sessionSystemPromptAppend: ANTIGRAVITY_SESSION_SYSTEM_PROMPT_APPEND,
+            ...(input.captain === true
+              ? {}
+              : { sessionSystemPromptAppend: ANTIGRAVITY_SESSION_SYSTEM_PROMPT_APPEND }),
           }),
         )
         .pipe(Effect.provideService(Scope.Scope, scope));

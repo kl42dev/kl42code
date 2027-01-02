@@ -62,11 +62,14 @@ export function makeSubagentChildThread(input: {
   readonly createdBy: OrchestrationV2Actor;
   readonly creationSource: OrchestrationV2CreationSource;
 }): OrchestrationV2AppThread {
-  // How the parent thread came to be, and its scratchpad, are its own.
+  // How the parent thread came to be, its scratchpad and its captain role are its own.
   const {
     delegatedFrom: _delegatedFrom,
     launchedFrom: _launchedFrom,
     note: _note,
+    captain: _captain,
+    captainEndedAt: _captainEndedAt,
+    takenOver: _takenOver,
     ...inherited
   } = input.parentThread;
   return {

@@ -65,6 +65,20 @@ it.each(driverSections)("orders the built-in instructions for %s", (driver, ids)
   );
 });
 
+it.each(driverSections)("gives a captain on %s none of the general instructions", (driver, ids) => {
+  const kept = new Set(["runtime-info", "acp.interaction-mode", "acp.mcp-fallback"]);
+  assert.deepEqual(
+    t3InstructionSections({
+      driver,
+      hasT3Mcp: true,
+      browser: true,
+      device: true,
+      captain: true,
+    }).map(({ id }) => id),
+    ids.filter((id) => kept.has(id)),
+  );
+});
+
 it("attributes ACP browser instructions to the browser access setting", () => {
   const browser = t3InstructionSections({
     driver: T3_INSTRUCTION_DRIVERS.acpRegistry,
