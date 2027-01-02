@@ -89,3 +89,39 @@ An address on the internet must use `https`. T3 Code asks before a webhook may r
 environment's own machine or a private network, because such a request can reach
 services that trust that network. What you allow applies to every webhook in the
 environment and is listed in **Settings → Webhooks**, where you can take it back.
+
+## Leave a ping in a thread
+
+A ping is a note a thread has to deal with. It stays in the thread until someone
+resolves or dismisses it, so it is not lost in the conversation. The thread's details
+panel lists its **Pings**, and the thread shows how many are open.
+
+A ping can come from three places:
+
+- **Another thread.** An agent leaves one when it needs this thread to do something.
+- **A watch.** An agent can ask to be told when another thread finishes, fails, stops
+  or asks for input. A watch ends after the first event unless the agent made it
+  lasting, and after 7 days at most unless the agent asked for longer.
+- **A webhook task.** Choose **Create thread ping webhook** under **Ping sources** in
+  the details panel, then send requests to its URL from another app. Each accepted
+  request leaves one ping instead of starting a turn for itself. A request that
+  repeats a `webhook-id`, `X-GitHub-Delivery` or `Idempotency-Key` header is stored once.
+
+When a ping arrives, T3 Code starts one turn to tell the agent, after a short pause
+so that several pings share it. It never interrupts a running turn: the agent is
+told when that turn ends. Resolving a ping whose sender asked to know tells the
+sending thread. Only you can reopen a closed ping; closed pings are kept for 30 days.
+
+A thread takes at most 200 open pings. After that, senders are refused until some
+are resolved or dismissed.
+
+### When pings start too many turns
+
+If pings, watches and webhooks start a thread 10 times in 10 minutes and you sent no
+message in between, T3 Code pauses them for that thread and says so in the details
+panel. Pings still arrive and stay open; they just start no turn. Choose **Resume**
+to let them start turns again, or **Pause wakes** to stop them yourself. The
+`thread.wakes_paused` webhook event reports an automatic pause.
+
+A webhook task signed with Standard Webhooks (signature header `webhook-signature`)
+must carry a `webhook-timestamp` within five minutes of when the request arrived.
