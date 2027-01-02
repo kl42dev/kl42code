@@ -84,6 +84,13 @@ import {
 } from "@t3tools/shared/serverSettings";
 import * as ServerSecretStore from "./auth/ServerSecretStore.ts";
 import { gatewayPresetDriver } from "./gateway/presetDriver.ts";
+import {
+  changesMcpServers,
+  plainTextMcpCredentials,
+  refusedMcpServer,
+} from "./mcp/mcpServerWrites.ts";
+import { isTeamHost } from "./mcp/teamHostMcp.ts";
+import * as TeamHostEnrollments from "./persistence/TeamHostEnrollments.ts";
 import * as ManagedPolicy from "./policy/ManagedPolicy.ts";
 import { knownDriverHasDefaultInstance, knownDriverLabels } from "./policy/managedProviders.ts";
 import * as ManagedSettings from "./policy/managedSettings.ts";
@@ -1814,6 +1821,7 @@ const make = Effect.gen(function* () {
   const pathService = yield* Path.Path;
   const secretStore = yield* ServerSecretStore.ServerSecretStore;
   const sql = yield* SqlClient.SqlClient;
+  const teamHostEnrollments = yield* TeamHostEnrollments.TeamHostEnrollments;
   const {
     settings: managed,
     providers: managedProviders,
@@ -2596,6 +2604,40 @@ const make = Effect.gen(function* () {
     return yield* guardedPublish;
   });
 
+  // Deleting a project skips this, so a team host can still drop that project's servers and secrets.
+  const vetMcpServerWrite = Effect.fn("serverSettings.vetMcpServerWrite")(function* (
+    patch: ServerSettingsPatch,
+    current: ServerSettings,
+    next: ServerSettings,
+  ) {
+    if (!changesMcpServers(patch, current, next)) return;
+    if (yield* isTeamHost(teamHostEnrollments)) {
+      return yield* new ServerSettingsError({
+        settingsPath,
+        operation: "write-file",
+        mcpServerRefusal: "team-host",
+      });
+    }
+    const refused = refusedMcpServer(current, next);
+    if (refused !== undefined) {
+      return yield* new ServerSettingsError({
+        settingsPath,
+        operation: "write-file",
+        mcpServerRefusal: refused.reason,
+        mcpServer: refused.name,
+      });
+    }
+    const plainText = plainTextMcpCredentials(current, next);
+    if (plainText.length > 0) {
+      yield* Effect.logWarning(
+        "Saving MCP server values that look like credentials as plain text.",
+        {
+          variables: plainText,
+        },
+      );
+    }
+  });
+
   const updateAndPersistSettings = <E = never, A = ServerSettings>(
     patch: ServerSettingsPatch,
     update: (current: ServerSettings) => Effect.Effect<ServerSettings, ServerSettingsError | E>,
@@ -2622,6 +2664,7 @@ const make = Effect.gen(function* () {
         // An older client echoes a reference as the redacted marker; restore it before vetting so
         // a removed provider's reference is cleared below rather than restored by persistence.
         const candidate = yield* update(current);
+        yield* vetMcpServerWrite(patch, current, candidate);
         return yield* persistUpdatedSettings({
           current,
           patch,
@@ -3021,4 +3064,6 @@ const make = Effect.gen(function* () {
   } satisfies ServerSettingsService["Service"];
 });
 
-export const layer = Layer.effect(ServerSettingsService, make);
+export const layer = Layer.effect(ServerSettingsService, make).pipe(
+  Layer.provide(TeamHostEnrollments.layer),
+);

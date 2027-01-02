@@ -141,6 +141,7 @@ import {
 } from "./QueueHolds.ts";
 import type * as SqlClient from "effect/sql/SqlClient";
 import * as KeyedLock from "@t3tools/shared/KeyedLock";
+import { onlyOffToolOverrides, threadToolOverridesEqual } from "@t3tools/shared/agentTools";
 import { modelSelectionsEqual } from "@t3tools/shared/model";
 import { matchesContextPolicyAttachment } from "./ContextPolicyAttachment.ts";
 import { expandAssistantCitationsForProvider } from "@t3tools/shared/assistantCitations";
@@ -1114,6 +1115,7 @@ function commandThreadId(command: OrchestrationV2ServerCommand): ThreadId {
     case "thread.active.reorder":
     case "thread.tag.set":
     case "thread.active-prompts.set":
+    case "thread.tool-overrides.set":
     case "thread.context-policy.set":
     case "thread.context-rescue-order.set":
     case "thread.note.set":
@@ -6128,6 +6130,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           | "thread.pin.reorder"
           | "thread.tag.set"
           | "thread.active-prompts.set"
+          | "thread.tool-overrides.set"
           | "thread.active.reorder"
           | "thread.mark-unread"
           | "thread.metadata.update"
@@ -6254,6 +6257,21 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           commandType: command.type,
           cause: `Thread ${command.threadId} is no longer empty.`,
         });
+    }
+    if (command.type === "thread.tool-overrides.set") {
+      if (threadToolOverridesEqual(command.toolOverrides, thread.toolOverrides)) {
+        return thread;
+      }
+      const records = yield* projectionStore
+        .getThreadRecords(command.threadId, ["runs", "runtimeRequests"], { turnItemTypes: [] })
+        .pipe(mapDispatchError(command));
+      if (threadHasUnfinishedWork(records)) {
+        return yield* new OrchestratorDispatchError({
+          commandId: command.commandId,
+          commandType: command.type,
+          cause: `Thread ${command.threadId} still has work in progress. Finish or stop it before switching tools.`,
+        });
+      }
     }
     if (command.type === "thread.archive" && thread.archivedAt !== null) {
       return yield* new OrchestratorDispatchError({
@@ -6895,6 +6913,8 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           }
           return { ...thread, activePromptSkills: [...new Set(command.skillNames)] };
         }
+        case "thread.tool-overrides.set":
+          return { ...thread, toolOverrides: command.toolOverrides };
         case "thread.tag.set": {
           const current = thread.tags ?? [];
           return {
@@ -7403,6 +7423,8 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           return "thread.tags-updated" as const;
         case "thread.active-prompts.set":
           return "thread.active-prompts-updated" as const;
+        case "thread.tool-overrides.set":
+          return "thread.tool-overrides-updated" as const;
         case "thread.mark-unread":
           return "thread.marked-unread" as const;
         case "thread.metadata.update":
@@ -7681,6 +7703,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         } satisfies PendingOrchestrationEffectV2,
       ]);
     }
+    return undefined;
   });
 
   const dispatchProviderSessionDetach = Effect.fn("orchestrationV2.dispatch.providerSessionDetach")(
@@ -7774,6 +7797,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       return yield* reject(`does not work in ${target.value.workspaceRoot}.`);
     }
     const now = yield* DateTime.now;
+    const { toolOverrides, ...moved } = thread;
+    const keptOverrides =
+      command.projectId === thread.projectId ? toolOverrides : onlyOffToolOverrides(toolOverrides);
     yield* emit(
       events,
       command,
@@ -7782,7 +7808,13 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       threadId: command.threadId,
       providerInstanceId: thread.providerInstanceId,
       occurredAt: now,
-      payload: { ...thread, projectId: command.projectId, worktreePath: null, updatedAt: now },
+      payload: {
+        ...moved,
+        ...(keptOverrides === undefined ? {} : { toolOverrides: keptOverrides }),
+        projectId: command.projectId,
+        worktreePath: null,
+        updatedAt: now,
+      },
     });
   });
 
@@ -19174,6 +19206,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       case "provider.switch":
         yield* dispatchThreadMutation(command, events, effects);
         break;
+      case "thread.tool-overrides.set":
+        unchangedThread = yield* dispatchThreadMutation(command, events, effects);
+        break;
       case "thread.metadata.update": {
         const continuation = metadataUpdateContinuation(command);
         if (continuation !== undefined) yield* refuseNativeSubagentMessage(command);
@@ -19622,7 +19657,11 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       );
     }
     let unchangedThread: OrchestrationV2AppThread | undefined;
-    if (command.type === "thread.context-policy.set" && storedEvents.length === 0) {
+    if (
+      (command.type === "thread.context-policy.set" ||
+        command.type === "thread.tool-overrides.set") &&
+      storedEvents.length === 0
+    ) {
       const latestSequence = yield* mapDispatchError(command)(
         eventSink.latestSequence({ threadId: command.threadId }),
       );
@@ -19761,6 +19800,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           command.type === "thread.runtime-mode.set" ||
           command.type === "thread.background-work.settle" ||
           command.type === "thread.context-policy.set" ||
+          command.type === "thread.tool-overrides.set" ||
           command.type === "thread.context-rescue-order.set" ||
           resumeContextRescue ||
           // A stale visit changes no read state.

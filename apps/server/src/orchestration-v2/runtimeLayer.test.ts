@@ -6055,6 +6055,23 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
           step,
         );
       }
+      for (const [step, toolOverrides] of [
+        ["switch", { mcpServers: { linear: false, github: true } }],
+        ["clear", {}],
+      ] as const) {
+        yield* orchestrator.dispatch({
+          type: "thread.tool-overrides.set",
+          commandId: CommandId.make(`runtime-layer-lifecycle-tool-overrides-${step}`),
+          threadId,
+          toolOverrides,
+        });
+        for (const thread of [
+          (yield* orchestrator.getThreadProjection(threadId)).thread,
+          shellOf(yield* orchestrator.getShellSnapshot()),
+        ]) {
+          assert.deepEqual(thread.toolOverrides, toolOverrides, step);
+        }
+      }
       // The reset dropped an explicit override, so the stored thread keeps that fact for revocation.
       assert.isTrue((yield* orchestrator.getThreadProjection(threadId)).thread.activePromptsReset);
       const taggedShell = shellOf(yield* orchestrator.getShellSnapshot());
@@ -15992,8 +16009,39 @@ it.layer(layerSharedApplicationDataPlaneTest)("snooze projection", (it) => {
         busy.cause,
         `Thread ${busyThreadId} still has work in progress. Finish or stop it first.`,
       );
-
+      const setTools = (
+        threadId: ThreadId,
+        step: string,
+        mcpServers: Readonly<Record<string, boolean>>,
+      ) =>
+        orchestrator.dispatch({
+          type: "thread.tool-overrides.set",
+          commandId: CommandId.make(`runtime-layer-adopt-tools-${step}`),
+          threadId,
+          toolOverrides: { mcpServers },
+        });
+      const busyTools = yield* setTools(busyThreadId, "busy", { linear: false }).pipe(Effect.flip);
+      assert.equal(
+        busyTools.cause,
+        `Thread ${busyThreadId} still has work in progress. Finish or stop it before switching tools.`,
+      );
+      // A retry that changes nothing is not refused and appends no event.
       const read = threads.getThreadSnapshotWindow(idleThreadId, { rowLimit: 1 });
+      const busyBefore = yield* threads.getThreadSnapshotWindow(busyThreadId, { rowLimit: 1 });
+      const busyUnchanged = yield* setTools(busyThreadId, "unchanged", {});
+      assert.equal(busyUnchanged.sequence, busyBefore.snapshotSequence);
+      assert.lengthOf(busyUnchanged.storedEvents, 0);
+      assert.isUndefined(
+        (yield* threads.getThreadSnapshotWindow(busyThreadId, { rowLimit: 1 })).projection.thread
+          .toolOverrides,
+      );
+      const idleChanged = yield* setTools(idleThreadId, "idle", { linear: false, github: true });
+      const idleUnchanged = yield* setTools(idleThreadId, "idle-reordered", {
+        github: true,
+        linear: false,
+      });
+      assert.equal(idleUnchanged.sequence, idleChanged.sequence);
+      assert.lengthOf(idleUnchanged.storedEvents, 0);
       assert.deepEqual((yield* read).projection.effectiveContextPolicy?.key, {
         source: "project",
         projectId: scratchProjectId,
@@ -16002,6 +16050,7 @@ it.layer(layerSharedApplicationDataPlaneTest)("snooze projection", (it) => {
       yield* adopt(idleThreadId, folderProjectId, "folder");
       const { projection: movedDetail } = yield* read;
       assert.isUndefined(movedDetail.thread.contextPolicy);
+      assert.deepEqual(movedDetail.thread.toolOverrides, { mcpServers: { linear: false } });
       assert.deepEqual(movedDetail.effectiveContextPolicy, {
         key: {
           source: "project",

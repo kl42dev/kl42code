@@ -2325,6 +2325,10 @@ export function createServerEnvironmentAtoms<R, E>(
       label: "environment-data:thread:read-instructions",
       tag: WS_METHODS.threadInstructionsRead,
     }),
+    listAgentTools: createEnvironmentRpcCommand(runtime, {
+      label: "environment-data:tools:list",
+      tag: WS_METHODS.toolsList,
+    }),
     listThreadContextFiles: createEnvironmentRpcCommand(runtime, {
       label: "environment-data:thread:list-context-files",
       tag: WS_METHODS.threadContextFilesList,

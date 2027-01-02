@@ -73,6 +73,7 @@ import {
   MAX_ACTIVE_PROMPT_SKILLS,
   StoredActivePromptSkills,
 } from "./activePrompts.ts";
+import { ThreadToolOverrides } from "./agentTools.ts";
 import { ThreadTitleRegenerationOutcome } from "./threadTitle.ts";
 import {
   OrchestrationSearchThreadsInput,
@@ -664,6 +665,8 @@ export const OrchestrationV2AppThread = Schema.Struct({
   activePromptSkills: Schema.optional(StoredActivePromptSkills),
   /** A reset dropped an explicit override, so its conversation may still hold earlier prompts. */
   activePromptsReset: Schema.optional(Schema.Boolean),
+  /** Tools switched on or off for this thread only. Absent follows settings. */
+  toolOverrides: Schema.optionalKey(ThreadToolOverrides),
   contextPolicy: Schema.optionalKey(ThreadContextPolicy),
   contextPolicyRevision: Schema.optionalKey(CommandId),
   contextPolicyGate: Schema.optionalKey(ContextPolicyGate),
@@ -2428,6 +2431,7 @@ export const OrchestrationV2DomainEvent = Schema.Union([
       "thread.active-reordered",
       "thread.tags-updated",
       "thread.active-prompts-updated",
+      "thread.tool-overrides-updated",
       "thread.visited",
       "thread.marked-unread",
       "thread.metadata-updated",
@@ -2737,6 +2741,7 @@ export const OrchestrationV2ThreadShell = Schema.Struct({
   tags: Schema.optional(StoredThreadTags),
   /** Skill names whose instructions apply to every later turn (Labs: Active prompts). Absent means none. */
   activePromptSkills: Schema.optional(StoredActivePromptSkills),
+  toolOverrides: Schema.optionalKey(ThreadToolOverrides),
   lastVisitedAt: Schema.optional(Schema.NullOr(Schema.DateTimeUtc)),
   opens: Schema.optional(LenientThreadOpens),
   titleRegeneration: Schema.optional(
@@ -3467,6 +3472,7 @@ export const OrchestrationV2DomainEventJson = Schema.Union([
       "thread.active-reordered",
       "thread.tags-updated",
       "thread.active-prompts-updated",
+      "thread.tool-overrides-updated",
       "thread.visited",
       "thread.marked-unread",
       "thread.pull-request-synced",
@@ -3632,6 +3638,7 @@ export type ThreadContextPolicySetCommand = typeof ThreadContextPolicySetCommand
 
 export const OrchestrationV2ThreadInheritance = Schema.Struct({
   activePromptSkills: Schema.optionalKey(ActivePromptSkillNames),
+  toolOverrides: Schema.optionalKey(ThreadToolOverrides),
   contextPolicy: Schema.optionalKey(ThreadContextPolicy),
   contextPolicyRevision: Schema.optionalKey(CommandId),
 }).check(
@@ -3938,6 +3945,13 @@ export const OrchestrationV2Command = Schema.Union([
     skillNames: Schema.NullOr(
       Schema.Array(ActivePromptSkillName).check(Schema.isMaxLength(MAX_ACTIVE_PROMPT_SKILLS)),
     ),
+  }),
+  Schema.Struct({
+    type: Schema.Literal("thread.tool-overrides.set"),
+    commandId: CommandId,
+    threadId: ThreadId,
+    /** Replaces the thread's switches; empty follows settings again. Refused while work is unfinished. */
+    toolOverrides: ThreadToolOverrides,
   }),
   ThreadContextPolicySetCommand,
   ThreadContextRescueOrderSet,

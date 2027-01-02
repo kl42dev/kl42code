@@ -386,6 +386,19 @@ describe("applyOrchestrationV2ProjectionEvent", () => {
     expect(deleted?.threadLinks).toEqual([]);
   });
 
+  it("applies tool switches without counting them as activity", () => {
+    const toolOverrides = { mcpServers: { linear: false } };
+    const next = applyOrchestrationV2ProjectionEvent(emptyProjection, {
+      id: EventId.make("event-tools"),
+      type: "thread.tool-overrides-updated",
+      threadId,
+      occurredAt: DateTime.makeUnsafe("2026-06-21T00:00:00.000Z"),
+      payload: { ...emptyProjection.thread, toolOverrides },
+    });
+    expect(next?.thread.toolOverrides).toEqual(toolOverrides);
+    expect(next?.updatedAt).toEqual(emptyProjection.updatedAt);
+  });
+
   it("applies thread lifecycle payloads instead of leaving stale metadata", () => {
     const archivedAt = DateTime.makeUnsafe("2026-06-20T01:00:00.000Z");
     const event = {

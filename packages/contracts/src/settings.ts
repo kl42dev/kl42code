@@ -1,4 +1,13 @@
 import { ActivePromptSkillNames, StoredActivePromptSkills } from "./activePrompts.ts";
+import {
+  McpServerName,
+  McpServerProjectOverridesPatch,
+  mcpServerRefusalMessage,
+  McpServerRefusal,
+  McpServersPatch,
+  StoredMcpServerProjectOverrides,
+  StoredMcpServers,
+} from "./agentTools.ts";
 import { ManagedProviderHostReason } from "./managedProviderHost.ts";
 import { EasDeviceHostConfigs, SimlockDeviceHostConfigs, SshDeviceHostConfigs } from "./device.ts";
 import {
@@ -17,6 +26,7 @@ import * as Struct from "effect/Struct";
 import * as SchemaTransformation from "effect/SchemaTransformation";
 import {
   EnvironmentId,
+  ForwardCompatibleArray,
   ForwardCompatibleNullable,
   ForwardCompatibleOptional,
   OmittedWhenNull,
@@ -1392,6 +1402,7 @@ export const PROJECT_SCOPED_SERVER_SETTING_KEYS = [
   "responseStreamingMode",
   "speechProjectCustomWords",
   "defaultActivePromptSkills",
+  "mcpServers",
 ] as const;
 export type ProjectScopedServerSettingKey = (typeof PROJECT_SCOPED_SERVER_SETTING_KEYS)[number];
 
@@ -1445,7 +1456,8 @@ const StoredProjectActivePromptSkillsByDriver = Schema.optionalKey(Schema.Unknow
 );
 
 /** Absent keys inherit; null is a value for nullable settings.
- * providerInstances overrides fields per instance; other keys replace the whole setting. */
+ * providerInstances overrides fields per instance and mcpServers merges by server name; other keys
+ * replace the whole setting. */
 export const ProjectSettingsOverrides = Schema.Struct({
   ...ProjectContextDefaults.fields,
   worktreeCleanup: Schema.optionalKey(WorktreeCleanup),
@@ -1478,6 +1490,7 @@ export const ProjectSettingsOverrides = Schema.Struct({
   speechProjectCustomWords: Schema.optionalKey(SpeechCustomWords),
   defaultActivePromptSkills: Schema.optionalKey(StoredActivePromptSkills),
   activePromptSkillsByDriver: StoredProjectActivePromptSkillsByDriver,
+  mcpServers: Schema.optionalKey(StoredMcpServerProjectOverrides),
   providerInstances: Schema.optionalKey(
     Schema.Record(ProviderInstanceId, ProjectProviderInstanceOverride),
   ),
@@ -1890,6 +1903,13 @@ export const ServerSettings = Schema.Struct({
   /** Sent by the Usage tab with each summary request to this environment; edit in settings.json. Invalid values are ignored. */
   usageModelFilter: ForwardCompatibleOptional(UsageModelFilter),
 
+  /** MCP servers T3 gives every provider session, by name. Sensitive values live in the secret store. */
+  mcpServers: StoredMcpServers.pipe(Schema.withDecodingDefault(Effect.succeed({}))),
+  /** Command servers that start with every session instead of on first use. */
+  eagerMcpServers: ForwardCompatibleArray(McpServerName).pipe(
+    Schema.withDecodingDefault(Effect.succeed([])),
+  ),
+
   /** Whether this environment appears in Chat mode and accepts new chats. Default on for existing users and older servers. */
   offerChat: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(true))),
 });
@@ -2082,12 +2102,17 @@ export class ServerSettingsError extends Schema.TaggedError<ServerSettingsError>
     /** For `use-disallowed-provider`: the provider's name as users know it. */
     providerLabel: Schema.optional(Schema.String),
     managedHostReason: ForwardCompatibleOptional(ManagedProviderHostReason),
+    mcpServerRefusal: ForwardCompatibleOptional(McpServerRefusal),
+    mcpServer: Schema.optional(Schema.String),
     cause: Schema.optional(Schema.Defect()),
   },
 ) {
   override get message(): string {
     if (this.operation === "write-provider-endpoint") {
       return "Set an HTTP or HTTPS base URL without credentials, a query, or a fragment, and enter a valid endpoint credential if one is needed.";
+    }
+    if (this.mcpServerRefusal !== undefined) {
+      return mcpServerRefusalMessage(this.mcpServerRefusal, this.mcpServer);
     }
     if (this.managedHostReason === "development-disabled") {
       return "Pi Durable is unavailable on this server.";
@@ -2232,7 +2257,7 @@ export const ServerSettingsPatch = Schema.Struct({
   defaultModelSelection: Schema.optionalKey(Schema.NullOr(ModelSelection)),
   defaultRuntimeMode: Schema.optionalKey(RuntimeMode),
   fallbackModelSelection: Schema.optionalKey(Schema.NullOr(ModelSelection)),
-  /** Replaces writable project overrides. Null clears them. On replacement, omitted providerInstances are preserved. */
+  /** Replaces writable project overrides. Null clears them. On replacement, omitted providerInstances and mcpServers are preserved. */
   projectSettingsOverrides: Schema.optionalKey(
     Schema.Record(
       ProjectId,
@@ -2243,6 +2268,7 @@ export const ServerSettingsPatch = Schema.Struct({
             sourceControlWritingStyle: Schema.optionalKey(SourceControlWritingStyleSettings),
             // Stored lists decode leniently; a write is held to the same rules as the environment's.
             defaultActivePromptSkills: Schema.optionalKey(ActivePromptSkillNames),
+            mcpServers: Schema.optionalKey(McpServerProjectOverridesPatch),
           }),
         ),
       ),
@@ -2346,6 +2372,9 @@ export const ServerSettingsPatch = Schema.Struct({
     Schema.Record(TrimmedNonEmptyString, Schema.NullOr(TrimmedNonEmptyString)),
   ),
 
+  mcpServers: Schema.optionalKey(McpServersPatch),
+  eagerMcpServers: Schema.optionalKey(Schema.Array(McpServerName)),
+
   offerChat: Schema.optionalKey(Schema.Boolean),
 });
 export type ServerSettingsPatch = typeof ServerSettingsPatch.Type;
@@ -2354,6 +2383,13 @@ export type ServerSettingsPatch = typeof ServerSettingsPatch.Type;
 export const ClientServerSettingsPatch = ServerSettingsPatch.mapFields(
   Struct.omit(["defaultTheme", "defaultThemeSetAt", "defaultAppearance", "defaultAppearanceSetAt"]),
 );
+
+/** Choosing what runs or where credentials go, or removing it, as opposed to switching it on or off. */
+const definesMcpServers = (servers: Readonly<Record<string, unknown>> | undefined) =>
+  Object.values(servers ?? {}).some(
+    (entry) =>
+      entry === null || (typeof entry === "object" && ("transport" in entry || "eager" in entry)),
+  );
 
 export function requiredScopesForServerSettingsPatch(
   patch: ServerSettingsPatch,
@@ -2377,6 +2413,11 @@ export function requiredScopesForServerSettingsPatch(
       changesSettings = true;
     }
   }
+  const projectMcpServers = Object.values(patch.projectSettingsOverrides ?? {}).map(
+    (overrides) => overrides?.mcpServers,
+  );
+  if ([patch.mcpServers, ...projectMcpServers].some(definesMcpServers)) changesProviders = true;
+  if (patch.eagerMcpServers !== undefined) changesProviders = true;
   // A reference can name any secret the store holds; choosing where one goes is provider authority.
   if (containsSecretReference(patch)) changesProviders = true;
   // Removing a secret provider also clears the settings fields that read from it.

@@ -6,6 +6,10 @@ import {
   defaultInstanceIdForDriver,
   globalIdleCompaction,
   type IdleCompactionMode,
+  type McpServerProjectOverride,
+  type McpServerProjectOverridesPatch,
+  type McpServers,
+  type McpServersPatch,
   isModelGatewayInstanceId,
   isProviderAvailable,
   isUnconfiguredDefaultInstanceEnabled,
@@ -257,6 +261,29 @@ function mergeSettingsEntries<Value>(
   return Object.fromEntries(next);
 }
 
+/** A patch without a transport only switches a server; one the environment doesn't have stays absent. */
+function mergeMcpServersPatch(current: McpServers, patch: McpServersPatch): McpServers {
+  const next = new Map(Object.entries(current));
+  for (const [name, entry] of Object.entries(patch)) {
+    const transport = entry?.transport ?? next.get(name)?.transport;
+    if (entry === null) next.delete(name);
+    else if (transport !== undefined) next.set(name, { enabled: entry.enabled, transport });
+  }
+  return Object.fromEntries(next);
+}
+
+function mergeProjectMcpServersPatch(
+  current: Readonly<Record<string, McpServerProjectOverride>>,
+  patch: McpServerProjectOverridesPatch,
+): Record<string, McpServerProjectOverride> {
+  const next = new Map(Object.entries(current));
+  for (const [name, entry] of Object.entries(patch)) {
+    if (entry === null) next.delete(name);
+    else next.set(name, entry.transport === undefined ? { ...next.get(name), ...entry } : entry);
+  }
+  return Object.fromEntries(next);
+}
+
 // Secret persistence keys tokens by trimmed, lowercased host, so merge on the same key.
 const byHost = (tokens: unknown) =>
   Object.fromEntries(
@@ -276,10 +303,16 @@ function pickOverrideKeys(entry: ProjectSettingsOverrides | undefined, known: bo
   );
 }
 
-// Older clients omit providerInstances during whole-entry replacement; preserve it to avoid wiping overrides.
+type ProjectSettingsOverridesPatch = Omit<ProjectSettingsOverrides, "mcpServers"> & {
+  readonly mcpServers?: McpServerProjectOverridesPatch;
+};
+
+// Older clients omit providerInstances and mcpServers during whole-entry replacement; preserve them
+// to avoid wiping overrides. They also send null once every setting they know is gone, so null keeps
+// mcpServers too: each server is removed by name.
 function mergeProjectSettingsOverridesPatch(
   current: Readonly<Record<string, ProjectSettingsOverrides>>,
-  patch: Readonly<Record<string, ProjectSettingsOverrides | null>>,
+  patch: Readonly<Record<string, ProjectSettingsOverridesPatch | null>>,
 ): Record<string, ProjectSettingsOverrides> {
   const next = new Map(Object.entries(current));
   for (const [projectId, entry] of Object.entries(patch)) {
@@ -292,16 +325,25 @@ function mergeProjectSettingsOverridesPatch(
               ([, value]) => value !== undefined,
             ),
           );
+    const mcpServers = mergeProjectMcpServersPatch(
+      stored?.mcpServers ?? {},
+      entry?.mcpServers ?? {},
+    );
+    const keptMcpServers = Object.keys(mcpServers).length === 0 ? {} : { mcpServers };
     if (entry === null) {
-      next.set(projectId, serverOwned);
+      next.set(projectId, { ...serverOwned, ...keptMcpServers });
       continue;
     }
     const storedProviderInstances = stored?.providerInstances;
     next.set(projectId, {
       // Preserve downgraded storage, but reject new unknown writes so clients can detect unsupported settings.
       ...pickOverrideKeys(stored, false),
-      ...pickOverrideKeys(Struct.omit(entry, SERVER_OWNED_PROJECT_OVERRIDE_KEYS), true),
+      ...pickOverrideKeys(
+        Struct.omit(entry, [...SERVER_OWNED_PROJECT_OVERRIDE_KEYS, "mcpServers"]),
+        true,
+      ),
       ...serverOwned,
+      ...keptMcpServers,
       ...(Object.hasOwn(entry, "providerInstances") || storedProviderInstances === undefined
         ? {}
         : { providerInstances: storedProviderInstances }),
@@ -352,7 +394,7 @@ function translateLegacyProjectOverridePatch(
   }
   const currentEntries: Readonly<Record<string, ProjectSettingsOverrides>> =
     current.projectSettingsOverrides;
-  const entries = new Map<string, ProjectSettingsOverrides | null>(
+  const entries = new Map<string, ProjectSettingsOverridesPatch | null>(
     Object.entries(rest.projectSettingsOverrides ?? {}),
   );
   // Canonical entries outrank legacy maps, including deliberately omitted keys.
@@ -364,7 +406,7 @@ function translateLegacyProjectOverridePatch(
     if (map === undefined) return;
     for (const [projectId, value] of Object.entries(map)) {
       if (canonicalProjectIds.has(projectId)) continue;
-      const entry: ProjectSettingsOverrides = {
+      const entry: ProjectSettingsOverridesPatch = {
         ...(entries.get(projectId) ?? currentEntries[projectId]),
       };
       if (value === null || value === undefined) {
@@ -424,6 +466,7 @@ export function applyServerSettingsPatch(
     sourceControlHosts: sourceControlHostsPatch,
     usagePriceOverrides: usagePriceOverridesPatch,
     usageModelAliases: usageModelAliasesPatch,
+    mcpServers: mcpServersPatch,
     // Entry replacement: deepMerge would keep keys the client meant to clear.
     projectSettingsOverrides: projectSettingsOverridesPatch,
     // Only the server can apply this patch and stamp a revision.
@@ -631,6 +674,10 @@ export function applyServerSettingsPatch(
     ...(patch.defaultProjectScripts !== undefined
       ? { defaultProjectScripts: patch.defaultProjectScripts }
       : {}),
+    ...(mcpServersPatch !== undefined
+      ? { mcpServers: mergeMcpServersPatch(current.mcpServers, mcpServersPatch) }
+      : {}),
+    ...(patch.eagerMcpServers !== undefined ? { eagerMcpServers: patch.eagerMcpServers } : {}),
     ...(usageLimitSourcesPatch !== undefined
       ? {
           usageLimitSources: mergeSettingsEntries(

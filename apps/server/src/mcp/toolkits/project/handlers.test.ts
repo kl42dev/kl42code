@@ -355,6 +355,7 @@ it.effect.each([
       ...liveThreadShell(ThreadId.make("caller")),
       projectId: local ? projectId : ProjectId.make("other"),
       ...(pins === undefined ? {} : { activePromptSkills: pins }),
+      toolOverrides: { mcpServers: { on: true, off: false } },
       worktreePath: cwd,
     };
     const services = Layer.mergeAll(
@@ -397,6 +398,10 @@ it.effect.each([
     if (expected === undefined)
       yield* assertChildPrompts(launched[0]?.inherited?.activePromptSkills);
     expect(launched[0]?.inherited?.activePromptSkills).toEqual(expected);
+    // A server name can mean another server in another project, so only "off" follows there.
+    expect(launched[0]?.inherited?.toolOverrides).toEqual({
+      mcpServers: local ? { on: true, off: false } : { off: false },
+    });
   }).pipe(Effect.provide(NodeServices.layer)),
 );
 

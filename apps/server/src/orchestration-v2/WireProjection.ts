@@ -422,6 +422,7 @@ const appThreadEventTypes = {
   "thread.active-reordered": true,
   "thread.tags-updated": true,
   "thread.active-prompts-updated": true,
+  "thread.tool-overrides-updated": true,
   "thread.visited": true,
   "thread.marked-unread": true,
   "thread.metadata-updated": true,
