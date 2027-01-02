@@ -118,7 +118,10 @@ const rolledBackRun = Schema.decodeSync(OrchestrationV2Run)({
 });
 
 // Serves the orchestration HTTP routes over real stores; `allowed` gates the read scope.
-const serveOrchestrationHttp = (allowed: () => boolean) =>
+const serveOrchestrationHttp = (
+  allowed: () => boolean,
+  granted: ReadonlyArray<AuthEnvironmentScope> = ["orchestration:read"],
+) =>
   Effect.gen(function* () {
     const runtime = ProviderReplayHarness.layerWithRegistry(
       { name: "thread-transcript" },
@@ -164,7 +167,7 @@ const serveOrchestrationHttp = (allowed: () => boolean) =>
                 sessionId: AuthSessionId.make("test-session"),
                 subject: "test",
                 method: "bearer-access-token",
-                scopes: new Set<AuthEnvironmentScope>(allowed() ? ["orchestration:read"] : []),
+                scopes: new Set<AuthEnvironmentScope>(allowed() ? granted : []),
               }),
             ),
           ),
@@ -387,6 +390,40 @@ it.effect("serves only the public toolkit summary on all three ordinary HTTP sna
     expect(shell.threads).toEqual([expect.objectContaining({ toolkitPolicySummary: summary })]);
     expect(full.projection.thread.toolkitPolicySummary).toEqual(summary);
     expect(bounded.projection.thread.toolkitPolicySummary).toEqual(summary);
+  }),
+);
+
+it.effect.each([
+  { scope: "orchestration:read", status: 403, captains: 1 },
+  { scope: "orchestration:operate", status: 200, captains: 0 },
+] as const)("answers $status to a captain release with $scope", (row) =>
+  Effect.gen(function* () {
+    const { eventSink, handler, services } = yield* serveOrchestrationHttp(() => true, [row.scope]);
+    yield* eventSink.write({
+      events: [
+        {
+          id: EventId.make("promoted"),
+          type: "thread.metadata-updated",
+          threadId: thread.id,
+          occurredAt: now,
+          payload: { ...thread, captain: { promotedAt: "2026-09-01T00:00:00.000Z" } },
+        },
+      ],
+    });
+    const response = yield* Effect.promise(() =>
+      handler(
+        new Request("http://localhost/api/orchestration/captains/release", {
+          method: "POST",
+          headers: { [ORCHESTRATION_PROTOCOL_HEADER]: ORCHESTRATION_PROTOCOL_VERSION_TEXT },
+        }),
+      ),
+    );
+    expect(response.status).toBe(row.status);
+    const { threads } = yield* Context.get(
+      services,
+      ThreadManagementService.ThreadManagementService,
+    ).getShellSnapshot();
+    expect(threads.filter((shell) => shell.captain != null)).toHaveLength(row.captains);
   }),
 );
 

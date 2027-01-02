@@ -1,4 +1,5 @@
 import {
+  AuthOrchestrationOperateScope,
   AuthOrchestrationReadScope,
   EnvironmentHttpApi,
   type OrchestrationProjectShell,
@@ -302,6 +303,17 @@ export const layer = HttpApiBuilder.group(
                 }),
               ),
             );
+        }),
+      )
+      .handle(
+        "releaseCaptains",
+        Effect.fn("environment.orchestration.releaseCaptains")(function* (args) {
+          yield* annotateEnvironmentRequest(args.endpoint.name);
+          yield* requireEnvironmentScope(AuthOrchestrationOperateScope);
+          return yield* threadManagement.releaseCaptains.pipe(
+            traceLocalHandlerWork,
+            Effect.catch((cause) => failEnvironmentInternal("captain_release_failed", cause)),
+          );
         }),
       );
   }),
