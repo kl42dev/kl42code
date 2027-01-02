@@ -673,6 +673,7 @@ const makeHarness = Effect.fn("makeThreadSettlementHarness")(function* (options:
     start: Effect.void,
     ready: Effect.void,
     getWsConnectClientConfig: Effect.succeed({ wsConnectUrl: null }),
+    getCompleteSettings: Effect.die("Unexpected complete settings read"),
     getSettings: Ref.update(settingsReadCount, (count) => count + 1).pipe(
       Effect.andThen(Ref.get(settings)),
     ),
