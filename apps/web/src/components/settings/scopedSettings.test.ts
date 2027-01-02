@@ -626,7 +626,9 @@ describe("scoped settings writes", () => {
     expect(
       planScopedSettingsPatch(checkout, [laptop, withServers], { defaultThreadEnvMode: null })
         .serverWrites[0]?.patch,
-    ).toEqual({ projectSettingsOverrides: { [projectId]: null } });
+    ).toEqual({
+      projectSettingsOverrides: { [projectId]: { mcpServers: { docs: { enabled: false } } } },
+    });
   });
 
   it("never substitutes an environment-default write for an invalid scope", () => {

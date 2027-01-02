@@ -352,7 +352,7 @@ type ProjectSettingsOverridesPatch = Omit<ProjectSettingsOverrides, "mcpServers"
 
 // Older clients omit providerInstances and mcpServers during whole-entry replacement; preserve them
 // to avoid wiping overrides. They also send null once every setting they know is gone, so null keeps
-// mcpServers too: each server is removed by name. An entry with mcpServers alone only changes those.
+// mcpServers too: each server is removed by name.
 function mergeProjectSettingsOverridesPatch(
   current: Readonly<Record<string, ProjectSettingsOverrides>>,
   patch: Readonly<Record<string, ProjectSettingsOverridesPatch | null>>,
@@ -377,11 +377,6 @@ function mergeProjectSettingsOverridesPatch(
       next.set(projectId, { ...serverOwned, ...keptMcpServers });
       continue;
     }
-    if (Object.keys(entry).join() === "mcpServers") {
-      const { mcpServers: _replaced, ...others } = stored ?? {};
-      next.set(projectId, { ...others, ...keptMcpServers });
-      continue;
-    }
     const storedProviderInstances = stored?.providerInstances;
     next.set(projectId, {
       // Preserve downgraded storage, but reject new unknown writes so clients can detect unsupported settings.
@@ -396,6 +391,21 @@ function mergeProjectSettingsOverridesPatch(
         ? {}
         : { providerInstances: storedProviderInstances }),
     });
+  }
+  return Object.fromEntries(next);
+}
+
+function mergeProjectMcpServersOverridesPatch(
+  current: Readonly<Record<string, ProjectSettingsOverrides>>,
+  patch: Readonly<Record<string, McpServerProjectOverridesPatch>>,
+): Record<string, ProjectSettingsOverrides> {
+  const next = new Map(Object.entries(current));
+  for (const [projectId, serversPatch] of Object.entries(patch)) {
+    const stored = next.get(projectId);
+    const { mcpServers: _replaced, ...others } = stored ?? {};
+    const mcpServers = mergeProjectMcpServersPatch(stored?.mcpServers ?? {}, serversPatch);
+    const keptMcpServers = Object.keys(mcpServers).length === 0 ? {} : { mcpServers };
+    next.set(projectId, { ...others, ...keptMcpServers });
   }
   return Object.fromEntries(next);
 }
@@ -515,6 +525,7 @@ export function applyServerSettingsPatch(
     usagePriceOverrides: usagePriceOverridesPatch,
     usageModelAliases: usageModelAliasesPatch,
     mcpServers: mcpServersPatch,
+    projectMcpServersPatch,
     eagerMcpServersPatch,
     // Entry replacement: deepMerge would keep keys the client meant to clear.
     projectSettingsOverrides: projectSettingsOverridesPatch,
@@ -699,14 +710,22 @@ export function applyServerSettingsPatch(
           },
         }
       : {}),
-    ...(projectSettingsOverridesPatch !== undefined
+    ...(projectSettingsOverridesPatch !== undefined || projectMcpServersPatch !== undefined
       ? {
           projectSettingsOverrides: Object.fromEntries(
             Object.entries(
-              mergeProjectSettingsOverridesPatch(
-                current.projectSettingsOverrides,
-                projectSettingsOverridesPatch,
-              ),
+              (() => {
+                const afterEntries =
+                  projectSettingsOverridesPatch !== undefined
+                    ? mergeProjectSettingsOverridesPatch(
+                        current.projectSettingsOverrides,
+                        projectSettingsOverridesPatch,
+                      )
+                    : current.projectSettingsOverrides;
+                return projectMcpServersPatch !== undefined
+                  ? mergeProjectMcpServersOverridesPatch(afterEntries, projectMcpServersPatch)
+                  : afterEntries;
+              })(),
             ).filter(([, entry]) => Object.values(entry).some((value) => value !== undefined)),
           ),
         }

@@ -91,15 +91,15 @@ describe("MCP server settings", () => {
       mcpServers: { own: command("own") },
     });
     const switched = patch(edited, {
-      projectSettingsOverrides: {
-        [projectId]: { mcpServers: { own: { enabled: false }, linear: { enabled: true } } },
+      projectMcpServersPatch: {
+        [projectId]: { own: { enabled: false }, linear: { enabled: true } },
       },
     });
     expect(project(switched)?.mcpServers).toEqual({
       own: { ...command("own"), enabled: false },
       linear: { enabled: true },
     });
-    // Servers alone are an edit to them, so a setting another client changed meanwhile stays.
+    // Explicit projectMcpServersPatch preserves sibling overrides changed concurrently.
     expect(project(switched)).toMatchObject({
       futureSetting: { kept: true },
       defaultAutoPull: true,
@@ -108,7 +108,7 @@ describe("MCP server settings", () => {
     const cleared = patch(switched, { projectSettingsOverrides: { [projectId]: null } });
     expect(project(cleared)?.mcpServers).toEqual(project(switched)?.mcpServers);
     const removed = patch(cleared, {
-      projectSettingsOverrides: { [projectId]: { mcpServers: { own: null, linear: null } } },
+      projectMcpServersPatch: { [projectId]: { own: null, linear: null } },
     });
     expect(project(removed)).toBeUndefined();
   });
@@ -128,19 +128,25 @@ describe("MCP server settings", () => {
     const project = (mcpServers: McpServerProjectOverridesPatch) => ({
       projectSettingsOverrides: { [projectId]: { mcpServers } },
     });
+    const projectPatch = (mcpServers: McpServerProjectOverridesPatch) => ({
+      projectMcpServersPatch: { [projectId]: mcpServers },
+    });
     const both = [AuthSettingsWriteScope, AuthProvidersManageScope];
     for (const servers of [{ linear }, { linear: null }]) {
       expect(scopes({ mcpServers: servers })).toEqual(both);
       expect(scopes(project(servers))).toEqual(both);
+      expect(scopes(projectPatch(servers))).toEqual(both);
     }
     expect(scopes({ mcpServers: { linear: { enabled: false } } })).toEqual([
       AuthSettingsWriteScope,
     ]);
     expect(scopes(project({ linear: { enabled: false } }))).toEqual([AuthSettingsWriteScope]);
+    expect(scopes(projectPatch({ linear: { enabled: false } }))).toEqual([AuthSettingsWriteScope]);
     expect(scopes({ eagerMcpServers: ["linear"] })).toEqual(both);
     expect(scopes({ eagerMcpServers: [] })).toEqual(both);
     expect(scopes({ eagerMcpServersPatch: { linear: false } })).toEqual(both);
     expect(scopes(project({ linear: { enabled: true, eager: true } }))).toEqual(both);
+    expect(scopes(projectPatch({ linear: { enabled: true, eager: true } }))).toEqual(both);
   });
 
   it("lets a project's own server choose its startup", () => {

@@ -100,7 +100,7 @@ const mcpServerPatch = (
 ): ServerSettingsPatch =>
   projectId === null
     ? { mcpServers: servers }
-    : { projectSettingsOverrides: { [projectId]: { mcpServers: servers } } };
+    : { projectMcpServersPatch: { [projectId]: servers } };
 
 export const switchMcpServerPatch = (
   projectId: ProjectId | null,

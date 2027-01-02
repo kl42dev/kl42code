@@ -2362,6 +2362,10 @@ export const ServerSettingsPatch = Schema.Struct({
   ),
 
   mcpServers: Schema.optionalKey(McpServersPatch),
+  /** Changes single MCP servers on a project without replacing its other overrides. */
+  projectMcpServersPatch: Schema.optionalKey(
+    Schema.Record(ProjectId, McpServerProjectOverridesPatch),
+  ),
   /** Replaces the whole list; `eagerMcpServersPatch` changes single servers. */
   eagerMcpServers: Schema.optionalKey(Schema.Array(McpServerName)),
   eagerMcpServersPatch: Schema.optionalKey(EagerMcpServersPatch),
@@ -2404,9 +2408,12 @@ export function requiredScopesForServerSettingsPatch(
       changesSettings = true;
     }
   }
-  const projectMcpServers = Object.values(patch.projectSettingsOverrides ?? {}).map(
-    (overrides) => overrides?.mcpServers,
-  );
+  const projectMcpServers = [
+    ...Object.values(patch.projectSettingsOverrides ?? {}).map(
+      (overrides) => overrides?.mcpServers,
+    ),
+    ...Object.values(patch.projectMcpServersPatch ?? {}),
+  ];
   if ([patch.mcpServers, ...projectMcpServers].some(definesMcpServers)) changesProviders = true;
   if (patch.eagerMcpServers !== undefined || patch.eagerMcpServersPatch !== undefined) {
     changesProviders = true;

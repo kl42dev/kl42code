@@ -156,6 +156,9 @@ describe("settings patches", () => {
   });
 
   it("switches with settings:write alone, in either scope", () => {
+    expect(switchMcpServerPatch(projectId, "docs", false)).toEqual({
+      projectMcpServersPatch: { [projectId]: { docs: { enabled: false } } },
+    });
     for (const project of [null, projectId]) {
       expect(
         requiredScopesForServerSettingsPatch(switchMcpServerPatch(project, "docs", false)),

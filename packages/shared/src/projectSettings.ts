@@ -276,16 +276,8 @@ export function clearProjectSettingsOverrides(
   if (current === undefined) return null;
   const next = { ...current };
   for (const key of keys) delete next[key];
-  return Object.keys(next).length === 0 ? null : projectSettingsEntry(next);
+  return Object.keys(next).length === 0 ? null : next;
 }
-
-/**
- * A project's whole entry as a patch. An entry with MCP servers alone would only change those, so
- * null, which keeps them, clears the rest.
- */
-export const projectSettingsEntry = (
-  entry: ProjectSettingsOverrides,
-): ProjectSettingsOverrides | null => (Object.keys(entry).join() === "mcpServers" ? null : entry);
 
 export function resolveWorktreeCleanup(
   settings: ServerSettings,

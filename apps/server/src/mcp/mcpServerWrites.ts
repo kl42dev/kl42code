@@ -39,8 +39,12 @@ export function changesMcpServers(
   current: ServerSettings,
   next: ServerSettings,
 ): boolean {
-  const { mcpServers, eagerMcpServers, eagerMcpServersPatch } = patch;
-  if ([mcpServers, eagerMcpServers, eagerMcpServersPatch].some((change) => change !== undefined)) {
+  const { mcpServers, projectMcpServersPatch, eagerMcpServers, eagerMcpServersPatch } = patch;
+  if (
+    [mcpServers, projectMcpServersPatch, eagerMcpServers, eagerMcpServersPatch].some(
+      (change) => change !== undefined,
+    )
+  ) {
     return true;
   }
   const ids = new Set([
