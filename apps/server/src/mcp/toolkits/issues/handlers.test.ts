@@ -4,6 +4,7 @@ import {
   ProjectId,
   ProviderInstanceId,
   ThreadId,
+  type DefaultIssueTracker,
   type IssueDetail,
   type OrchestrationProjectShell,
   type ThreadIssueLink,
@@ -12,6 +13,7 @@ import {
 import { describe, expect, it } from "@effect/vitest";
 import {
   IssueTrackerError,
+  type IssueTrackerApi,
   type StandaloneIssueTrackerApi,
 } from "@t3tools/source-control-core/server/IssueTracker";
 import * as Effect from "effect/Effect";
@@ -30,6 +32,7 @@ import { v2PullRequestThread } from "../../../orchestration-v2/testkit/pullReque
 import * as IssueTrackerBindings from "../../../persistence/IssueTrackerBindings.ts";
 import * as ProjectService from "../../../project/ProjectService.ts";
 import * as RepositoryIdentityResolver from "../../../project/RepositoryIdentityResolver.ts";
+import * as ServerSettings from "../../../serverSettings.ts";
 import * as McpInvocationContext from "../../McpInvocationContext.ts";
 import * as McpToolAccess from "../../McpToolAccess.ts";
 import * as McpToolAccessTestkit from "../../McpToolAccess.testkit.ts";
@@ -273,6 +276,7 @@ describe("issue toolkit handlers", () => {
         Layer.provide(
           Layer.mergeAll(
             projectLayer,
+            ServerSettings.layerTest().pipe(Layer.orDie),
             Layer.mock(RepositoryIdentityResolver.RepositoryIdentityResolver)({}),
             Layer.mock(IssueTrackerBindings.IssueTrackerBindingsRepository)({
               list: Effect.succeed(new Map([[PROJECT_ID, { tracker, scope: "ENG" }]])),
@@ -327,6 +331,7 @@ describe("issue toolkit handlers", () => {
         Layer.provide(
           Layer.mergeAll(
             projectLayer,
+            ServerSettings.layerTest().pipe(Layer.orDie),
             Layer.mock(RepositoryIdentityResolver.RepositoryIdentityResolver)({}),
             Layer.mock(IssueTrackerBindings.IssueTrackerBindingsRepository)({
               list: Effect.succeed(
@@ -355,6 +360,104 @@ describe("issue toolkit handlers", () => {
       expect(unbound).toMatchObject({ _tag: "IssueOperationError", reason: "not-found" });
       expect(unbound.message).toContain("Use one of: ENG, OPS.");
       expect(yield* Ref.get(filedIn)).toEqual(["OPS", "ENG"]);
+    }),
+  );
+
+  it.effect.each<
+    readonly [
+      main: DefaultIssueTracker | undefined,
+      bound: boolean,
+      listed: ReadonlyArray<string> | null,
+    ]
+  >([
+    [undefined, true, ["github", "linear"]],
+    ["git-host", true, ["github"]],
+    [IssueTrackerKind.make("linear"), false, null],
+  ])("sends only to the main tracker %s (Linear bound: %s)", ([main, bound, listed]) =>
+    Effect.gen(function* () {
+      const linearKind = IssueTrackerKind.make("linear");
+      const reads = yield* Ref.make<ReadonlyArray<string>>([]);
+      const api = (kind: IssueTrackerKind): IssueTrackerApi => ({
+        kind,
+        capabilities: detail.capabilities,
+        getViewer: () => Effect.succeed("user"),
+        listIssues: () =>
+          Ref.update(reads, (kinds) => [...kinds, kind]).pipe(
+            Effect.as({ items: [], nextCursor: `${kind}-2` }),
+          ),
+        getComments: () => Effect.succeed({ comments: [], nextCursor: null }),
+        getIssue: ({ key }) => Effect.succeed({ ...detail, reactions: [], viewer: "user", key }),
+        create: () =>
+          Ref.update(reads, (kinds) => [...kinds, kind]).pipe(
+            Effect.as({ key: "1", url: detail.url, displayKey: "#1" }),
+          ),
+      });
+      const linear: StandaloneIssueTrackerApi = {
+        ...api(linearKind),
+        standalone: {
+          tracker: linearKind,
+          displayName: "Linear",
+          host: "linear.app",
+          scopeNoun: "team",
+          credential: { label: "Personal API key", helpUrl: null },
+        },
+        parseIssueUrl: () => null,
+        probeCredential: () => Effect.succeed({ account: "user", scopes: [] }),
+      };
+      const issueLayer = IssueService.layer.pipe(
+        Layer.provide(
+          Layer.mergeAll(
+            projectLayer,
+            ServerSettings.layerTest({
+              projectSettingsOverrides:
+                main === undefined ? {} : { [PROJECT_ID]: { defaultIssueTracker: main } },
+            }).pipe(Layer.orDie),
+            Layer.mock(RepositoryIdentityResolver.RepositoryIdentityResolver)({}),
+            Layer.mock(IssueTrackerBindings.IssueTrackerBindingsRepository)({
+              list: Effect.succeed(
+                new Map(bound ? [[PROJECT_ID, { tracker: linearKind, scope: "ENG" }]] : []),
+              ),
+            }),
+            Layer.succeed(
+              IssueTrackerRegistry.IssueTrackerRegistry,
+              IssueTrackerRegistry.fromTrackers([api(GITHUB), linear]),
+            ),
+          ),
+        ),
+      );
+      const { call } = yield* makeHarness([], issueLayer);
+      const readBy = (input: Parameters<typeof call<"list_issues">>[1]) =>
+        Ref.set(reads, []).pipe(
+          Effect.andThen(call("list_issues", input)),
+          Effect.andThen(Ref.get(reads)),
+          Effect.map((kinds) => kinds.toSorted()),
+        );
+
+      if (listed === null) {
+        // The title, the body and the search text stay here, as the other tracker may be public.
+        const refused = { _tag: "IssueOperationError", operation: "scope" };
+        const draft = { title: "Private title", body: "Private body" };
+        expect(yield* Effect.flip(call("create_issue", draft))).toMatchObject(refused);
+        expect(yield* Effect.flip(call("list_issues", { query: "private" }))).toMatchObject(
+          refused,
+        );
+        expect(yield* Ref.get(reads)).toEqual([]);
+        expect(yield* readBy({ allTrackers: true })).toEqual(["github"]);
+        expect(yield* call("create_issue", { ...draft, scope: "T3Tools/T3Code" })).toMatchObject({
+          tracker: GITHUB,
+        });
+        return;
+      }
+      expect(yield* readBy({})).toEqual(listed);
+      const all = yield* call("list_issues", { allTrackers: true });
+      expect(yield* readBy({ allTrackers: true })).toEqual(["github", "linear"]);
+      // Cursors already name their scopes, so a next page needs no second opt-in.
+      expect(yield* readBy({ cursors: all.nextCursors })).toEqual(["github", "linear"]);
+      // Trackers number issues without the mark people write.
+      expect(yield* call("read_issue", { key: "#42" })).toMatchObject({
+        tracker: GITHUB,
+        key: "42",
+      });
     }),
   );
 

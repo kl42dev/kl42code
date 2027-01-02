@@ -232,7 +232,11 @@ function EmptyDetailHeader(props: { readonly onCompose: (() => void) | undefined
 }
 
 function WorkspaceColumns(
-  props: ViewProps & { readonly primary: Route; readonly detail: Route[] },
+  props: ViewProps & {
+    readonly primary: Route;
+    readonly detail: Route[];
+    readonly onDetailAppear: () => void;
+  },
 ) {
   const gt = useGT();
   const {
@@ -347,7 +351,10 @@ function WorkspaceColumns(
   };
   const hostRef = useRef<SplitHostCommands>(null);
   const activeDetailKey = props.detail.at(-1)?.key;
-  const compactColumn = activeDetailKey ? "secondary" : "primary";
+  const [hasAppeared, setHasAppeared] = useState(false);
+  // A Duo split first shown collapsed must mount its primary column before showing a detail.
+  const compactColumn =
+    activeDetailKey && (deviceType !== "duo-folded" || hasAppeared) ? "secondary" : "primary";
   const collapsed = useRef(!layout.usesSplitView);
   const collapsedColumn = useRef<CollapsedSplitColumn>({ visible: compactColumn, leaving: null });
   const threadParams = props.detail.findLast((route) => route.name === "Thread")?.params;
@@ -392,6 +399,10 @@ function WorkspaceColumns(
     type: "willAppear" | "didAppear" | "willDisappear" | "didDisappear",
     key: string,
   ) => {
+    if (type === "didAppear" && tabVisible) {
+      if (!hasAppeared) setHasAppeared(true);
+      if (key === activeDetailKey) props.onDetailAppear();
+    }
     if (!collapsed.current || layout.usesSplitView) return;
     const transition = collapsedSplitTransition(
       collapsedColumn.current,
@@ -404,12 +415,13 @@ function WorkspaceColumns(
     if (transition.pop) props.navigation.dispatch(transition.pop);
   };
 
+  const canShowCompactColumn = !layout.usesSplitView && (deviceType !== "duo-folded" || tabVisible);
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- tells the native split host which column to show while collapsed
   useEffect(() => {
-    if (layout.usesSplitView || collapsedColumn.current.visible === compactColumn) return;
+    if (!canShowCompactColumn || collapsedColumn.current.visible === compactColumn) return;
     collapsedColumn.current = { ...collapsedColumn.current, visible: compactColumn };
     hostRef.current?.show(compactColumn);
-  }, [compactColumn, layout.usesSplitView]);
+  }, [canShowCompactColumn, compactColumn]);
 
   const awaitingCollapseHide = nextInspectorCollapseState.awaitingCollapseHide;
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- retries hiding UIKit's collapsed inspector modal after the fold transition completes if the mid-transition hide was dropped
@@ -636,6 +648,13 @@ function WorkspaceStackView(props: ViewProps & { readonly nativeColumns: boolean
     render: () => (
       <WorkspaceNativeTabs
         tabsInSidebarColumn={props.nativeColumns && !workspacePage && deviceType === "pad"}
+        // Keep the tab cover while the collapsed split switches from the list to its first detail.
+        waitForDetail={
+          deviceType === "duo-folded" &&
+          props.nativeColumns &&
+          !workspacePage &&
+          topDetailKey !== undefined
+        }
         hidden={
           projection.detail.length > 0 &&
           !primaryVisible &&
@@ -643,7 +662,7 @@ function WorkspaceStackView(props: ViewProps & { readonly nativeColumns: boolean
           (metrics?.verticalBarEdge ?? "none") === "none"
         }
       >
-        {(slotWorkspace, headerOnly) => {
+        {(slotWorkspace, headerOnly, onDetailAppear) => {
           // A tab not shown yet renders the page opening it shows, under the key it opens with,
           // so that page is already on screen in the tab when it's selected.
           const tab = slotWorkspace.settingsOpen ? "settings" : slotWorkspace.state.selectedTab;
@@ -666,6 +685,7 @@ function WorkspaceStackView(props: ViewProps & { readonly nativeColumns: boolean
               descriptors={slotDescriptors}
               primary={primaryRoute}
               detail={detail}
+              onDetailAppear={onDetailAppear}
             />
           ) : (
             <V5CardStackView

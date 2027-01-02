@@ -15,6 +15,7 @@ import { cn } from "../../lib/utils";
 import type { EnvironmentPresentation } from "../../state/environments";
 import { EnvironmentMachineIcon } from "../EnvironmentMachineIcon";
 import { resolveEnvModeLabel, WORKTREE_SUBMODULES_LABELS } from "../BranchToolbar.logic";
+import { issueTrackerPresentation } from "../issue/issuePresentation";
 import { PULL_REQUEST_MERGE_METHOD_LABELS } from "../pullRequest/pullRequestDetail.logic";
 import { Button, InlineButton } from "../ui/button";
 import { Collapsible, CollapsiblePanel, CollapsibleTrigger } from "../ui/collapsible";
@@ -87,6 +88,11 @@ function formatValue(
       return resolve(
         PULL_REQUEST_MERGE_METHOD_LABELS[value as keyof typeof PULL_REQUEST_MERGE_METHOD_LABELS],
       );
+    }
+    if (key === "defaultIssueTracker") {
+      return value === "git-host"
+        ? resolve(msg("Git host"))
+        : issueTrackerPresentation(value).providerName;
     }
     return value === "" ? resolve(msg("Empty")) : value;
   }
