@@ -1741,6 +1741,7 @@ export function resolveCaptainCommand(input: {
     | "draft"
     | Pick<EnvironmentThreadShell, "captain" | "lineage" | "delegatedFrom" | "runtime">
     | null;
+  readonly hasUnfinishedRuns?: boolean;
   readonly startsAsCaptain: boolean;
   readonly captainsEnabled: boolean;
   readonly canOperate: boolean;
@@ -1749,5 +1750,7 @@ export function resolveCaptainCommand(input: {
   if (!input.canOperate) return null;
   if (thread === "draft") return captainsEnabled && !input.startsAsCaptain ? "ready" : null;
   if (thread === null || captainMenuState(thread, captainsEnabled) !== false) return null;
-  return threadRuntimeCanArchive(thread.runtime) ? "ready" : "busy";
+  return input.hasUnfinishedRuns !== true && threadRuntimeCanArchive(thread.runtime)
+    ? "ready"
+    : "busy";
 }

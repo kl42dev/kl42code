@@ -1794,6 +1794,11 @@ describe("resolveCaptainCommand", () => {
   it.each([
     ["an idle thread", { ...base, thread: idle }, "ready"],
     ["a thread whose agent works", { ...base, thread: running }, "busy"],
+    [
+      "an idle-looking thread with a held queued run",
+      { ...base, thread: idle, hasUnfinishedRuns: true },
+      "busy",
+    ],
     ["a thread the user may only read", { ...base, thread: idle, canOperate: false }, null],
     ["a draft", { ...base, thread: "draft" }, "ready"],
     ["a draft the user may not send", { ...base, thread: "draft", canOperate: false }, null],

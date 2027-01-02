@@ -2925,9 +2925,20 @@ export default function ChatView(props: ChatViewProps) {
   const armFreshSessionStable = useStableCallback(() => armFreshSession(routeThreadKey));
   const captainsEnabled = serverConfig?.settings.captainsEnabled === true;
   const startsAsCaptain = isLocalDraftThread && captainsEnabled && draftThread?.captain === true;
+  const hasUnfinishedRuns =
+    isServerThread &&
+    serverProjection?.runs.some(
+      (run) =>
+        run.status === "queued" ||
+        run.status === "preparing" ||
+        run.status === "starting" ||
+        run.status === "running" ||
+        run.status === "waiting",
+    ) === true;
   const captainCommand = canRunThreadCommand
     ? resolveCaptainCommand({
         thread: isLocalDraftThread ? "draft" : activeThreadShell,
+        hasUnfinishedRuns,
         startsAsCaptain,
         captainsEnabled,
         canOperate: canOperateThread,
