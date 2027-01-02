@@ -934,7 +934,7 @@ function ScheduledTaskRow({
   );
 }
 
-function ScheduledTaskThreadLink({
+export function ScheduledTaskThreadLink({
   environmentId,
   threadId,
 }: {

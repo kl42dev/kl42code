@@ -34,6 +34,7 @@ export type SettingsPath =
   | "/settings/browser"
   | "/settings/devices"
   | "/settings/scheduled-tasks"
+  | "/settings/webhooks"
   | "/settings/source-control"
   | "/settings/worktrees"
   | "/settings/connections"
@@ -119,6 +120,7 @@ export const SETTINGS_SECTION_LABELS: Readonly<Record<SettingsPath, string>> = {
   "/settings/browser": msg("Browser"),
   "/settings/devices": msg("Devices"),
   "/settings/scheduled-tasks": msg("Scheduled tasks"),
+  "/settings/webhooks": msg("Webhooks"),
   "/settings/source-control": msg("Source control & issues"),
   "/settings/worktrees": msg("Worktrees"),
   "/settings/connections": msg("Environments"),
@@ -181,6 +183,7 @@ export const SETTINGS_NAV_GROUPS: ReadonlyArray<{
     paths: [
       "/settings/connections",
       "/settings/access",
+      "/settings/webhooks",
       ...(isWsConnectAvailable() ? (["/settings/ws-connect"] as const) : []),
       ...(isSecretsFeatureEnabled ? (["/settings/secrets"] as const) : []),
     ],
@@ -1161,6 +1164,14 @@ export const SETTINGS_SEARCH_ITEMS = [
     to: "/settings/scheduled-tasks",
   },
   {
+    id: "webhooks",
+    title: msg("Webhooks"),
+    to: "/settings/webhooks",
+    searchTerms: [
+      msg("outbound event notification slack discord zapier http url signing secret deliveries"),
+    ],
+  },
+  {
     id: "agent-browser-access",
     title: msg("Agent browser access"),
     to: "/settings/browser",
@@ -1639,6 +1650,7 @@ const SETTINGS_CATEGORY_SCOPES: Readonly<Record<SettingsPath, SettingsSearchScop
   "/settings/skills": null,
   "/settings/secrets": null,
   "/settings/scheduled-tasks": null,
+  "/settings/webhooks": null,
   "/settings/maintenance": null,
   "/settings/labs": null,
   "/settings/about": null,
