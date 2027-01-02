@@ -36,6 +36,7 @@ import type { Project, Thread } from "../types";
 import { AgentPanel } from "./chat/AgentPanel";
 import { openAgentTasks } from "./chat/agentPanel.logic";
 import { CommandPalette } from "./CommandPalette";
+import { toastManager } from "./ui/toast";
 
 const entities = vi.hoisted(() => ({
   projects: [] as ReadonlyArray<Project>,
@@ -46,6 +47,8 @@ const entities = vi.hoisted(() => ({
   delegatedUnderParent: new Set<string>() as ReadonlySet<string>,
   tasksEnvironment: null as EnvironmentId | null,
   handleNewThread: vi.fn(async () => undefined),
+  captainsEnvironment: null as EnvironmentId | null,
+  canOperate: true,
 }));
 vi.mock("../state/session", async (original) => {
   const actual = await original<typeof import("../state/session")>();
@@ -55,12 +58,46 @@ vi.mock("../state/session", async (original) => {
   } as ServerConfig);
   return {
     ...actual,
+    readEnvironmentScope: (...args: Parameters<typeof actual.readEnvironmentScope>) =>
+      args[0] === entities.captainsEnvironment
+        ? entities.canOperate
+        : actual.readEnvironmentScope(...args),
     environmentSession: {
       ...actual.environmentSession,
       initialConfigValueAtom: (environmentId: EnvironmentId) =>
         environmentId === entities.tasksEnvironment
           ? tasksConfig
           : actual.environmentSession.initialConfigValueAtom(environmentId),
+    },
+  };
+});
+vi.mock("../state/environments", async (original) => {
+  const { DEFAULT_SERVER_SETTINGS } = await import("@t3tools/contracts");
+  const actual = await original<typeof import("../state/environments")>();
+  return {
+    ...actual,
+    useEnvironments: () => {
+      const result = actual.useEnvironments();
+      const environmentId = entities.captainsEnvironment;
+      return environmentId === null
+        ? result
+        : {
+            ...result,
+            environments: [
+              {
+                environmentId,
+                label: "Local",
+                entry: { enabled: true, target: { _tag: "PrimaryConnectionTarget" } },
+                connection: { phase: "connected" },
+                serverConfig: {
+                  settings: { ...DEFAULT_SERVER_SETTINGS, captainsEnabled: true },
+                  environment: { capabilities: {}, platform: { os: "darwin", arch: "arm64" } },
+                  providers: [],
+                  availableEditors: [],
+                },
+              },
+            ] as unknown as typeof result.environments,
+          };
     },
   };
 });
@@ -116,6 +153,8 @@ function setup(state: Partial<typeof entities> = {}) {
   entities.routeTarget = state.routeTarget ?? null;
   entities.tasksEnvironment = state.tasksEnvironment ?? null;
   entities.delegatedUnderParent = state.delegatedUnderParent ?? new Set();
+  entities.captainsEnvironment = state.captainsEnvironment ?? null;
+  entities.canOperate = state.canOperate ?? true;
   entities.handleNewThread.mockClear();
 }
 
@@ -387,6 +426,36 @@ describe("CommandPalette open intents", () => {
         },
       }),
     );
+  });
+
+  it.each([true, false])("offers a new captain only to who can run it: %s", async (canOperate) => {
+    const project = makeProject("acme");
+    setup({
+      projects: [project],
+      activeThread: makeThreadFixture({
+        environmentId: project.environmentId,
+        projectId: project.id,
+      }),
+      captainsEnvironment: project.environmentId,
+      canOperate,
+    });
+    await using _screen = await render(<CommandPalette>{null}</CommandPalette>);
+
+    openCommandPalette({ query: "acme" });
+    await expect.element(page.getByRole("option", { name: /New thread in acme/ })).toBeVisible();
+    const row = page.getByRole("option", { name: /New captain in acme/ });
+    if (!canOperate) {
+      await expect.element(row).not.toBeInTheDocument();
+      return;
+    }
+    using addToast = vi.spyOn(toastManager, "add");
+    await expect.element(row).toBeVisible();
+    const option = row.element() as HTMLElement;
+    // The grant ends before the palette renders again, which would take the row away.
+    entities.canOperate = false;
+    option.click();
+    await vi.waitFor(() => expect(addToast).toHaveBeenCalledOnce());
+    expect(entities.handleNewThread).not.toHaveBeenCalled();
   });
 
   it("restores focus to the real pre-palette opener when opening Tasks via Enter and closing Agent, and scopes heading focus to the target thread (P2-4)", async () => {

@@ -88,6 +88,7 @@ import {
   isPathSuggestionCurrent,
   extendReplacementRangeForTrailingSpace,
   replaceTextRange,
+  runPickedCommand,
 } from "../../composer-logic";
 import { DEFAULT_COMPOSER_PLACEHOLDER } from "../../composerPlaceholder";
 import {
@@ -461,7 +462,7 @@ export interface ChatComposerProps {
   /** Arms a fresh session for the next message; absent where `/clear` is unavailable. */
   onFreshSession?: (() => void) | undefined;
   /** Makes this thread or draft a captain; absent where `/captain` is unavailable. */
-  onBecomeCaptain?: (() => unknown) | undefined;
+  onBecomeCaptain?: (() => Promise<boolean>) | undefined;
   /** A captain takes every message into its running turn, whatever the follow-up setting says. */
   isCaptain?: boolean;
   environmentUnavailable: {
@@ -2150,6 +2151,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
   };
 
   const { onUsageLimitsCommand } = props;
+  const becomingCaptainRef = useRef(false);
   const onSelectComposerItem = (item: ComposerCommandItem) => {
     if (composerSelectLockRef.current) return;
     composerSelectLockRef.current = true;
@@ -2193,14 +2195,24 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
         }
         return;
       }
-      if (item.command === "clear" || item.command === "captain") {
+      if (item.command === "captain") {
+        const { onBecomeCaptain } = props;
+        if (!onBecomeCaptain) return;
+        void runPickedCommand(becomingCaptainRef, onBecomeCaptain, () => {
+          const applied = applyPromptReplacementStable(trigger.rangeStart, trigger.rangeEnd, "", {
+            expectedText: snapshot.value.slice(trigger.rangeStart, trigger.rangeEnd),
+          });
+          if (applied) setComposerHighlightedItemId(null);
+        });
+        return;
+      }
+      if (item.command === "clear") {
         const applied = applyPromptReplacement(trigger.rangeStart, trigger.rangeEnd, "", {
           expectedText: snapshot.value.slice(trigger.rangeStart, trigger.rangeEnd),
         });
         if (applied) {
           setComposerHighlightedItemId(null);
-          if (item.command === "captain") void props.onBecomeCaptain?.();
-          else props.onFreshSession?.();
+          props.onFreshSession?.();
         }
         return;
       }

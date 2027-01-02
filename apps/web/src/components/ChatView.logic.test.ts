@@ -24,6 +24,7 @@ import {
   isThreadEnvironmentLocked,
   recallCheckoutIsRepo,
   rememberCheckoutIsRepo,
+  resolveCaptainCommand,
   resolveThreadErrorBanner,
 } from "./ChatView.logic";
 import { ProviderDriverKind, type ServerProvider } from "@t3tools/contracts";
@@ -1780,5 +1781,24 @@ describe("resolveThreadErrorBanner", () => {
     },
   ])("$name", ({ input, expected }) => {
     expect(resolveThreadErrorBanner(input)).toEqual(expected);
+  });
+});
+
+describe("resolveCaptainCommand", () => {
+  const idle = makeThreadFixture({});
+  const running = makeThreadFixture({
+    runtime: { status: "running", activeRunId: RunId.make("run") } as Thread["runtime"],
+  });
+  const base = { startsAsCaptain: false, captainsEnabled: true, canOperate: true } as const;
+
+  it.each([
+    ["an idle thread", { ...base, thread: idle }, "ready"],
+    ["a thread whose agent works", { ...base, thread: running }, "busy"],
+    ["a thread the user may only read", { ...base, thread: idle, canOperate: false }, null],
+    ["a draft", { ...base, thread: "draft" }, "ready"],
+    ["a draft the user may not send", { ...base, thread: "draft", canOperate: false }, null],
+    ["an environment without captains", { ...base, thread: idle, captainsEnabled: false }, null],
+  ] as const)("%s", (_name, input, expected) => {
+    expect(resolveCaptainCommand(input)).toBe(expected);
   });
 });

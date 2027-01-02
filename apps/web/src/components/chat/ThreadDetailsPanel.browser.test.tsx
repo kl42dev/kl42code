@@ -18,6 +18,25 @@ const state = vi.hoisted(() => ({
   pullRequests: [] as unknown[],
   configLoaded: true,
   projects: [] as unknown[],
+  captain: null as { promotedAt: string } | null,
+  runThreads: [] as unknown[],
+}));
+
+vi.mock(import("~/state/threadRoster"), async (importOriginal) => ({
+  ...(await importOriginal()),
+  useThreadRoster: (() =>
+    state.captain === null
+      ? null
+      : {
+          subagents: [],
+          runThreads: state.runThreads,
+          links: [],
+          hiddenLinks: [],
+          launchedFrom: null,
+          note: null,
+          activeSubagentCount: 0,
+          activeLinkCount: 0,
+        }) as never,
 }));
 
 vi.mock(import("~/state/entities"), async (importOriginal) => ({
@@ -43,6 +62,8 @@ vi.mock(import("~/state/entities"), async (importOriginal) => ({
           worktreePath: state.folder,
           branch: null,
           pullRequests: state.pullRequests,
+          captain: state.captain,
+          runtime: null,
         }) as never,
   useServerConfigs: (() =>
     new Map(
@@ -115,7 +136,15 @@ function setup(input: {
   pullRequests?: ThreadPullRequestLink[];
   configLoaded?: boolean;
   projects?: unknown[];
+  captainRuns?: number;
 }) {
+  state.captain = input.captainRuns === undefined ? null : { promotedAt: "2026-11-22T00:00:00Z" };
+  state.runThreads = Array.from({ length: input.captainRuns ?? 0 }, (_, index) => ({
+    target: { environmentId: "environment", threadId: `worker-${index}`, isLocal: true },
+    title: `Worker ${index}`,
+    status: "running",
+    active: true,
+  }));
   state.configLoaded = input.configLoaded ?? true;
   state.projects = input.projects ?? [];
   state.workspaceRoot = input.workspaceRoot;
@@ -135,8 +164,10 @@ function Panel({
   fixture,
   isServerThread = true,
   onOpenSkills,
+  height = placement.height,
 }: {
   fixture: ReturnType<typeof setup>;
+  height?: number;
   isServerThread?: boolean;
   onOpenSkills?: () => void;
 }) {
@@ -152,8 +183,8 @@ function Panel({
         registerTimeline: noop,
         measureDetailsCard: noop,
         detailsCardTopInset: 0,
-        preferredDetailsCard: placement,
-        detailsCardPlacement: placement,
+        preferredDetailsCard: { ...placement, height },
+        detailsCardPlacement: { ...placement, height },
       }}
     >
       <ThreadDetailsPanel
@@ -305,3 +336,32 @@ it.each([true, false])(
     expect(open).toHaveBeenCalledOnce();
   },
 );
+
+it("does not count a captain's threads toward the card's density", async () => {
+  using fixture = setup({
+    workspaceRoot: "/work/plain",
+    folder: "/work/plain",
+    captainRuns: 12,
+  });
+  await using _screen = await render(<Panel fixture={fixture} height={340} />);
+  await expect.element(page.getByText("Worker 0")).toBeVisible();
+  await expect
+    .element(page.getByRole("region", { name: "Thread details" }))
+    .toHaveAttribute("data-density", "full");
+});
+
+it("keeps a captain's threads and activity toggle in the smallest card", async () => {
+  using fixture = setup({
+    workspaceRoot: "/work/plain",
+    folder: "/work/plain",
+    captainRuns: 12,
+  });
+  await using _screen = await render(<Panel fixture={fixture} height={60} />);
+  await expect
+    .element(page.getByRole("region", { name: "Thread details" }))
+    .toHaveAttribute("data-density", "essential");
+  await expect.element(page.getByRole("button", { name: "Show captain activity" })).toBeVisible();
+  await expect.element(page.getByText("Worker 0")).not.toBeInTheDocument();
+  await page.getByRole("button", { name: /^Working/ }).click();
+  await expect.element(page.getByText("Worker 0")).toBeVisible();
+});

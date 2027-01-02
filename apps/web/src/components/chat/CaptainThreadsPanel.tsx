@@ -100,7 +100,14 @@ function Row({
 }
 
 /** In a captain's thread details: the threads it runs, those that wait for the user first. */
-export function CaptainThreadsPanel({ threadRef }: { readonly threadRef: ScopedThreadRef }) {
+export function CaptainThreadsPanel({
+  threadRef,
+  compact,
+}: {
+  readonly threadRef: ScopedThreadRef;
+  /** Every group starts closed, so the rest of a small card stays in reach. */
+  readonly compact: boolean;
+}) {
   const gt = useGT();
   const navigate = useNavigate();
   const { environmentId, threadId } = threadRef;
@@ -174,7 +181,6 @@ export function CaptainThreadsPanel({ threadRef }: { readonly threadRef: ScopedT
       headingId="thread-details-captain-heading"
       title={gt("{count, plural, one {{count} thread} other {{count} threads}}", { count })}
       separated={false}
-      data-captain-threads-panel
       actions={
         <>
           <PanelAction
@@ -194,7 +200,7 @@ export function CaptainThreadsPanel({ threadRef }: { readonly threadRef: ScopedT
         </>
       }
     >
-      <div>
+      <div data-captain-threads-list>
         {count === 0 ? (
           <p className="px-2.5 pb-1 text-xs text-muted-foreground">
             <T>
@@ -203,8 +209,12 @@ export function CaptainThreadsPanel({ threadRef }: { readonly threadRef: ScopedT
             </T>
           </p>
         ) : null}
-        {groups.map(({ id, ...group }) => (
-          <ThreadLineageGroup key={`${captainKey}:${id}`} {...group}>
+        {groups.map(({ id, expanded, ...group }) => (
+          <ThreadLineageGroup
+            key={`${captainKey}:${id}:${compact}`}
+            expanded={expanded && !compact}
+            {...group}
+          >
             {(rows) =>
               rows.map((entry) => (
                 <Row

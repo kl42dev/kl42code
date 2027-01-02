@@ -1434,7 +1434,8 @@ function OpenCommandPaletteDialog(props: {
       activeProjectTitle &&
       contextualProjectRef !== null &&
       teamScope.includes(contextualProjectRef.environmentId) &&
-      captainsEnabledIn(contextualProjectRef.environmentId)
+      captainsEnabledIn(contextualProjectRef.environmentId) &&
+      readEnvironmentScope(contextualProjectRef.environmentId, AuthOrchestrationOperateScope)
     ) {
       actionItems.push({
         kind: "action",
@@ -1451,6 +1452,10 @@ function OpenCommandPaletteDialog(props: {
         searchTitle: gt("New captain in {project}", { project: activeProjectTitle }),
         icon: <ShipWheelIcon className={ITEM_ICON_CLASS} />,
         run: async () => {
+          const { environmentId } = contextualProjectRef;
+          if (!readEnvironmentScope(environmentId, AuthOrchestrationOperateScope)) {
+            throw new Error(gt("You do not have permission to start threads on this environment."));
+          }
           await startThread({
             mode: "code",
             code: { projectRef: contextualProjectRef, options: { captain: true } },

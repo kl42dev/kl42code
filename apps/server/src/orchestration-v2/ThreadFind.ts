@@ -455,9 +455,19 @@ export const makeThreadFind = Effect.fn("makeThreadFind")(function* (
               (cause) => new ProjectionStoreReadError({ threadId: input.threadId, cause }),
             ),
           );
-        // Answers rendered inside question cards must not appear as separate matches.
+        const promotedAt = data.promotedAt ?? null;
+        const conversation =
+          promotedAt === null
+            ? payloads
+            : yield* Effect.filter(payloads, (row) =>
+                Effect.map(decode(row), ({ item }) =>
+                  isInCaptainChat(item, Date.parse(promotedAt)),
+                ),
+              );
+        // Answers rendered inside question cards must not appear as separate matches. A captain's
+        // chat hides its cards but not the user's answers, so only cards on screen hold one.
         const foldedAnswerRunIds = new Map<string, OrchestrationV2TurnItem["runId"]>();
-        for (const payload of payloads) {
+        for (const payload of conversation) {
           if (payload.type !== "user_input_request") continue;
           const { item } = yield* decode(payload);
           if (item.type === "user_input_request" && item.questionAnswer)
@@ -474,15 +484,6 @@ export const makeThreadFind = Effect.fn("makeThreadFind")(function* (
           )
             embeddedResultRunIds.add(item.runId);
         }
-        const promotedAt = data.promotedAt ?? null;
-        const conversation =
-          promotedAt === null
-            ? payloads
-            : yield* Effect.filter(payloads, (row) =>
-                Effect.map(decode(row), ({ item }) =>
-                  isInCaptainChat(item, Date.parse(promotedAt)),
-                ),
-              );
         const rows =
           data.rendered ??
           conversation.filter(

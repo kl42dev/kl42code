@@ -216,8 +216,11 @@ export function ThreadDetailsPanel(props: ThreadDetailsPanelProps) {
         return (
           <>
             <div className="group/details-items">
-              {isCaptain && density !== "essential" ? (
-                <CaptainThreadsPanel threadRef={activeThreadRef} />
+              {isCaptain ? (
+                <CaptainThreadsPanel
+                  threadRef={activeThreadRef}
+                  compact={density === "essential"}
+                />
               ) : null}
               {show.project || show.environment || show.openIn || show.scripts || show.skills ? (
                 <ThreadDetailsSection

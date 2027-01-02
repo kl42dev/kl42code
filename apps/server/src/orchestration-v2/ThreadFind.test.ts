@@ -1076,6 +1076,24 @@ describe("V2 history materialization", () => {
         item("before", 90, "needle"),
         item("asked", 40, "needle", "user_message"),
         item("hidden", 30, "needle needle"),
+        // The answer stays when the question card it would fold into is hidden work.
+        item("async-answer:question", 25, "needle", "user_message"),
+        {
+          ...item("question", 26, ""),
+          type: "user_input_request",
+          requestId: RuntimeRequestId.make("question"),
+          questions: [],
+          questionAnswer: { requestId: "question", answers: {}, attachmentsByQuestionId: {} },
+        },
+        // A card from before the promotion is on screen and holds its answer.
+        item("async-answer:earlier", 80, "needle", "user_message"),
+        {
+          ...item("earlier", 81, ""),
+          type: "user_input_request",
+          requestId: RuntimeRequestId.make("earlier"),
+          questions: [],
+          questionAnswer: { requestId: "earlier", answers: {}, attachmentsByQuestionId: {} },
+        },
         sent("reply", 20, "mcp__t3-code__message_user"),
         sent("other-tool", 10, "mcp__t3-code__delegate_task"),
       ]);
@@ -1085,6 +1103,7 @@ describe("V2 history materialization", () => {
         );
       assert.deepEqual(yield* search(true), [
         ["asked", 1],
+        ["async-answer:question", 1],
         ["before", 1],
         ["reply", 1],
       ]);

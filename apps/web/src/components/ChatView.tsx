@@ -49,6 +49,7 @@ import { THREAD_FIND_BAR_RESERVED_HEIGHT } from "./chat/ThreadFindBar";
 import { useUsageLimitRecoveryBannerItem } from "./chat/UsageLimitRecoveryBanner";
 import {
   isThreadEnvironmentLocked,
+  resolveCaptainCommand,
   resolveDraftHeroState,
   resolveThreadErrorBanner,
 } from "./ChatView.logic";
@@ -439,7 +440,6 @@ import {
 import {
   canRemoveFromCaptain,
   captainCounts,
-  captainMenuState,
   type CaptainCounts,
   type CaptainWorker,
 } from "@t3tools/client-runtime/state/captain";
@@ -2925,15 +2925,25 @@ export default function ChatView(props: ChatViewProps) {
   const armFreshSessionStable = useStableCallback(() => armFreshSession(routeThreadKey));
   const captainsEnabled = serverConfig?.settings.captainsEnabled === true;
   const startsAsCaptain = isLocalDraftThread && captainsEnabled && draftThread?.captain === true;
-  const captainCommandAvailable =
-    canRunThreadCommand &&
-    (isLocalDraftThread
-      ? captainsEnabled && !startsAsCaptain
-      : activeThreadShell !== null &&
-        captainMenuState(activeThreadShell, captainsEnabled) === false);
+  const captainCommand = canRunThreadCommand
+    ? resolveCaptainCommand({
+        thread: isLocalDraftThread ? "draft" : activeThreadShell,
+        startsAsCaptain,
+        captainsEnabled,
+        canOperate: canOperateThread,
+      })
+    : null;
   const setThreadCaptain = useSetThreadCaptain();
   const moveToCaptain = useMoveToCaptain();
   const becomeCaptainStable = useStableCallback(async () => {
+    if (captainCommand !== "ready") {
+      toastManager.add({
+        type: "error",
+        title: gt("Could not make this thread a captain"),
+        description: gt("Wait until the agent is done, then try again."),
+      });
+      return false;
+    }
     if (isLocalDraftThread) {
       setDraftThreadContext(composerDraftTarget, { captain: true });
       return true;
@@ -3455,7 +3465,8 @@ export default function ChatView(props: ChatViewProps) {
     panelAnimationDurationMs,
     keepFullHistory,
     freshSessionAvailable: freshSessionCommandAvailable,
-    onBecomeCaptain: captainCommandAvailable ? becomeCaptainStable : undefined,
+    // A typed command that cannot run yet is refused, not sent to the agent as a message.
+    onBecomeCaptain: captainCommand === null ? undefined : becomeCaptainStable,
     resumeCompactionTokens,
     usageLimitsKey,
     usageLimitsOffered,
@@ -4392,7 +4403,7 @@ export default function ChatView(props: ChatViewProps) {
                                   freshSessionCommandAvailable ? armFreshSessionStable : undefined
                                 }
                                 onBecomeCaptain={
-                                  captainCommandAvailable ? becomeCaptainStable : undefined
+                                  captainCommand === "ready" ? becomeCaptainStable : undefined
                                 }
                                 onUsageLimitsCommand={
                                   usageLimitsOffered &&
