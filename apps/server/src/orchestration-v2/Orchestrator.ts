@@ -19800,6 +19800,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           command.type === "thread.runtime-mode.set" ||
           command.type === "thread.background-work.settle" ||
           command.type === "thread.context-policy.set" ||
+          command.type === "thread.tool-overrides.set" ||
           command.type === "thread.context-rescue-order.set" ||
           resumeContextRescue ||
           // A stale visit changes no read state.
