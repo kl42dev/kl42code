@@ -9,9 +9,14 @@ import {
 } from "@t3tools/contracts";
 import { searchableMessageSegments, searchablePlanSegments } from "@t3tools/shared/threadFindText";
 import { countThreadSearchOccurrences } from "@t3tools/shared/threadSearch";
-import { htmlRenderFromToolItem, mcpAppFromToolItem } from "@t3tools/shared/toolOutput";
+import {
+  htmlRenderFromToolItem,
+  mcpAppFromToolItem,
+  sentMessageFromToolItem,
+} from "@t3tools/shared/toolOutput";
 import * as Cache from "effect/Cache";
 import * as Data from "effect/Data";
+import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as RcRef from "effect/RcRef";
 import * as Schema from "effect/Schema";
@@ -87,7 +92,9 @@ function textKey(
         ? item.markdown
         : item.type === "user_message" || item.type === "assistant_message"
           ? item.text
-          : "",
+          : item.type === "dynamic_tool"
+            ? (sentMessageFromToolItem(item) ?? "")
+            : "",
     role:
       item.type === "proposed_plan" ? "plan" : item.type === "user_message" ? "user" : "assistant",
     streaming: item.type === "assistant_message" && item.streaming,
@@ -127,6 +134,16 @@ function documentFor(row: OrchestrationV2ProjectedTurnItem, count: number): Find
     runId: row.item.runId,
     count,
   };
+}
+
+/** Whether a captain's chat shows this text: from the promotion on, only the two sides' messages. */
+function isInCaptainChat(item: OrchestrationV2TurnItem, promotedAtMs: number): boolean {
+  if (DateTime.toEpochMillis(item.startedAt ?? item.updatedAt) < promotedAtMs) {
+    return item.type !== "dynamic_tool";
+  }
+  return item.type === "dynamic_tool"
+    ? item.status === "completed" && sentMessageFromToolItem(item) !== undefined
+    : item.type === "user_message" && item.createdBy === "user";
 }
 
 function countSegments(segments: readonly string[], query: string) {
@@ -212,6 +229,7 @@ export const makeThreadFind = Effect.fn("makeThreadFind")(function* (
         query: Schema.optional(Schema.String),
         skills: OrchestrationV2SearchThreadInput.fields.skills,
         theme: OrchestrationV2SearchThreadInput.fields.theme,
+        promotedAt: Schema.optionalKey(Schema.String),
       }),
     ),
   );
@@ -315,18 +333,22 @@ export const makeThreadFind = Effect.fn("makeThreadFind")(function* (
       renderedSnapshot: RenderedSnapshot,
     ) {
       const { threadId, theme } = input;
-      const active = yield* sql<{ cwd: string | null }>`
-      SELECT COALESCE(json_extract(t.payload_json, '$.worktreePath'), p.workspace_root) AS cwd
+      const active = yield* sql<{ cwd: string | null; promoted_at: string | null }>`
+      SELECT COALESCE(json_extract(t.payload_json, '$.worktreePath'), p.workspace_root) AS cwd,
+        json_extract(t.payload_json, '$.captain.promotedAt') AS promoted_at
       FROM orchestration_v2_projection_threads t JOIN projection_projects p ON p.project_id = t.project_id
       WHERE t.thread_id = ${threadId} AND t.deleted_at IS NULL AND p.deleted_at IS NULL
     `;
       if (!active[0]) return yield* new ProjectionStoreThreadNotFoundError({ threadId });
       const cwd = active[0].cwd ?? undefined;
+      const promotedAt = input.captainView === true ? active[0].promoted_at : null;
+      const captainKey = promotedAt === null ? {} : { promotedAt };
       const cacheKey = yield* encodeCacheKey({
         threadId,
         cwd,
         query: input.query,
         skills: input.skills ?? [],
+        ...captainKey,
         ...(theme === undefined ? {} : { theme }),
       });
       const cached = scans.get(cacheKey);
@@ -340,6 +362,7 @@ export const makeThreadFind = Effect.fn("makeThreadFind")(function* (
         threadId,
         cwd,
         skills: input.skills ?? [],
+        ...captainKey,
         ...(theme === undefined ? {} : { theme }),
       });
       const rendered = renderedSnapshot.current;
@@ -361,10 +384,12 @@ export const makeThreadFind = Effect.fn("makeThreadFind")(function* (
       const sequence = yield* readRevision(sourceThreadIds);
       const candidates = index
         .map((row, position) => ({ ...row, position }))
-        .filter((row) =>
-          ["user_message", "assistant_message", "proposed_plan", "user_input_request"].includes(
-            row.item.type,
-          ),
+        .filter(
+          (row) =>
+            ["user_message", "assistant_message", "proposed_plan", "user_input_request"].includes(
+              row.item.type,
+            ) ||
+            (promotedAt !== null && row.item.type === "dynamic_tool"),
         );
       const loadAll = Effect.fnUntraced(function* (rows: readonly FindRow[]) {
         const loaded: FindPayload[] = [];
@@ -392,7 +417,16 @@ export const makeThreadFind = Effect.fn("makeThreadFind")(function* (
               emptyReplyRunIds.has(row.item.runId),
           ),
       );
-      return { payloads, toolPayloads, cwd, sequence, cacheKey, documentKey, sourceThreadIds };
+      return {
+        payloads,
+        toolPayloads,
+        promotedAt,
+        cwd,
+        sequence,
+        cacheKey,
+        documentKey,
+        sourceThreadIds,
+      };
     },
     (effect) => sql.withTransaction(effect).pipe(NodeSqliteClient.readOnly),
     (effect, input) =>
@@ -440,9 +474,18 @@ export const makeThreadFind = Effect.fn("makeThreadFind")(function* (
           )
             embeddedResultRunIds.add(item.runId);
         }
+        const promotedAt = data.promotedAt ?? null;
+        const conversation =
+          promotedAt === null
+            ? payloads
+            : yield* Effect.filter(payloads, (row) =>
+                Effect.map(decode(row), ({ item }) =>
+                  isInCaptainChat(item, Date.parse(promotedAt)),
+                ),
+              );
         const rows =
           data.rendered ??
-          payloads.filter(
+          conversation.filter(
             (row) =>
               row.type !== "user_input_request" &&
               !(row.type === "user_message" && foldedAnswerRunIds.get(row.entryId) === row.runId),
