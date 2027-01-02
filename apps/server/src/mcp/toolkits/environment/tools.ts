@@ -75,7 +75,11 @@ const EnvironmentPreferencesTool = Tool.make("t3_environment_preferences_update"
   success: Schema.Struct(PreferenceFields),
 }).annotate(Tool.Destructive, true);
 // A plain value is stored as written in settings.json, so a secret is never one.
-const McpValueRead = Schema.Union([Schema.String, Schema.Struct({ stored: Schema.Boolean })]);
+const McpValueRead = Schema.Union([
+  Schema.String,
+  Schema.Struct({ stored: Schema.Boolean }),
+  Schema.Struct({ plainTextCredential: Schema.Literal(true) }),
+]);
 const McpValueWrite = Schema.Union([
   Schema.String,
   Schema.Struct({ secretRef: SecretRef, prefix: Schema.optionalKey(Schema.String) }),

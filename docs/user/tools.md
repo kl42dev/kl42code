@@ -48,6 +48,8 @@ switches. They wait until the current work is finished and apply from the next m
 MCP servers are off while the environment is shared with a team, because everyone on the team would
 act with your credentials. They come back when you stop sharing.
 
+If your organization manages MCP servers, every thread follows its choice and the switches are locked.
+
 If you cannot change servers, your connection does not have permission to change providers and
 settings on that environment. If Settings asks you to update T3 Code, that environment runs an older
 version.

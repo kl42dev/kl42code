@@ -831,6 +831,11 @@ export class SecretRequests extends Context.Service<
       readonly ref: SecretRef;
       readonly projectId: ProjectId;
     }) => Effect.Effect<string, SecretRequestError>;
+    /** Every ref's value in order, or a failure that leaves them all unused. A ref counts once. */
+    readonly consumeAll: (input: {
+      readonly refs: ReadonlyArray<SecretRef>;
+      readonly projectId: ProjectId;
+    }) => Effect.Effect<ReadonlyArray<string>, SecretRequestError>;
     /** Moves a saved `file` request's values to owner-only files, one per field. */
     readonly saveToFile: (input: {
       readonly threadId: ThreadId;
@@ -1091,15 +1096,29 @@ const make = Effect.gen(function* () {
 
   // Serialize get/remove so concurrent consumers cannot read the same one-use ref.
   const consumeLock = yield* Semaphore.make(1);
-  const consume: SecretRequests["Service"]["consume"] = (input) =>
-    consumeRef(input).pipe(
+  const counted = <A>(use: Effect.Effect<A, SecretRequestError>, amount: number) =>
+    use.pipe(
       consumeLock.withPermits(1),
-      Effect.tap(() => Metrics.increment(Metrics.secretRefsConsumedTotal, { result: "used" })),
-      Effect.tapError(() =>
-        Metrics.increment(Metrics.secretRefsConsumedTotal, { result: "rejected" }),
+      Effect.tap(() =>
+        Metrics.increment(Metrics.secretRefsConsumedTotal, { result: "used" }, amount),
       ),
-      Effect.withSpan("SecretRequests.consume"),
+      Effect.tapError(() =>
+        Metrics.increment(Metrics.secretRefsConsumedTotal, { result: "rejected" }, amount),
+      ),
     );
+  const consume: SecretRequests["Service"]["consume"] = (input) =>
+    counted(consumeRef(input), 1).pipe(Effect.withSpan("SecretRequests.consume"));
+  const consumeAll: SecretRequests["Service"]["consumeAll"] = ({ refs, projectId }) =>
+    counted(
+      Effect.gen(function* () {
+        if (new Set(refs).size !== refs.length) {
+          return yield* new SecretRequestError({ reason: "ref_unavailable" });
+        }
+        yield* Effect.forEach(refs, (ref) => readRef({ ref, projectId }), { discard: true });
+        return yield* Effect.forEach(refs, (ref) => consumeRef({ ref, projectId }));
+      }),
+      refs.length,
+    ).pipe(Effect.withSpan("SecretRequests.consumeAll"));
 
   /** A live ref's value, left in the store. */
   const readRef = Effect.fn("SecretRequests.readRef")(function* (input: {
@@ -1460,7 +1479,7 @@ const make = Effect.gen(function* () {
     Effect.forkScoped,
   );
 
-  return SecretRequests.of({ answer, savedRef, consume, saveToFile, savePasted });
+  return SecretRequests.of({ answer, savedRef, consume, consumeAll, saveToFile, savePasted });
 });
 
 export const layer = Layer.effect(SecretRequests, make);

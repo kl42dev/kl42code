@@ -21,8 +21,9 @@ import {
 } from "@t3tools/client-runtime/state/threads";
 import {
   canSwitchThreadTools,
+  threadMcpServerPatch,
   threadMcpServers,
-  withThreadMcpServer,
+  threadMcpServersOffReason,
   type ThreadMcpServer,
 } from "@t3tools/client-runtime/tools-settings";
 import { CommandId, type ScopedThreadRef, type ThreadContextPolicy } from "@t3tools/contracts";
@@ -275,12 +276,10 @@ export function useThreadMcpServers(
   const dispatchCommand = useAtomCommand(orchestrationEnvironment.v2.dispatchCommand, {
     reportFailure: false,
   });
+  if (!supported) return null;
+  const offReason = threadMcpServersOffReason(isTeamShare, list.data);
+  if (offReason !== undefined) return { kind: "disabled", reason: offReason };
   if (!enabled || list.data === null) return null;
-  if (list.data.disabledReason !== undefined) {
-    return list.data.mcpServers.length === 0
-      ? null
-      : { kind: "disabled", reason: list.data.disabledReason };
-  }
   const servers = threadMcpServers(list.data, projection.thread.toolOverrides);
   if (servers.length === 0) return null;
   return {
@@ -295,7 +294,7 @@ export function useThreadMcpServers(
           type: "thread.tool-overrides.set",
           commandId: CommandId.make(randomUUID()),
           threadId,
-          toolOverrides: withThreadMcpServer(projection.thread.toolOverrides, server, next),
+          toolOverridesPatch: threadMcpServerPatch(server, next),
         },
       });
       if (result._tag === "Success") {

@@ -117,11 +117,13 @@ export const gatewayStillAllows = (
     readonly toolOverrides?: ThreadToolOverrides | undefined;
   } | null,
   routed: { readonly name: string; readonly transport: McpServerTransport },
+  policy: Parameters<typeof applyThreadMcpServerSwitches>[2],
 ): boolean => {
   if (thread === null) return false;
   const server = applyThreadMcpServerSwitches(
     resolveProjectSettings(settings, thread.projectId).settings.mcpServers,
     thread.toolOverrides,
+    policy,
   )[routed.name];
   if (server === undefined || !server.enabled) return false;
   // The whole effective configuration, secrets included: a rotated or removed header ends the

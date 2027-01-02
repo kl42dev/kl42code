@@ -12,6 +12,7 @@ import {
 import { describe, expect, it } from "vite-plus/test";
 
 import {
+  agentSafeMcpServer,
   isPlainTextMcpCredential,
   mcpServerStartsEagerly,
   mcpServerTransportSummary,
@@ -98,6 +99,11 @@ describe("MCP server settings", () => {
       own: { ...command("own"), enabled: false },
       linear: { enabled: true },
     });
+    // Servers alone are an edit to them, so a setting another client changed meanwhile stays.
+    expect(project(switched)).toMatchObject({
+      futureSetting: { kept: true },
+      defaultAutoPull: true,
+    });
     // An older client sends null once every setting it knows is gone.
     const cleared = patch(switched, { projectSettingsOverrides: { [projectId]: null } });
     expect(project(cleared)?.mcpServers).toEqual(project(switched)?.mcpServers);
@@ -105,6 +111,16 @@ describe("MCP server settings", () => {
       projectSettingsOverrides: { [projectId]: { mcpServers: { own: null, linear: null } } },
     });
     expect(project(removed)).toBeUndefined();
+  });
+
+  it("changes one server's startup and keeps the others", () => {
+    const eager = (settings: ServerSettings, eagerMcpServersPatch: Record<string, boolean>) =>
+      applyServerSettingsPatch(settings, { eagerMcpServersPatch });
+    const both = eager(eager(DEFAULT_SERVER_SETTINGS, { a: true }), { b: true });
+    expect(both.eagerMcpServers).toEqual(["a", "b"]);
+    const again = eager(both, { a: true, missing: false });
+    expect(again.eagerMcpServers).toEqual(["a", "b"]);
+    expect(eager(again, { a: false }).eagerMcpServers).toEqual(["b"]);
   });
 
   it("needs provider authority to define or remove a server and settings authority to switch one", () => {
@@ -123,6 +139,7 @@ describe("MCP server settings", () => {
     expect(scopes(project({ linear: { enabled: false } }))).toEqual([AuthSettingsWriteScope]);
     expect(scopes({ eagerMcpServers: ["linear"] })).toEqual(both);
     expect(scopes({ eagerMcpServers: [] })).toEqual(both);
+    expect(scopes({ eagerMcpServersPatch: { linear: false } })).toEqual(both);
     expect(scopes(project({ linear: { enabled: true, eager: true } }))).toEqual(both);
   });
 
@@ -180,6 +197,99 @@ it.each([
 it("shows a URL without its credentials or query", () => {
   const { transport } = http("https://user:pass@example.com/mcp?token=secret#part");
   expect(mcpServerTransportSummary(transport)).toBe("https://example.com/mcp");
+});
+
+describe("what agents read of a server", () => {
+  it("marks a stored secret and a credential saved as plain text differently", () => {
+    const variables = [
+      { name: "STORED_TOKEN", value: "s3cret", sensitive: true },
+      { name: "UNSET_TOKEN", value: "", sensitive: true },
+      { name: "API_KEY", value: "s3cret", sensitive: false },
+      { name: "GITHUB_TOKEN", value: "${GITHUB_TOKEN}", sensitive: false },
+      { name: "LOG_LEVEL", value: "debug", sensitive: false },
+      { name: "DATABASE_URL", value: "postgres://app:s3cret@db/main", sensitive: false },
+    ];
+    const values = {
+      STORED_TOKEN: { stored: true },
+      UNSET_TOKEN: { stored: false },
+      API_KEY: { plainTextCredential: true },
+      GITHUB_TOKEN: "${GITHUB_TOKEN}",
+      LOG_LEVEL: "debug",
+      DATABASE_URL: "postgres://<redacted>@db/main",
+    };
+    expect(
+      agentSafeMcpServer({ type: "stdio", command: "npx", args: ["-y"], env: variables }),
+    ).toEqual({ command: "npx", args: ["-y"], env: values });
+    expect(
+      agentSafeMcpServer({ type: "http", url: "https://example.com", headers: variables }),
+    ).toEqual({ url: "https://example.com", headers: values });
+  });
+
+  it.each([
+    ["https://user:s3cret@example.com/mcp", "https://<redacted>@example.com/mcp"],
+    ["https://s3cret@example.com/mcp", "https://<redacted>@example.com/mcp"],
+    ["https://${USER}:${PASS}@example.com/mcp", "https://${USER}:${PASS}@example.com/mcp"],
+    [
+      "https://example.com/mcp?region=eu&api_key=s3cret&accessToken=s3cret#a",
+      "https://example.com/mcp?region=eu&api_key=<redacted>&accessToken=<redacted>#a",
+    ],
+    [
+      "https://example.com/?X-Amz-Signature=s3cret&sig=",
+      "https://example.com/?X-Amz-Signature=<redacted>&sig=",
+    ],
+    ["https://${HOST}/mcp?token=${TOKEN}", "https://${HOST}/mcp?token=${TOKEN}"],
+    ["https://${HOST}/mcp?token=${TOKEN:-s3cret}", "https://${HOST}/mcp?token=<redacted>"],
+  ] as const)("hides credentials in the URL %s", (url, shown) => {
+    expect(agentSafeMcpServer({ type: "http", url, headers: [] })).toEqual({
+      url: shown,
+      headers: {},
+    });
+  });
+
+  it.each([
+    [
+      ["--token", "s3cret", "--port", "80"],
+      ["--token", "<redacted>", "--port", "80"],
+    ],
+    [
+      ["--api-key=s3cret", "--secret=${S}"],
+      ["--api-key=<redacted>", "--secret=${S}"],
+    ],
+    [
+      ["--password", "${PASS}", "--verbose"],
+      ["--password", "${PASS}", "--verbose"],
+    ],
+    [
+      ["--token", "--verbose"],
+      ["--token", "--verbose"],
+    ],
+    [
+      ["-e", "API_KEY=s3cret", "-e", "MODE=fast"],
+      ["-e", "API_KEY=<redacted>", "-e", "MODE=fast"],
+    ],
+    [
+      [
+        "mcp-remote",
+        "https://a.example/mcp?token=s3cret",
+        "--header",
+        "Authorization: Bearer s3cret",
+      ],
+      [
+        "mcp-remote",
+        "https://a.example/mcp?token=<redacted>",
+        "--header",
+        "Authorization: <redacted>",
+      ],
+    ],
+    [
+      ["--header", "Authorization: Bearer ${T}"],
+      ["--header", "Authorization: Bearer ${T}"],
+    ],
+  ] as const)("hides credentials in the arguments %j", (args, shown) => {
+    expect(agentSafeMcpServer({ type: "stdio", command: "npx", args, env: [] })).toMatchObject({
+      args: shown,
+    });
+  });
 });
 
 it("compares thread switches by content and lets only off ones leave the project", () => {

@@ -320,6 +320,7 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("MCP server secre
           environment(transport),
           { mcpServers: {} },
           { eagerMcpServers: ["api"] },
+          { eagerMcpServersPatch: { api: true } },
           project(stdio("run", [])),
           {
             projectSettingsOverrides: { [projectId]: { mcpServers: { api: { enabled: false } } } },

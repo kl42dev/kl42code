@@ -6055,21 +6055,33 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
           step,
         );
       }
-      for (const [step, toolOverrides] of [
-        ["switch", { mcpServers: { linear: false, github: true } }],
-        ["clear", {}],
+      const switches = { mcpServers: { linear: false, github: true }, skills: { review: false } };
+      for (const [step, change, expected] of [
+        ["switch", { toolOverrides: switches }, switches],
+        // Two clients, each sending only its own change.
+        [
+          "patch",
+          { toolOverridesPatch: { mcpServers: { docs: false } } },
+          { ...switches, mcpServers: { ...switches.mcpServers, docs: false } },
+        ],
+        [
+          "patch-follow",
+          { toolOverridesPatch: { mcpServers: { linear: null, github: false } } },
+          { ...switches, mcpServers: { github: false, docs: false } },
+        ],
+        ["clear", { toolOverrides: {} }, {}],
       ] as const) {
         yield* orchestrator.dispatch({
           type: "thread.tool-overrides.set",
           commandId: CommandId.make(`runtime-layer-lifecycle-tool-overrides-${step}`),
           threadId,
-          toolOverrides,
+          ...change,
         });
         for (const thread of [
           (yield* orchestrator.getThreadProjection(threadId)).thread,
           shellOf(yield* orchestrator.getShellSnapshot()),
         ]) {
-          assert.deepEqual(thread.toolOverrides, toolOverrides, step);
+          assert.deepEqual(thread.toolOverrides, expected, step);
         }
       }
       // The reset dropped an explicit override, so the stored thread keeps that fact for revocation.

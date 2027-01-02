@@ -7,6 +7,7 @@ import {
   type AgentToolsListInput,
   type AgentToolsMcpServer,
   managedPolicyDeniedMessage,
+  type ManagedPolicySummary,
   type McpServerConfig,
   mcpServerRefusalMessage,
   type ProjectId,
@@ -16,6 +17,7 @@ import {
 } from "@t3tools/contracts";
 import {
   applyThreadMcpServerSwitches,
+  isManagedMcpServer,
   isPlainTextMcpCredential,
   mcpServerStartsEagerly,
   mcpServerTransportSummary,
@@ -59,10 +61,12 @@ export function resolveAgentTools(input: {
   readonly projectId: ProjectId | null;
   readonly overrides: ThreadToolOverrides | undefined;
   readonly lookup: (name: string) => string | undefined;
+  readonly policy?: ManagedPolicySummary | undefined;
 }): ResolvedAgentTools {
   const configured = applyThreadMcpServerSwitches(
     resolveProjectSettings(input.settings, input.projectId).settings.mcpServers,
     input.overrides,
+    input.policy,
   );
   const unavailable = new Map<string, string>();
   const servers = Object.entries(configured)
@@ -105,9 +109,10 @@ function listMcpServers(
   projectId: ProjectId | null,
   overrides: ThreadToolOverrides | undefined,
   unavailable: ReadonlyMap<string, string>,
+  policy: ManagedPolicySummary | undefined,
 ): ReadonlyArray<AgentToolsMcpServer> {
   const configured = resolveProjectSettings(settings, projectId).settings.mcpServers;
-  const effective = applyThreadMcpServerSwitches(configured, overrides);
+  const effective = applyThreadMcpServerSwitches(configured, overrides, policy);
   const project = new Map(
     Object.entries(
       (projectId === null ? undefined : settings.projectSettingsOverrides[projectId])?.mcpServers ??
@@ -129,6 +134,9 @@ function listMcpServers(
         ...(plainText.length === 0
           ? {}
           : { plainTextCredentials: plainText.map((variable) => variable.name) }),
+        ...(policy !== undefined && isManagedMcpServer(policy, name)
+          ? { managedBy: policy.organization }
+          : {}),
       };
     });
 }
@@ -161,7 +169,9 @@ const make = Effect.gen(function* () {
   const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
   const environment = yield* HostProcess.Environment;
 
-  const deniedByPolicy = ManagedPolicy.deniedBy(yield* ManagedPolicy.ManagedPolicy, "mcpGateway");
+  const managedPolicy = yield* ManagedPolicy.ManagedPolicy;
+  const policy = managedPolicy.summary;
+  const deniedByPolicy = ManagedPolicy.deniedBy(managedPolicy, "mcpGateway");
   const withheld = Effect.gen(function* () {
     if (deniedByPolicy !== undefined) {
       return managedPolicyDeniedMessage(deniedByPolicy, "MCP servers");
@@ -191,6 +201,7 @@ const make = Effect.gen(function* () {
       applyThreadMcpServerSwitches(
         resolveProjectSettings(settings, projectId).settings.mcpServers,
         overrides,
+        policy,
       ),
     ).filter((server) => server.enabled);
     const names = environmentReferenceNames(enabled.map(({ transport }) => transport));
@@ -207,6 +218,7 @@ const make = Effect.gen(function* () {
       settings,
       projectId,
       overrides,
+      policy,
       lookup: (name) =>
         (Object.hasOwn(environment, name) ? environment[name] : undefined) ?? shell.get(name),
     });
@@ -234,7 +246,7 @@ const make = Effect.gen(function* () {
     const projectId = thread?.projectId ?? input.projectId ?? null;
     const overrides = thread?.toolOverrides;
     const { unavailable } = yield* resolveFrom(read.settings, projectId, overrides);
-    return { mcpServers: listMcpServers(read.settings, projectId, overrides, unavailable) };
+    return { mcpServers: listMcpServers(read.settings, projectId, overrides, unavailable, policy) };
   });
 
   return AgentTools.of({ resolve, list, withheld });

@@ -263,7 +263,7 @@ function McpServersSection({
           onClose={() => setDialog(null)}
           onSave={(name, server) => {
             const enabled = rows.find((row) => row.name === editing?.name)?.enabled ?? true;
-            return save(saveMcpServerPatch(settings, projectId, name, { ...server, enabled }));
+            return save(saveMcpServerPatch(projectId, name, { ...server, enabled }));
           }}
         />
       ) : null}
@@ -295,7 +295,7 @@ function McpServerSettingsRow({
   const gt = useGT();
   const [confirming, setConfirming] = useState(false);
   const definedHere = projectId === null || row.source === "project";
-  const remove = () => onSave(removeMcpServerPatch(settings, projectId, row.name));
+  const remove = () => onSave(removeMcpServerPatch(projectId, row.name));
   const source =
     projectId === null
       ? null
@@ -367,7 +367,7 @@ function McpServerSettingsRow({
               disabled={!canSwitch}
               aria-label={gt("Use {server}", { server: row.name })}
               onCheckedChange={(enabled) =>
-                onSave(switchMcpServerPatch(settings, projectId, row.name, enabled))
+                onSave(switchMcpServerPatch(projectId, row.name, enabled))
               }
             />
           </div>

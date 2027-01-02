@@ -1,5 +1,6 @@
 import {
   DEFAULT_SERVER_SETTINGS,
+  mcpServerRefusalMessage,
   ProjectId,
   requiredScopesForServerSettingsPatch,
   type McpServerTransport,
@@ -15,8 +16,9 @@ import {
   removeMcpServerPatch,
   saveMcpServerPatch,
   switchMcpServerPatch,
+  threadMcpServerPatch,
   threadMcpServers,
-  withThreadMcpServer,
+  threadMcpServersOffReason,
 } from "./toolsSettings.ts";
 
 const projectId = ProjectId.make("project-1");
@@ -81,7 +83,7 @@ describe("settings patches", () => {
   it("changes one environment server and nothing else", () => {
     const saved = applyServerSettingsPatch(
       settings,
-      saveMcpServerPatch(settings, null, "docs", {
+      saveMcpServerPatch(null, "docs", {
         enabled: true,
         transport: { ...command, command: "bunx" },
         eager: false,
@@ -95,10 +97,7 @@ describe("settings patches", () => {
       },
       eagerMcpServers: ["linear"],
     });
-    const removed = applyServerSettingsPatch(
-      settings,
-      removeMcpServerPatch(settings, null, "linear"),
-    );
+    const removed = applyServerSettingsPatch(settings, removeMcpServerPatch(null, "linear"));
     expect(removed).toEqual({
       ...settings,
       mcpServers: { docs: settings.mcpServers.docs },
@@ -107,10 +106,7 @@ describe("settings patches", () => {
   });
 
   it("changes one project server and keeps the project's other overrides and servers", () => {
-    const off = applyServerSettingsPatch(
-      settings,
-      switchMcpServerPatch(settings, projectId, "own", false),
-    );
+    const off = applyServerSettingsPatch(settings, switchMcpServerPatch(projectId, "own", false));
     expect(off).toEqual({
       ...settings,
       projectSettingsOverrides: {
@@ -124,10 +120,7 @@ describe("settings patches", () => {
         },
       },
     });
-    const followed = applyServerSettingsPatch(
-      settings,
-      removeMcpServerPatch(settings, projectId, "docs"),
-    );
+    const followed = applyServerSettingsPatch(settings, removeMcpServerPatch(projectId, "docs"));
     expect(followed.projectSettingsOverrides[projectId]).toEqual({
       defaultAutoPull: true,
       mcpServers: { own: { enabled: true, transport: command, eager: true } },
@@ -135,18 +128,44 @@ describe("settings patches", () => {
     expect(followed.mcpServers).toEqual(settings.mcpServers);
   });
 
+  it("keeps what another client changed since this one read settings", () => {
+    const server = { enabled: true, transport: command };
+    const first = applyServerSettingsPatch(
+      settings,
+      saveMcpServerPatch(null, "docs", { ...server, eager: false }),
+    );
+    const second = applyServerSettingsPatch(
+      first,
+      saveMcpServerPatch(null, "added", { ...server, eager: true }),
+    );
+    expect(second.eagerMcpServers).toEqual(["linear", "added"]);
+
+    const pulled = applyServerSettingsPatch(settings, {
+      projectSettingsOverrides: {
+        [projectId]: { ...settings.projectSettingsOverrides[projectId], defaultAutoPull: false },
+      },
+    });
+    const switched = applyServerSettingsPatch(
+      pulled,
+      switchMcpServerPatch(projectId, "docs", true),
+    );
+    expect(switched.projectSettingsOverrides[projectId]).toMatchObject({
+      defaultAutoPull: false,
+      mcpServers: { docs: { enabled: true } },
+    });
+  });
+
   it("switches with settings:write alone, in either scope", () => {
     for (const project of [null, projectId]) {
       expect(
-        requiredScopesForServerSettingsPatch(
-          switchMcpServerPatch(settings, project, "docs", false),
-        ),
+        requiredScopesForServerSettingsPatch(switchMcpServerPatch(project, "docs", false)),
       ).toEqual(["settings:write"]);
     }
   });
 });
 
 describe("thread switches", () => {
+  const teamHost = mcpServerRefusalMessage("team-host");
   const list = {
     mcpServers: [
       {
@@ -171,16 +190,34 @@ describe("thread switches", () => {
     });
   });
 
-  it("replaces one switch, and drops it once it matches settings", () => {
+  it("follows settings where a policy locks the server, whatever the thread saved", () => {
+    const managed = { mcpServers: [{ ...list.mcpServers[0], managedBy: "Example Corp" }] };
+    expect(threadMcpServers(managed, { mcpServers: { docs: false } })).toEqual([
+      {
+        name: "docs",
+        summary: "npx",
+        settingsEnabled: true,
+        enabled: true,
+        switched: false,
+        unavailable: "DOCS_KEY is not set.",
+        managedBy: "Example Corp",
+      },
+    ]);
+  });
+
+  it("sends only the changed switch, and drops it once it matches settings", () => {
     const docs = { name: "docs", settingsEnabled: true };
-    const overrides = { mcpServers: { linear: false }, skills: { review: false } };
-    const off = withThreadMcpServer(overrides, docs, false);
-    expect(off).toEqual({
-      mcpServers: { linear: false, docs: false },
-      skills: { review: false },
-    });
-    expect(withThreadMcpServer(off, docs, true)).toEqual(overrides);
-    expect(withThreadMcpServer({ mcpServers: { docs: false } }, docs, true)).toEqual({});
+    expect(threadMcpServerPatch(docs, false)).toEqual({ mcpServers: { docs: false } });
+    expect(threadMcpServerPatch(docs, true)).toEqual({ mcpServers: { docs: null } });
+  });
+
+  it.each([
+    ["a team share before any answer", true, null, teamHost],
+    ["a team host's empty answer", false, { mcpServers: [], disabledReason: teamHost }, teamHost],
+    ["servers that are on", false, list, undefined],
+    ["no answer yet", false, null, undefined],
+  ] as const)("explains why servers are off for %s", (_case, isTeamShare, answer, reason) => {
+    expect(threadMcpServersOffReason(isTeamShare, answer)).toBe(reason);
   });
 
   it.each([

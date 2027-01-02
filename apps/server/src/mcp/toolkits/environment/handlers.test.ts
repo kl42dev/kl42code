@@ -160,8 +160,12 @@ const withMcpServers = <A, E>(
           Effect.succeed(projectId === otherProject ? Option.some({} as never) : Option.none()),
       }),
       Layer.mock(SecretRequests.SecretRequests)({
-        consume: (input) =>
-          Ref.update(consumed, (used) => [...used, input]).pipe(Effect.as("entered-by-user")),
+        // One call per save, so a ref that fails leaves the others unused.
+        consumeAll: ({ refs, projectId }) =>
+          Ref.update(consumed, (used) => [
+            ...used,
+            ...refs.map((ref) => ({ ref, projectId })),
+          ]).pipe(Effect.as(refs.map((ref) => `entered-for-${ref}`))),
       }),
       Settings.layerTest({
         mcpServers: { api: savedServer },
@@ -263,20 +267,62 @@ it.effect(
         expect(yield* consumed).toEqual([]);
         expect((yield* settings).mcpServers).toEqual({ api: savedServer });
 
+        const second = { secretRef: SecretRef.make("secret-ref-2") };
         const saved = yield* call("t3_mcp_server_update", {
           name: "api",
-          server: { ...kept, url: "https://mcp.example.com/mcp?region=eu" },
+          server: {
+            headers: { ...kept.headers, "X-Mode": "fast", "X-Second": second },
+            url: "https://mcp.example.com/mcp?region=eu",
+          },
         });
-        expect(JSON.stringify(saved)).not.toContain("entered-by-user");
-        expect(yield* consumed).toEqual([{ ref: askedFor.secretRef, projectId: callerProject }]);
+        expect(JSON.stringify(saved)).not.toContain("entered-for");
+        expect(yield* consumed).toEqual(
+          [askedFor, second].map(({ secretRef: ref }) => ({ ref, projectId: callerProject })),
+        );
         expect((yield* settings).mcpServers.api?.transport).toMatchObject({
           headers: [
             { name: "Authorization", sensitive: true, valueRedacted: true },
-            { name: "X-Key", value: "Bearer entered-by-user", sensitive: true },
+            { name: "X-Key", value: "Bearer entered-for-secret-ref-1", sensitive: true },
+            { name: "X-Mode", value: "fast", sensitive: false },
+            { name: "X-Second", value: "entered-for-secret-ref-2", sensitive: true },
           ],
         });
       }),
     ),
+);
+
+it.effect("never shows a credential saved as plain text, and refuses its placeholder back", () =>
+  withMcpServers({}, ({ call, settings }) =>
+    Effect.gen(function* () {
+      const server = {
+        command: "npx",
+        args: ["--token", SECRET, `--api-key=${SECRET}`],
+        env: { API_KEY: SECRET, LOG_LEVEL: "debug" },
+      };
+      const saved = yield* call("t3_mcp_server_update", { name: "legacy", server });
+      const read = yield* call("t3_mcp_servers_read", {});
+      const args = ["--token", "<redacted>", "--api-key=<redacted>"];
+      for (const shown of [saved, read]) {
+        expect(JSON.stringify(shown)).not.toContain(SECRET);
+        expect(shown).toMatchObject({
+          servers: {
+            api: { headers: { Authorization: { stored: true } } },
+            legacy: { args, env: { API_KEY: { plainTextCredential: true }, LOG_LEVEL: "debug" } },
+          },
+        });
+      }
+      const before = yield* settings;
+      for (const echoed of [
+        { command: "npx", args },
+        { url: "https://mcp.example.com/mcp?token=<redacted>" },
+      ]) {
+        expect(
+          yield* call("t3_mcp_server_update", { name: "legacy", server: echoed }),
+        ).toMatchObject({ code: "invalid_request" });
+      }
+      expect(yield* settings).toEqual(before);
+    }),
+  ),
 );
 
 it.effect("switches an environment server off in one project and keeps its other settings", () =>

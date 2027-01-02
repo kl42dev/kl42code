@@ -4,6 +4,7 @@ import { useGT } from "gt-react";
 import { useState } from "react";
 
 import { useServerConfigs } from "../../state/entities";
+import { ManagedControl } from "../ManagedPolicy";
 import { Switch } from "../ui/switch";
 import { toastManager } from "../ui/toast";
 import { useThreadMcpServers } from "./agentPanel.logic";
@@ -60,12 +61,20 @@ export function ThreadMcpServersSection({ threadRef }: { readonly threadRef: Sco
                     <span className="text-warning-foreground">{server.unavailable}</span>
                   )}
                 </span>
-                <Switch
-                  checked={server.enabled}
-                  disabled={!view.canEdit || view.busy || saving !== null}
-                  aria-label={gt("Use {server} in this thread", { server: server.name })}
-                  onCheckedChange={(enabled) => void change(server, enabled)}
-                />
+                <ManagedControl
+                  reason={
+                    server.managedBy === undefined
+                      ? undefined
+                      : gt("Managed by {organization}.", { organization: server.managedBy })
+                  }
+                >
+                  <Switch
+                    checked={server.enabled}
+                    disabled={!view.canEdit || view.busy || saving !== null}
+                    aria-label={gt("Use {server} in this thread", { server: server.name })}
+                    onCheckedChange={(enabled) => void change(server, enabled)}
+                  />
+                </ManagedControl>
               </li>
             ))}
           </ul>

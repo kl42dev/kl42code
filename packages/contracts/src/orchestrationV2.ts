@@ -73,7 +73,7 @@ import {
   MAX_ACTIVE_PROMPT_SKILLS,
   StoredActivePromptSkills,
 } from "./activePrompts.ts";
-import { ThreadToolOverrides } from "./agentTools.ts";
+import { ThreadToolOverrides, ThreadToolOverridesPatch } from "./agentTools.ts";
 import { ThreadTitleRegenerationOutcome } from "./threadTitle.ts";
 import {
   OrchestrationSearchThreadsInput,
@@ -3947,6 +3947,13 @@ export const OrchestrationV2Command = Schema.Union([
     threadId: ThreadId,
     /** Replaces the thread's switches; empty follows settings again. Refused while work is unfinished. */
     toolOverrides: ThreadToolOverrides,
+  }),
+  Schema.Struct({
+    type: Schema.Literal("thread.tool-overrides.set"),
+    commandId: CommandId,
+    threadId: ThreadId,
+    /** Merged into the thread's current switches, so two clients' changes both stay. */
+    toolOverridesPatch: ThreadToolOverridesPatch,
   }),
   ThreadContextPolicySetCommand,
   ThreadContextRescueOrderSet,

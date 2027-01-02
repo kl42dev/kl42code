@@ -1,14 +1,16 @@
-import type {
-  AgentToolsList,
-  McpServerConfig,
-  McpServerProjectOverride,
-  McpServerProjectOverridesPatch,
-  McpServerTransport,
-  OrchestrationV2RunStatus,
-  ProjectId,
-  ServerSettings,
-  ServerSettingsPatch,
-  ThreadToolOverrides,
+import {
+  mcpServerRefusalMessage,
+  type AgentToolsList,
+  type McpServerConfig,
+  type McpServerProjectOverride,
+  type McpServerProjectOverridesPatch,
+  type McpServerTransport,
+  type OrchestrationV2RunStatus,
+  type ProjectId,
+  type ServerSettings,
+  type ServerSettingsPatch,
+  type ThreadToolOverrides,
+  type ThreadToolOverridesPatch,
 } from "@t3tools/contracts";
 import { mcpServerStartsEagerly } from "@t3tools/shared/agentTools";
 
@@ -89,45 +91,24 @@ export function mcpServerRows(
 }
 
 /**
- * One server's change as a settings patch. A project's patch replaces its whole entry, so the
- * project's other overrides go back with it.
+ * One server's change as a settings patch. It names only that server, so the environment merges it
+ * with what other clients changed meanwhile.
  */
-function mcpServerPatch(
-  settings: McpSettings,
+const mcpServerPatch = (
   projectId: ProjectId | null,
   servers: McpServerProjectOverridesPatch,
-): ServerSettingsPatch {
-  return projectId === null
+): ServerSettingsPatch =>
+  projectId === null
     ? { mcpServers: servers }
-    : {
-        projectSettingsOverrides: {
-          [projectId]: {
-            ...settings.projectSettingsOverrides[projectId],
-            mcpServers: servers,
-          },
-        },
-      };
-}
+    : { projectSettingsOverrides: { [projectId]: { mcpServers: servers } } };
 
 export const switchMcpServerPatch = (
-  settings: McpSettings,
   projectId: ProjectId | null,
   name: string,
   enabled: boolean,
-): ServerSettingsPatch => mcpServerPatch(settings, projectId, { [name]: { enabled } });
-
-function eagerPatch(settings: McpSettings, name: string, eager: boolean): ServerSettingsPatch {
-  const listed = settings.eagerMcpServers.includes(name);
-  if (listed === eager) return {};
-  return {
-    eagerMcpServers: eager
-      ? [...settings.eagerMcpServers, name]
-      : settings.eagerMcpServers.filter((other) => other !== name),
-  };
-}
+): ServerSettingsPatch => mcpServerPatch(projectId, { [name]: { enabled } });
 
 export function saveMcpServerPatch(
-  settings: McpSettings,
   projectId: ProjectId | null,
   name: string,
   server: McpServerConfig & { readonly eager: boolean },
@@ -136,22 +117,21 @@ export function saveMcpServerPatch(
   const startsEagerly = config.transport.type === "stdio" && eager;
   return projectId === null
     ? {
-        ...mcpServerPatch(settings, null, { [name]: config }),
-        ...eagerPatch(settings, name, startsEagerly),
+        ...mcpServerPatch(null, { [name]: config }),
+        eagerMcpServersPatch: { [name]: startsEagerly },
       }
-    : mcpServerPatch(settings, projectId, {
+    : mcpServerPatch(projectId, {
         [name]: config.transport.type === "stdio" ? { ...config, eager: startsEagerly } : config,
       });
 }
 
 /** Removes the environment's server, or what the project set, so it follows the environment again. */
 export const removeMcpServerPatch = (
-  settings: McpSettings,
   projectId: ProjectId | null,
   name: string,
 ): ServerSettingsPatch => ({
-  ...mcpServerPatch(settings, projectId, { [name]: null }),
-  ...(projectId === null ? eagerPatch(settings, name, false) : {}),
+  ...mcpServerPatch(projectId, { [name]: null }),
+  ...(projectId === null ? { eagerMcpServersPatch: { [name]: false } } : {}),
 });
 
 export interface ThreadMcpServer {
@@ -162,6 +142,8 @@ export interface ThreadMcpServer {
   /** Switched for this thread, so it no longer follows settings. */
   readonly switched: boolean;
   readonly unavailable?: string;
+  /** The organization whose policy locks it, so the thread can't switch it. */
+  readonly managedBy?: string;
 }
 
 const FINISHED_RUN_STATUSES: ReadonlySet<OrchestrationV2RunStatus> = new Set([
@@ -185,8 +167,8 @@ export function threadMcpServers(
   list: AgentToolsList,
   overrides: ThreadToolOverrides | undefined,
 ): ReadonlyArray<ThreadMcpServer> {
-  return list.mcpServers.map(({ name, summary, settingsEnabled, unavailable }) => {
-    const chosen = own(overrides?.mcpServers, name);
+  return list.mcpServers.map(({ name, summary, settingsEnabled, unavailable, managedBy }) => {
+    const chosen = managedBy === undefined ? own(overrides?.mcpServers, name) : undefined;
     const enabled = chosen ?? settingsEnabled;
     return {
       name,
@@ -195,21 +177,25 @@ export function threadMcpServers(
       enabled,
       switched: chosen !== undefined && chosen !== settingsEnabled,
       ...(enabled && unavailable !== undefined ? { unavailable } : {}),
+      ...(managedBy === undefined ? {} : { managedBy }),
     };
   });
 }
 
 /**
- * The thread's overrides with one server switched. Back at what settings say, the switch goes, so
- * the thread follows settings again. The command replaces all overrides, so the others stay in it.
+ * One server switched, leaving the thread's other switches to the environment. Back at what settings
+ * say, the switch goes, so the thread follows settings again.
  */
-export function withThreadMcpServer(
-  overrides: ThreadToolOverrides | undefined,
+export const threadMcpServerPatch = (
   server: Pick<ThreadMcpServer, "name" | "settingsEnabled">,
   enabled: boolean,
-): ThreadToolOverrides {
-  const { mcpServers = {}, ...others } = overrides ?? {};
-  const { [server.name]: _replaced, ...rest } = mcpServers;
-  const next = enabled === server.settingsEnabled ? rest : { ...rest, [server.name]: enabled };
-  return Object.keys(next).length === 0 ? others : { ...others, mcpServers: next };
-}
+): ThreadToolOverridesPatch => ({
+  mcpServers: { [server.name]: enabled === server.settingsEnabled ? null : enabled },
+});
+
+/** Why the thread gets no server. A team share never asks, and the other answers list none. */
+export const threadMcpServersOffReason = (
+  isTeamShare: boolean,
+  list: AgentToolsList | null,
+): string | undefined =>
+  isTeamShare ? mcpServerRefusalMessage("team-host") : list?.disabledReason;

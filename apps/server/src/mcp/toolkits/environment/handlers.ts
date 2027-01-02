@@ -10,8 +10,10 @@ import {
   type ServerSettingsError,
 } from "@t3tools/contracts";
 import {
+  agentSafeMcpServer,
   mcpServerStartsEagerly,
   mcpServerUrlProblem,
+  REDACTED_MCP_CREDENTIAL,
   sameMcpServerDestination,
 } from "@t3tools/shared/agentTools";
 import * as Effect from "effect/Effect";
@@ -56,36 +58,24 @@ const invalid = (message: string) =>
 const denied = (message: string) =>
   new OrchestratorMcpFailure({ code: "capability_denied", message });
 
-/** MCP servers as the tools show them: a secret only as `{ stored }`. */
+/** MCP servers as the tools show them, without their credentials. */
 function mcpServersView(settings: ServerSettings, projectId: ProjectId | undefined) {
   const servers: Readonly<Record<string, McpServerProjectOverride>> =
     projectId === undefined
       ? settings.mcpServers
       : (settings.projectSettingsOverrides[projectId]?.mcpServers ?? {});
-  const values = (variables: ReadonlyArray<McpServerVariable>) =>
-    Object.fromEntries(
-      variables.map(({ name, sensitive, value }) => [
-        name,
-        sensitive ? { stored: value !== "" } : value,
-      ]),
-    );
   return {
     servers: Object.fromEntries(
       Object.entries(servers).map(([name, { enabled, transport }]) => [
         name,
-        transport === undefined
-          ? { enabled }
-          : transport.type === "http"
-            ? { enabled, url: transport.url, headers: values(transport.headers) }
-            : {
-                enabled,
-                command: transport.command,
-                args: transport.args,
-                ...(mcpServerStartsEagerly(settings, projectId ?? null, name)
-                  ? { eager: true }
-                  : {}),
-                env: values(transport.env),
-              },
+        {
+          enabled,
+          ...(transport === undefined ? {} : agentSafeMcpServer(transport)),
+          ...(transport?.type === "stdio" &&
+          mcpServerStartsEagerly(settings, projectId ?? null, name)
+            ? { eager: true }
+            : {}),
+        },
       ]),
     ),
   };
@@ -116,6 +106,12 @@ const mcpServerEntry = Effect.fn("EnvironmentToolkit.mcpServerEntry")(function* 
   if (url !== undefined && [args, env, eager].some((field) => field !== undefined)) {
     return yield* invalid("`args`, `env` and `eager` go with `command`.");
   }
+  const text = [url, ...(args ?? []), ...Object.values(env ?? {}), ...Object.values(headers ?? {})];
+  if (text.some((value) => typeof value === "string" && value.includes(REDACTED_MCP_CREDENTIAL))) {
+    return yield* invalid(
+      `${REDACTED_MCP_CREDENTIAL} stands for a credential saved as plain text. Ask the user to change this server in Settings → Tools.`,
+    );
+  }
   const problem = url === undefined ? null : mcpServerUrlProblem(url);
   if (problem !== null) return yield* invalid(mcpServerRefusalMessage(problem, name));
 
@@ -145,21 +141,32 @@ const mcpServerEntry = Effect.fn("EnvironmentToolkit.mcpServerEntry")(function* 
     }
   }
   const secretRequests = yield* SecretRequests.SecretRequests;
-  const variables = yield* Effect.forEach(
-    given,
-    ([variable, value]): Effect.Effect<McpServerVariable, OrchestratorMcpFailure> =>
-      typeof value === "string"
-        ? Effect.succeed({ name: variable, value, sensitive: false })
-        : "stored" in value
-          ? Effect.succeed({ name: variable, value: "", sensitive: true, valueRedacted: true })
-          : secretRequests.consume({ ref: value.secretRef, projectId: callerProjectId }).pipe(
-              Effect.mapError((error) => invalid(error.message)),
-              Effect.map((secret) => ({
-                name: variable,
-                value: (value.prefix ?? "") + secret,
-                sensitive: true,
-              })),
-            ),
+  const refs = given.flatMap(([, value]) =>
+    typeof value !== "string" && "secretRef" in value ? [value.secretRef] : [],
+  );
+  if (new Set(refs).size !== refs.length) {
+    return yield* invalid("Each secretRef fills one value. Ask for the others separately.");
+  }
+  const secrets = new Map(
+    refs.length === 0
+      ? []
+      : (yield* secretRequests
+          .consumeAll({ refs, projectId: callerProjectId })
+          .pipe(Effect.mapError((error) => invalid(error.message)))).map((secret, index) => [
+          refs[index]!,
+          secret,
+        ]),
+  );
+  const variables = given.map(([variable, value]): McpServerVariable =>
+    typeof value === "string"
+      ? { name: variable, value, sensitive: false }
+      : "stored" in value
+        ? { name: variable, value: "", sensitive: true, valueRedacted: true }
+        : {
+            name: variable,
+            value: (value.prefix ?? "") + secrets.get(value.secretRef)!,
+            sensitive: true,
+          },
   );
   return {
     enabled,

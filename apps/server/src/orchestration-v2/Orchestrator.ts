@@ -119,6 +119,7 @@ import {
   ThreadId,
   TurnItemId,
   TrimmedNonEmptyString,
+  managedPolicyDeniedMessage,
   managedRuntimeModeCeilingMessage,
 } from "@t3tools/contracts";
 import {
@@ -141,7 +142,12 @@ import {
 } from "./QueueHolds.ts";
 import type * as SqlClient from "effect/sql/SqlClient";
 import * as KeyedLock from "@t3tools/shared/KeyedLock";
-import { onlyOffToolOverrides, threadToolOverridesEqual } from "@t3tools/shared/agentTools";
+import {
+  isManagedMcpServer,
+  nextThreadToolOverrides,
+  onlyOffToolOverrides,
+  threadToolOverridesEqual,
+} from "@t3tools/shared/agentTools";
 import { modelSelectionsEqual } from "@t3tools/shared/model";
 import { matchesContextPolicyAttachment } from "./ContextPolicyAttachment.ts";
 import { expandAssistantCitationsForProvider } from "@t3tools/shared/assistantCitations";
@@ -6259,8 +6265,22 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         });
     }
     if (command.type === "thread.tool-overrides.set") {
-      if (threadToolOverridesEqual(command.toolOverrides, thread.toolOverrides)) {
-        return thread;
+      const next = nextThreadToolOverrides(thread.toolOverrides, command);
+      if (threadToolOverridesEqual(next, thread.toolOverrides)) return thread;
+      const switched = Object.entries(next.mcpServers ?? {}).some(
+        ([name, on]) =>
+          thread.toolOverrides?.mcpServers?.[name] !== on &&
+          isManagedMcpServer(managedPolicy, name),
+      );
+      if (managedPolicy !== undefined && switched) {
+        return yield* new OrchestratorDispatchError({
+          commandId: command.commandId,
+          commandType: command.type,
+          cause: managedPolicyDeniedMessage(
+            managedPolicy.organization,
+            "switching MCP servers in a thread",
+          ),
+        });
       }
       const records = yield* projectionStore
         .getThreadRecords(command.threadId, ["runs", "runtimeRequests"], { turnItemTypes: [] })
@@ -6914,7 +6934,10 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           return { ...thread, activePromptSkills: [...new Set(command.skillNames)] };
         }
         case "thread.tool-overrides.set":
-          return { ...thread, toolOverrides: command.toolOverrides };
+          return {
+            ...thread,
+            toolOverrides: nextThreadToolOverrides(thread.toolOverrides, command),
+          };
         case "thread.tag.set": {
           const current = thread.tags ?? [];
           return {

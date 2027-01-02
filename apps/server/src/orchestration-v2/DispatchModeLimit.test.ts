@@ -12,6 +12,7 @@ import {
   type RuntimeMode,
   type OrchestrationV2Command,
   ThreadId,
+  type ThreadToolOverrides,
 } from "@t3tools/contracts";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
@@ -160,6 +161,7 @@ const layerWithCeiling = Layer.mergeAll(
         schemaVersion: 1,
         organization: "Example Corp",
         limits: { maxRuntimeMode: "auto-accept-edits" },
+        settings: { mcpServers: { locked: true, value: {} } },
       },
     },
   ),
@@ -586,6 +588,40 @@ it.layer(layerWithCeiling)("runtime mode ceiling", (it) => {
         (run) => run.id === waiting!.id,
       );
       assert.notEqual(started?.status, "queued");
+    }),
+  );
+});
+
+it.layer(layerWithCeiling)("managed MCP servers", (it) => {
+  it.effect("refuses a thread switch for servers the policy locks, and still switches skills", () =>
+    Effect.gen(function* () {
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const projections = yield* ProjectionStore.ProjectionStoreV2;
+      const threadId = ThreadId.make("thread:managed-mcp");
+      yield* createThread(threadId);
+      const set = (
+        id: string,
+        change:
+          | { toolOverrides: ThreadToolOverrides }
+          | { toolOverridesPatch: { mcpServers: Record<string, boolean | null> } },
+      ) =>
+        orchestrator.dispatch({
+          type: "thread.tool-overrides.set",
+          commandId: CommandId.make(`managed-mcp:${id}`),
+          threadId,
+          ...change,
+        });
+      for (const [id, change] of [
+        ["replace", { toolOverrides: { mcpServers: { docs: false } } }],
+        ["patch", { toolOverridesPatch: { mcpServers: { docs: false } } }],
+      ] as const) {
+        const refused = yield* set(id, change).pipe(Effect.flip);
+        assert.include(String(refused.cause), "Example Corp");
+      }
+      yield* set("skills", { toolOverrides: { skills: { review: false } } });
+      assert.deepEqual((yield* projections.getThreadShell(threadId))?.toolOverrides, {
+        skills: { review: false },
+      });
     }),
   );
 });
