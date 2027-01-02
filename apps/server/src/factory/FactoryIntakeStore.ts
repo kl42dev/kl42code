@@ -123,6 +123,38 @@ const ResumeRequest = Schema.Struct({
 });
 export type FactoryResumeRequest = typeof ResumeRequest.Type;
 const decodeResume = Schema.decodeUnknownSync(ResumeRequest);
+
+const InterruptionChoice = Schema.Literals(["repeat", "leave"]);
+export type FactoryInterruptionChoice = typeof InterruptionChoice.Type;
+/** Only a verified person decides; schedules and agents cannot be expressed. */
+const InterruptionDecisionRequest = Schema.Struct({
+  instanceId: Schema.String,
+  decisionId: Text,
+  receiptId: Text,
+  choice: InterruptionChoice,
+  authority: ResumeAuthority,
+});
+export type FactoryInterruptionDecisionRequest = typeof InterruptionDecisionRequest.Type;
+const decodeDecision = Schema.decodeUnknownSync(InterruptionDecisionRequest);
+
+/** A person's choice for one recorded interrupted receipt; only `repeat` names new work. */
+export interface FactoryInterruptionDecision {
+  readonly instanceId: string;
+  readonly decisionId: string;
+  readonly receiptId: string;
+  readonly choice: FactoryInterruptionChoice;
+  readonly authority: FactoryResumeAuthority;
+  readonly repeatReceiptId: string | null;
+}
+
+/** `receipt` is the saved receipt a `repeat` created, which waits for the ordinary checks. */
+export type FactoryInterruptionDecisionResult =
+  | {
+      readonly outcome: "decided" | "replayed";
+      readonly decision: FactoryInterruptionDecision;
+      readonly receipt: FactoryIntakeReceipt | null;
+    }
+  | { readonly outcome: "unknown" | "conflict" };
 const decodeAdoption = Schema.decodeUnknownSync(Adoption);
 
 export interface FactoryResolution {
@@ -798,37 +830,45 @@ export const open = Effect.fn("FactoryIntakeStore.open")(function* (dbPath: stri
     };
   };
 
+  const insertReceipt = (
+    envelope: FactoryIntakeEnvelope,
+    fingerprint: string,
+    held: number | null,
+  ) => {
+    const sequence = nextSequence(envelope.instanceId);
+    const { body, ...rest } = envelope;
+    const row = db
+      .prepare(
+        `INSERT INTO factory_intake_receipt (receipt_id, environment_id, source_namespace, request_id, instance_id,
+           sequence, fingerprint, envelope_json, body, release_eligible, held_by_generation)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING *`,
+      )
+      .get(
+        NodeCrypto.randomUUID(),
+        envelope.environmentId,
+        envelope.sourceNamespace,
+        envelope.requestId,
+        envelope.instanceId,
+        sequence,
+        fingerprint,
+        JSON.stringify(rest),
+        body,
+        envelope.actor.kind === "person" ? 1 : 0,
+        held,
+      ) as Row;
+    db.prepare(
+      "INSERT INTO factory_intake_envelope (receipt_id, delivery_state) VALUES (?, 'saved')",
+    ).run(String(row.receipt_id));
+    return receiptOf(row);
+  };
+
   const accept = (input: FactoryIntakeEnvelope) =>
     transaction("accept", (): FactoryAcceptResult => {
       const { envelope, fingerprint, result } = prior(input);
       if (result !== null) return result;
       requireIdentity(envelope.instanceId);
       const held = holdOf(controlOf(envelope.instanceId));
-      const sequence = nextSequence(envelope.instanceId);
-      const { body, ...rest } = envelope;
-      const row = db
-        .prepare(
-          `INSERT INTO factory_intake_receipt (receipt_id, environment_id, source_namespace, request_id, instance_id,
-             sequence, fingerprint, envelope_json, body, release_eligible, held_by_generation)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING *`,
-        )
-        .get(
-          NodeCrypto.randomUUID(),
-          envelope.environmentId,
-          envelope.sourceNamespace,
-          envelope.requestId,
-          envelope.instanceId,
-          sequence,
-          fingerprint,
-          JSON.stringify(rest),
-          body,
-          envelope.actor.kind === "person" ? 1 : 0,
-          held,
-        ) as Row;
-      db.prepare(
-        "INSERT INTO factory_intake_envelope (receipt_id, delivery_state) VALUES (?, 'saved')",
-      ).run(String(row.receipt_id));
-      return { outcome: "saved", receipt: receiptOf(row) };
+      return { outcome: "saved", receipt: insertReceipt(envelope, fingerprint, held) };
     });
 
   /** Commits the hold at once; a repeated Stop ID returns its original generation and actor. */
@@ -1080,6 +1120,129 @@ export const open = Effect.fn("FactoryIntakeStore.open")(function* (dbPath: stri
       ).run(generation, instanceId);
       return { outcome: "released", release: releaseOf(row) };
     });
+
+  const decisionOf = (row: Row): FactoryInterruptionDecision => {
+    const { instance_id: instanceId, decision_id: decisionId, receipt_id: receiptId } = row;
+    const choice = row.choice === "repeat" || row.choice === "leave" ? row.choice : null;
+    const repeatReceiptId = row.repeat_receipt_id;
+    const authority = authorityOf(JSON.parse(String(row.authority_json)));
+    if (
+      !isText(instanceId) ||
+      !isText(decisionId) ||
+      !isText(receiptId) ||
+      choice === null ||
+      JSON.stringify(authority) !== row.authority_json ||
+      (choice === "repeat") !== isText(repeatReceiptId) ||
+      (choice === "leave" && repeatReceiptId !== null)
+    )
+      throw new Error("Inconsistent Factory interruption decision");
+    return {
+      instanceId,
+      decisionId,
+      receiptId,
+      choice,
+      authority,
+      repeatReceiptId: isText(repeatReceiptId) ? repeatReceiptId : null,
+    };
+  };
+
+  /** The proven saved receipt a `repeat` decision created in its own instance. */
+  const repeatedOf = (decision: FactoryInterruptionDecision) => {
+    const verified = verifiedReceiptOf(String(decision.repeatReceiptId));
+    if (verified?.receipt.instance_id !== decision.instanceId)
+      throw new Error("Inconsistent Factory interruption decision");
+    return receiptOf(verified.receipt);
+  };
+
+  /**
+   * A verified person's Repeat or Leave of one recorded interrupted receipt, once per receipt.
+   * Leave creates nothing. Repeat saves one new receipt of that person with the original content,
+   * which then passes the ordinary hold, claim order, storage and grant checks like any other.
+   */
+  const decideInterrupted = (input: FactoryInterruptionDecisionRequest) =>
+    transaction("decideInterrupted", (): FactoryInterruptionDecisionResult => {
+      const request = decodeDecision(input);
+      const { instanceId, decisionId, receiptId, choice } = request;
+      requireIdentity(instanceId, decisionId, receiptId);
+      const authority = authorityOf(request.authority);
+      const authorityJson = JSON.stringify(authority);
+      const control = controlOf(instanceId);
+      const byId = db
+        .prepare(
+          "SELECT * FROM factory_intake_interruption_decision WHERE instance_id = ? AND decision_id = ?",
+        )
+        .get(instanceId, decisionId);
+      if (byId !== undefined) {
+        const decision = decisionOf(byId);
+        if (
+          decision.receiptId !== receiptId ||
+          decision.choice !== choice ||
+          byId.authority_json !== authorityJson
+        )
+          return { outcome: "conflict" };
+        const receipt = decision.choice === "repeat" ? repeatedOf(decision) : null;
+        return { outcome: "replayed", decision, receipt };
+      }
+      const owned = db
+        .prepare("SELECT instance_id FROM factory_intake_run_receipt WHERE receipt_id = ?")
+        .get(receiptId);
+      if (owned?.instance_id !== instanceId) return { outcome: "unknown" };
+      const decided = db
+        .prepare("SELECT 1 FROM factory_intake_interruption_decision WHERE receipt_id = ?")
+        .get(receiptId);
+      if (decided !== undefined) return { outcome: "conflict" };
+      const decide = (receipt: FactoryIntakeReceipt | null) => {
+        const row = db
+          .prepare(
+            "INSERT INTO factory_intake_interruption_decision VALUES (?, ?, ?, ?, ?, ?) RETURNING *",
+          )
+          .get(
+            receiptId,
+            instanceId,
+            decisionId,
+            choice,
+            authorityJson,
+            receipt?.receiptId ?? null,
+          ) as Row;
+        return { outcome: "decided", decision: decisionOf(row), receipt } as const;
+      };
+      if (choice === "leave") return decide(null);
+      const original = verifiedReceiptOf(receiptId);
+      if (original?.receipt.instance_id !== instanceId)
+        throw new Error("Inconsistent Factory interrupted receipt");
+      const key = ["t3-factory-repeat-v1", storeIncarnation, instanceId, decisionId];
+      const { envelope, fingerprint, existing } = prior({
+        ...envelopeOf(original.receipt),
+        sourceNamespace: "factory-repeat",
+        requestId: `repeat:${NodeCrypto.createHash("sha256").update(JSON.stringify(key)).digest("hex")}`,
+        actor: { kind: "person", id: authority.actorId },
+      });
+      if (existing !== undefined) return { outcome: "conflict" };
+      return decide(insertReceipt(envelope, fingerprint, holdOf(control)));
+    });
+
+  /** Every recorded decision of the instance, in the order of the receipts they decided. */
+  const interruptedDecisions = (instanceId: string) =>
+    transaction(
+      "interruptedDecisions",
+      (): ReadonlyArray<FactoryInterruptionDecision> => {
+        requireIdentity(instanceId);
+        controlOf(instanceId);
+        return db
+          .prepare(
+            `SELECT d.* FROM factory_intake_interruption_decision d
+               JOIN factory_intake_receipt r ON r.receipt_id = d.receipt_id
+             WHERE d.instance_id = ? ORDER BY r.sequence, d.receipt_id`,
+          )
+          .all(instanceId)
+          .map((row) => {
+            const decision = decisionOf(row);
+            if (decision.choice === "repeat") repeatedOf(decision);
+            return decision;
+          });
+      },
+      "BEGIN",
+    );
 
   const inspect = (instanceId: string) =>
     transaction(
@@ -1525,6 +1688,8 @@ export const open = Effect.fn("FactoryIntakeStore.open")(function* (dbPath: stri
     resolveStop,
     recordInterrupted,
     resume,
+    decideInterrupted,
+    interruptedDecisions,
     inspect,
     interruptedRuns,
     replay,

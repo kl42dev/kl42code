@@ -782,6 +782,8 @@ it.effect("refuses other SQLite files without changing their schema or journal m
       ],
       // The previous private v2 shape, which kept interrupted runs only under a Stop resolution.
       ["DROP TABLE factory_intake_observation", "incomplete"],
+      // The previous private v2 shape, before a person could Repeat or Leave an interrupted receipt.
+      ["DROP TABLE factory_intake_interruption_decision", "incomplete"],
       ["CREATE TABLE factory_intake_extra (id INTEGER PRIMARY KEY)", "incomplete"],
       [
         "CREATE TRIGGER factory_intake_extra AFTER INSERT ON factory_intake_stop BEGIN SELECT 1; END",

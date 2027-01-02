@@ -1194,7 +1194,7 @@ const define = (catalog: Catalog) =>
     definitionDigest: sha("rev-a1"),
   });
 
-it("recovers a late Stop, settles, attributes, seeds and releases only through sessions, catalogs and gates", async () => {
+it("recovers a late Stop, settles, attributes, seeds, releases and repeats only through sessions, catalogs and gates", async () => {
   const cut = Promise.withResolvers<void>();
   const enteredB = Promise.withResolvers<void>();
   const seen: string[] = [];
@@ -1232,9 +1232,9 @@ it("recovers a late Stop, settles, attributes, seeds and releases only through s
   define(first);
   await admit(world, first, "A");
   await session.waitForIdle();
-  await admit(world, first, "B");
+  const b = await admit(world, first, "B");
   await enteredB.promise;
-  await admit(world, first, "C", false);
+  const c = await admit(world, first, "C", false);
   const bSlot = world.slots.at(-1)!;
 
   // 2. T3 commits a Stop while B's model call is in flight: the commit ending B, which places C, refuses.
@@ -1302,7 +1302,34 @@ it("recovers a late Stop, settles, attributes, seeds and releases only through s
     { storageId: STORAGE, coverage: "complete", runs: [report] },
   ]);
 
-  // 6. Only this session's own survey seeds the kept queue, once.
+  // 6. A person repeats interrupted B, never queued C; under the Stop the new receipt waits held.
+  const decide = (receipt: FactorySavedInput, choice: "repeat" | "leave") =>
+    t3Call(world, "decideInterrupted", {
+      instanceId,
+      decisionId: `${choice}-${receipt.body}`,
+      receiptId: receipt.receiptId,
+      choice,
+      authority: { kind: "person", actorId: "person-1", sessionId: "session-1" },
+    });
+  const claimOf = async (receipt: FactorySavedInput) =>
+    (await t3Call(
+      world,
+      "claim",
+      receipt,
+      ownerProof(world),
+      LIMITS,
+    )) as unknown as FactoryReceiptClaim & {
+      readonly outcome: string;
+    };
+  const decided = await decide(b, "repeat");
+  const repeat = decided.receipt as FactorySavedInput;
+  const decisions = {
+    queued: (await decide(c, "leave")).outcome,
+    repeat: [decided.outcome, repeat.heldByGeneration, repeat.sequence > c.sequence],
+    held: (await claimOf(repeat)).outcome,
+  };
+
+  // 7. Only this session's own survey seeds the kept queue, once.
   const genuine = await session.survey({ storageId: STORAGE });
   const seeds = {
     copy: await attempt(() => session.seedFromSurvey(structuredClone(genuine))),
@@ -1310,8 +1337,21 @@ it("recovers a late Stop, settles, attributes, seeds and releases only through s
     again: await attempt(() => session.seedFromSurvey(genuine)),
   };
 
-  // 7. A person's Resume opens the Stop; the release runs C once, never B, and the store then idles.
+  // 8. A person's Resume opens the Stop. C's inherited admission settles; the repeat of B then
+  // claims, but the storage starts nothing while the interrupted run's queue is unreleased.
   const resumed = (await t3(world.intake, "resume", "stop-1", instanceId)).outcome;
+  const open = { instanceId, generation: 1, releasedGeneration: 1, holdGeneration: null };
+  const gateOf = (claim: FactoryReceiptClaim) => ({ ...deliveryGate(claim), control: open });
+  const acknowledge = async (receipt: FactorySavedInput, result: unknown) => {
+    const reply = { operation: "deliver", receiptId: receipt.receiptId, result };
+    return (await t3Call(world, "settle", receipt, ownerProof(world), reply)).outcome;
+  };
+  const inherited = await claimOf(c);
+  const cSettled = await acknowledge(c, await second.deliver(c, gateOf(inherited)));
+  const repeatClaim = await claimOf(repeat);
+  const waiting = await second.deliver(repeat, gateOf(repeatClaim));
+
+  // 9. The release runs C once, never B; only then does the repeat of B start, once.
   seen.length = 0;
   const released = await session.releaseQueued({
     storageId: STORAGE,
@@ -1324,6 +1364,9 @@ it("recovers a late Stop, settles, attributes, seeds and releases only through s
   });
   session.resume();
   await session.waitForIdle();
+  const repeated = await second.deliver(repeat, gateOf(repeatClaim));
+  await session.waitForIdle();
+  const repeatSettled = await acknowledge(repeat, repeated);
   const final = await session.inspect();
   expect({
     answeredA,
@@ -1344,8 +1387,11 @@ it("recovers a late Stop, settles, attributes, seeds and releases only through s
     copied,
     resolved: resolved.outcome,
     seeds,
+    decisions,
     resumed,
+    custody: [inherited.outcome, cSettled, repeatClaim.outcome, waiting],
     released: released.outcome,
+    repeated: [repeated.outcome, repeatSettled],
     started: seen,
     final: { scheduling: final.scheduling, tasks: final.tasks.length, live: final.submissions },
   }).toEqual({
@@ -1362,9 +1408,17 @@ it("recovers a late Stop, settles, attributes, seeds and releases only through s
     copied: "ambiguous",
     resolved: "resolved",
     seeds: { copy: "input-unproven", genuine: "ok", again: "input-unproven" },
+    decisions: { queued: "unknown", repeat: ["decided", 1, true], held: "held" },
     resumed: "released",
+    custody: [
+      "replayed",
+      "settled",
+      "claimed",
+      { outcome: "deferred", reason: "recovery-pending" },
+    ],
     released: "released",
-    started: ["A+C"],
+    repeated: ["accepted", "settled"],
+    started: ["A+C", "A+C+B"],
     final: { scheduling: "running", tasks: 0, live: [] },
   });
 });

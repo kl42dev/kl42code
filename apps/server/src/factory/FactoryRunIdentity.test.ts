@@ -1899,6 +1899,168 @@ it.effect(
 );
 
 it.effect(
+  "records a person's Repeat or Leave of each recorded interrupted receipt once, and nothing else",
+  () =>
+    Effect.gen(function* () {
+      const f = yield* history;
+      const { b1, b2, u, c, c2 } = f.receipts;
+      const { unchanged, answer, markOf } = ledger(f);
+      const boot = yield* f.intake.recordInterrupted(INSTANCE, f.owner1, "boot-1", [
+        group([f.runA()]),
+      ]);
+      assert.strictEqual(boot.outcome, "recorded");
+      const other = yield* f.accept("other", person);
+      const fresh = yield* f.accept("fresh", person);
+      const decide = (
+        decisionId: string,
+        receipt: Receipt,
+        choice: string,
+        authority: unknown = human,
+        instanceId = INSTANCE,
+      ) =>
+        f.intake.decideInterrupted({
+          instanceId,
+          decisionId,
+          receiptId: receipt.receiptId,
+          choice,
+          authority,
+        } as FactoryIntakeStore.FactoryInterruptionDecisionRequest);
+      const receipts = () => f.db.prepare("SELECT * FROM factory_intake_receipt").all();
+      const runs = yield* f.intake.interruptedRuns(INSTANCE);
+
+      // Only a verified person decides: anything else is refused before it is read.
+      for (const [authority, choice] of [
+        [{ kind: "agent", actorId: "agent-1", sessionId: "session-1" }, "leave"],
+        [{ kind: "schedule", actorId: "schedule-1", sessionId: "session-1" }, "repeat"],
+        [{ ...human, actorId: " " }, "repeat"],
+        [{ ...human, sessionId: "" }, "leave"],
+        [human, "retry"],
+      ] as const)
+        assert.isTrue(Exit.isFailure(yield* unchanged(decide("d-1", b1, choice, authority))));
+      // Only a recorded interrupted receipt of this instance can be decided.
+      const unknown = { outcome: "unknown" } as const;
+      for (const [receipt, instanceId] of [
+        [c, INSTANCE],
+        [c2, INSTANCE],
+        [fresh, INSTANCE],
+        [other, INSTANCE],
+        [{ ...b1, receiptId: "missing" }, INSTANCE],
+        [b1, "instance-2"],
+        [b1, "instance-3"],
+      ] as const) {
+        for (const choice of ["leave", "repeat"])
+          assert.deepStrictEqual(
+            yield* answer(decide("d-1", receipt, choice, human, instanceId)),
+            unknown,
+          );
+      }
+
+      // Leave records the person's choice and creates no work and no history position.
+      const before = markOf(f.dbPath, null);
+      if (before.outcome !== "continuous") return assert.fail(before.outcome);
+      const left = yield* decide("leave-1", b1, "leave");
+      const leave = {
+        instanceId: INSTANCE,
+        decisionId: "leave-1",
+        receiptId: b1.receiptId,
+        choice: "leave",
+        authority: human,
+        repeatReceiptId: null,
+      } as const;
+      assert.deepStrictEqual(left, { outcome: "decided", decision: leave, receipt: null });
+      assert.deepStrictEqual(markOf(f.dbPath, null), before);
+      assert.deepStrictEqual(yield* answer(decide("leave-1", b1, "leave")), {
+        ...left,
+        outcome: "replayed",
+      });
+      // Its ID never names another choice, and its receipt takes no second decision.
+      const conflict = { outcome: "conflict" } as const;
+      for (const operation of [
+        decide("leave-1", b2, "leave"),
+        decide("leave-1", b1, "repeat"),
+        decide("leave-1", b1, "leave", { ...human, sessionId: "session-2" }),
+        decide("leave-2", b1, "leave"),
+        decide("repeat-0", b1, "repeat"),
+      ])
+        assert.deepStrictEqual(yield* answer(operation), conflict);
+
+      // Repeat saves one new receipt of the deciding person with B2's content, while open.
+      const count = receipts().length;
+      const repeated = yield* decide("repeat-1", b2, "repeat");
+      if (repeated.outcome !== "decided" || repeated.receipt === null)
+        return assert.fail(repeated.outcome);
+      const { receipt } = repeated;
+      const { receiptId, sequence, fingerprint, requestId } = receipt;
+      assert.deepStrictEqual(receipt, {
+        ...b2,
+        sourceNamespace: "factory-repeat",
+        actor: { kind: "person", id: "user-1" },
+        releaseEligible: true,
+        heldByGeneration: null,
+        receiptId,
+        sequence,
+        fingerprint,
+        requestId,
+      });
+      assert.notStrictEqual(receiptId, b2.receiptId);
+      assert.strictEqual(sequence, before.latest.sequence + 1);
+      assert.match(requestId, /^repeat:[0-9a-f]{64}$/u);
+      assert.deepStrictEqual(repeated.decision, {
+        ...leave,
+        decisionId: "repeat-1",
+        receiptId: b2.receiptId,
+        choice: "repeat",
+        repeatReceiptId: receiptId,
+      });
+      assert.strictEqual(receipts().length, count + 1);
+      assert.deepStrictEqual(yield* answer(decide("repeat-1", b2, "repeat")), {
+        ...repeated,
+        outcome: "replayed",
+      });
+      for (const operation of [decide("repeat-2", b2, "repeat"), decide("leave-3", b2, "leave")])
+        assert.deepStrictEqual(yield* answer(operation), conflict);
+      assert.strictEqual(markOf(f.dbPath, before.latest).outcome, "continuous");
+
+      // Under a Stop a Repeat waits held like any new receipt; the originals stay as they were.
+      yield* f.intake.stop(INSTANCE, "stop-1", person);
+      const held = yield* decide("repeat-u", u, "repeat", { ...human, sessionId: "session-2" });
+      if (held.outcome !== "decided" || held.receipt === null) return assert.fail(held.outcome);
+      assert.strictEqual(held.receipt.heldByGeneration, 1);
+      assert.strictEqual(yield* f.claim(held.receipt, f.owner1), "held");
+      assert.deepStrictEqual(yield* f.intake.interruptedRuns(INSTANCE), runs);
+      const saved = (yield* f.intake.inspect(INSTANCE)).receipts;
+      for (const original of [b1, b2, u])
+        assert.deepStrictEqual(
+          saved.find((row) => row.receiptId === original.receiptId),
+          original,
+        );
+
+      // A new handle reads every decision back in receipt order and replays the same receipts.
+      const reopened = yield* Effect.scoped(
+        Effect.flatMap(FactoryIntakeStore.open(f.dbPath), (store) =>
+          Effect.all([
+            store.interruptedDecisions(INSTANCE),
+            store.interruptedDecisions("instance-3"),
+            store.decideInterrupted({
+              instanceId: INSTANCE,
+              decisionId: "repeat-u",
+              receiptId: u.receiptId,
+              choice: "repeat",
+              authority: { ...human, sessionId: "session-2" },
+            }),
+          ]),
+        ),
+      );
+      assert.deepStrictEqual(reopened, [
+        [leave, repeated.decision, held.decision],
+        [],
+        { ...held, outcome: "replayed" },
+      ]);
+      assert.strictEqual(receipts().length, count + 2);
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+);
+
+it.effect(
   "checks the reporting owner and released Stop at the observation even after a later Resume",
   () =>
     Effect.gen(function* () {

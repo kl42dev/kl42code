@@ -48,8 +48,8 @@ export const CONTROL_VERSION = 2;
 
 // Receipts, Stops, owner adoptions, resolutions, open observations and releases share one
 // per-instance sequence. A Stop is immutable, with a later resolution or release.
-// The instance holds while last_generation > released_generation. Claims, readiness and
-// accounting consume no sequence. Each interrupted run names the sequence of its pass.
+// The instance holds while last_generation > released_generation. Claims, readiness, accounting
+// and interruption decisions consume no sequence. Each interrupted run names its pass's sequence.
 export const V2_SCHEMA = `
 CREATE TABLE factory_intake_meta (
   singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
@@ -194,6 +194,16 @@ CREATE TABLE factory_intake_run_sighting (
   PRIMARY KEY (instance_id, sequence, storage_id, conversation_id, task_id, first_entry),
   FOREIGN KEY (instance_id, storage_id, conversation_id, task_id, first_entry)
     REFERENCES factory_intake_run(instance_id, storage_id, conversation_id, task_id, first_entry)
+) STRICT;
+CREATE TABLE factory_intake_interruption_decision (
+  receipt_id TEXT PRIMARY KEY NOT NULL REFERENCES factory_intake_run_receipt(receipt_id),
+  instance_id TEXT NOT NULL REFERENCES factory_intake_instance(instance_id),
+  decision_id TEXT NOT NULL CHECK (length(decision_id) > 0),
+  choice TEXT NOT NULL CHECK (choice IN ('repeat', 'leave')),
+  authority_json TEXT NOT NULL,
+  repeat_receipt_id TEXT UNIQUE REFERENCES factory_intake_receipt(receipt_id),
+  CHECK ((choice = 'repeat') = (repeat_receipt_id IS NOT NULL)),
+  UNIQUE (instance_id, decision_id)
 ) STRICT;
 CREATE TABLE factory_accounting_attempt (
   attempt_id TEXT PRIMARY KEY,
@@ -597,6 +607,7 @@ export function controlProof(db: NodeSqlite.DatabaseSync, storeIncarnation: stri
           "observation",
           "release",
           "readiness",
+          "interruption_decision",
         ]
           .map((table) => `EXISTS (SELECT 1 FROM factory_intake_${table} WHERE instance_id = ?1)`)
           .join(" OR ")}`,
