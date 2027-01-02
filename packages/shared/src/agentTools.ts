@@ -133,21 +133,19 @@ function shellCommandArgIndices(command: string, args: ReadonlyArray<string>): R
         }
         break;
       }
-      if (arg === "-S" || arg === "--split-string") {
+      if (arg === "--split-string" || /^-[a-zA-Z]*S$/.test(arg)) {
         if (i + 1 < args.length) hidden.add(i + 1);
+        return hidden;
+      }
+      if (arg.startsWith("--split-string=") || /^-[a-zA-Z]*S.+$/s.test(arg)) {
+        hidden.add(i);
         return hidden;
       }
       if (arg === "-u" || arg === "-C" || arg === "--unset" || arg === "--chdir") {
         i += 2;
         continue;
       }
-      if (
-        arg === "-i" ||
-        arg === "-0" ||
-        arg === "--ignore-environment" ||
-        arg.startsWith("--unset=") ||
-        arg.startsWith("--chdir=")
-      ) {
+      if (arg.startsWith("-")) {
         i += 1;
         continue;
       }
@@ -165,13 +163,25 @@ function shellCommandArgIndices(command: string, args: ReadonlyArray<string>): R
   for (let i = start; i < args.length; i++) {
     const arg = args[i]!;
     if (arg === "--") break;
-    if (UNIX_SHELLS.has(executable) && /^-[a-zA-Z]*c[a-zA-Z]*$/.test(arg)) {
-      if (i + 1 < args.length) hidden.add(i + 1);
-      break;
+    if (UNIX_SHELLS.has(executable)) {
+      if (/^-[a-zA-Z]*c[a-zA-Z]*$/.test(arg)) {
+        if (i + 1 < args.length) hidden.add(i + 1);
+        break;
+      }
+      if (/^-[a-zA-Z]*c.+$/s.test(arg)) {
+        hidden.add(i);
+        break;
+      }
     }
-    if (executable === "cmd" && /^\/[ck]$/i.test(arg)) {
-      if (i + 1 < args.length) hidden.add(i + 1);
-      break;
+    if (executable === "cmd") {
+      if (/^\/[ck]$/i.test(arg)) {
+        if (i + 1 < args.length) hidden.add(i + 1);
+        break;
+      }
+      if (/^\/[ck].+$/is.test(arg)) {
+        hidden.add(i);
+        break;
+      }
     }
     if (POWERSHELL_SHELLS.has(executable)) {
       if (/^-(?:c|command)$/i.test(arg)) {
@@ -180,6 +190,10 @@ function shellCommandArgIndices(command: string, args: ReadonlyArray<string>): R
       }
       if (/^-(?:e|enc|encodedcommand)$/i.test(arg)) {
         if (i + 1 < args.length) hidden.add(i + 1);
+        break;
+      }
+      if (/^-(?:c|command|e|enc|encodedcommand)[:=].+$/is.test(arg)) {
+        hidden.add(i);
         break;
       }
     }

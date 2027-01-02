@@ -311,6 +311,16 @@ describe("what agents read of a server", () => {
       ["-Command", "mcp-server", "--token", "s3cret"],
       ["-Command", "<redacted>", "<redacted>", "<redacted>"],
     ],
+    ["env", ['-Ssh -lc "exec mcp-server --api-key s3cret"'], ["<redacted>"]],
+    ["env", ['--split-string=sh -lc "exec mcp-server --api-key s3cret"'], ["<redacted>"]],
+    ["env", ['-iSsh -lc "exec mcp-server --api-key s3cret"'], ["<redacted>"]],
+    [
+      "env",
+      ["-uHOME", "sh", "-lc", "exec mcp-server --api-key s3cret"],
+      ["-uHOME", "sh", "-lc", "<redacted>"],
+    ],
+    ["sh", ["-cexec mcp-server --api-key s3cret"], ["<redacted>"]],
+    ["cmd.exe", ["/cmcp-server --api-key s3cret"], ["<redacted>"]],
   ] as const)("redacts inline shell command strings for %s %j", (command, args, shown) => {
     expect(agentSafeMcpServer({ type: "stdio", command, args, env: [] })).toMatchObject({
       command,
