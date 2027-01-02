@@ -3,7 +3,6 @@ import { StackActions, useNavigation, type StaticScreenProps } from "@react-navi
 import { issueEventSentence } from "@t3tools/client-runtime/issue-presentation";
 import { sourceControlClients } from "@t3tools/client-runtime/source-control-clients";
 import { createIssueCommentPager } from "@t3tools/client-runtime/state/issues";
-import { visibleLinkedThreads } from "@t3tools/client-runtime/state/threads";
 import type {
   IssueComment,
   IssueEvent,
@@ -39,10 +38,8 @@ import { NativeLayoutObserver } from "../../native/NativeLayoutObserver";
 import { useNativeWorkspaceColumnsSupported } from "../../native/NativeWorkspaceColumns";
 import { useDeviceType, useNativeColumnLayoutMetrics } from "../../native/native-layout-metrics";
 import { NativeScrollView } from "../../native/NativeScrollViewMarker";
-import { useEnvironmentServerConfig } from "../../state/entities";
 import { issueEnvironment, refreshIssueLists } from "../../state/issues";
 import { useEnvironmentQuery } from "../../state/query";
-import { environmentThreadShells } from "../../state/threads";
 import { useAtomCommand } from "../../state/use-atom-command";
 import { usePullToRefresh } from "../../state/use-pull-to-refresh";
 import { useAdaptiveWorkspaceLayout } from "../layout/AdaptiveWorkspaceLayout";
@@ -58,6 +55,7 @@ import { PullRequestSectionHeading } from "../pull-requests/PullRequestSectionHe
 import { pullRequestStatus } from "../pull-requests/pullRequestStatus";
 import { usePullRequestConnected } from "../pull-requests/usePullRequestConnected";
 import { IssueCommentComposer } from "./IssueCommentComposer";
+import { IssueWorkButton, useIssueLinkedThreads } from "./IssueWorkButton";
 import { issueIdentity, issueParamsKey, issueTarget, type IssueParams } from "./issueParams";
 import {
   IssueLabelPill,
@@ -311,35 +309,7 @@ function LinkedThreads(props: {
 }) {
   const gt = useGT();
   const navigation = useNavigation();
-  const { environmentId, input } = issueTarget(props.params);
-  const listsThreads =
-    useEnvironmentServerConfig(environmentId)?.environment.capabilities.issueLinkedThreads === true;
-  const relations = useEnvironmentQuery(
-    listsThreads
-      ? issueEnvironment.linkedThreads({
-          environmentId,
-          input: {
-            tracker: input.tracker,
-            host: props.host,
-            scope: input.scope,
-            key: input.key,
-            url: props.url,
-          },
-        })
-      : null,
-  );
-  const hiddenKeys = useAtomValue(environmentThreadShells.hiddenThreadKeysAtom);
-  const hidingAnywhere = useAtomValue(environmentThreadShells.anyEnvironmentHidingAtom);
-  const loadedThreadRefs = useAtomValue(
-    environmentThreadShells.environmentThreadRefsAtom(environmentId),
-  );
-  const threads = visibleLinkedThreads(
-    relations.data?.threads ?? [],
-    environmentId,
-    loadedThreadRefs,
-    hiddenKeys,
-    hidingAnywhere,
-  );
+  const { threads } = useIssueLinkedThreads(props.params, props.host, props.url);
   if (threads.length === 0) return null;
   return (
     <View className="gap-2">
@@ -686,6 +656,7 @@ function IssueRoute({ params }: { readonly params: IssueParams }) {
                   )
                 ) : (
                   <>
+                    <IssueWorkButton params={params} issue={detail} />
                     <PullRequestDescription
                       markdown={detail.body}
                       footer={

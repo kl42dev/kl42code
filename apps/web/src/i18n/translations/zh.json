@@ -8122,6 +8122,9 @@
   "29bb9b5b565a6df6": "无法关联该 {term, select, mr {MR} cr {change request} other {PR}}",
   "d37dbc4847107d90": "取消与此会话的关联",
   "141d12d6b7f3c002": "关联到此会话",
+  "8bafd6b009d13cd2": "处理此 issue",
+  "32b3955fdcc8af87": "继续会话",
+  "756a5e6f507f0217": "开始新会话",
   "beb920ffd1cac72b": [
     "将",
     " ",

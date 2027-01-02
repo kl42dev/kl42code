@@ -517,6 +517,13 @@ comment, edit the title and description, change labels and assignees, react, and
 reopen (with a close reason where the tracker records one) when the tracker and your account
 allow it. An issue read through a project that does not own its repository is shown read-only.
 
+Use **Work on issue** to start a thread from an issue. It opens a new thread in the issue's project
+with the issue's title, link and description already in the message. Edit it and send it when you
+are ready. The thread is linked to the issue as long as the message still contains the issue's link;
+remove the link to start an unrelated thread. A new worktree for a linked Linear issue uses the
+branch name Linear suggests. Once an issue has linked threads, the button becomes **Continue thread**,
+which opens one of them or starts another. None of this changes the issue's state.
+
 An issue can be kept with a thread the way a pull request can: open it beside the thread (issue
 links in the conversation open there) and use **Link to this thread** in its header; **Unlink**
 undoes it. Click the issue badge in the thread sidebar to see its issues and pull requests in

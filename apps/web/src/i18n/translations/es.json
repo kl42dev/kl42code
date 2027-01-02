@@ -8107,6 +8107,9 @@
   "29bb9b5b565a6df6": "No se pudo vincular la {term, select, mr {merge request} cr {solicitud de cambios} other {pull request}}",
   "d37dbc4847107d90": "Desvincular de este hilo",
   "141d12d6b7f3c002": "Vincular a este hilo",
+  "8bafd6b009d13cd2": "Trabajar en la issue",
+  "32b3955fdcc8af87": "Continuar hilo",
+  "756a5e6f507f0217": "Iniciar un hilo nuevo",
   "beb920ffd1cac72b": [
     "Vincular la",
     " ",

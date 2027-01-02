@@ -8108,6 +8108,9 @@
   "29bb9b5b565a6df6": "{term, select, mr {Der Merge Request konnte nicht verknüpft werden} cr {Die Änderungsanfrage konnte nicht verknüpft werden} other {Der Pull Request konnte nicht verknüpft werden}}",
   "d37dbc4847107d90": "Verknüpfung mit diesem Thread lösen",
   "141d12d6b7f3c002": "Mit diesem Thread verknüpfen",
+  "8bafd6b009d13cd2": "An Issue arbeiten",
+  "32b3955fdcc8af87": "Thread fortsetzen",
+  "756a5e6f507f0217": "Neuen Thread starten",
   "beb920ffd1cac72b": [
     {
       "t": "Branch",
