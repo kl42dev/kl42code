@@ -527,6 +527,24 @@ describe("OrchestrationEventSpine", () => {
           yield* write(request("c", 14, "cancelled"));
           yield* drain;
           assert.equal(names(sent).at(-1), "thread.idle run:1");
+          // Simultaneous approvals created and cancelled at the same timestamp stay one wait.
+          const beforeSameMs = sent.length;
+          for (const event of [
+            request("d", 15, "pending"),
+            request("e", 15, "pending"),
+            request("d", 15, "cancelled"),
+            request("e", 15, "cancelled"),
+          ]) {
+            yield* write(event);
+            yield* drain;
+          }
+          assert.deepStrictEqual(
+            sent
+              .slice(beforeSameMs)
+              .filter(({ event }) => event.event !== "thread.idle")
+              .map(({ event }) => `${event.event} ${event.requestId}`),
+            ["thread.needs_input d", "thread.input_resolved e"],
+          );
         }),
       );
     }).pipe(Effect.provide(layerStores));

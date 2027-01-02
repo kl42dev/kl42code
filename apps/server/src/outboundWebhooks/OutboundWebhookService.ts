@@ -800,6 +800,7 @@ const make = Effect.gen(function* () {
             UPDATE outbound_webhooks SET enabled = 1, disabled_reason = NULL, failed_in_a_row = 0
             WHERE thread_id = ${threadId} AND disabled_reason = 'thread_archived'
           `;
+      if (!archived) yield* wake;
       yield* notifyChanged;
     }, mapStorage),
     removeOrphanedSecrets,

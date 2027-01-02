@@ -1,3 +1,4 @@
+import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 
 export const OUTBOUND_WEBHOOK_NETWORK_MAX_ENTRIES = 32;
@@ -63,8 +64,8 @@ export function parseOutboundWebhookNetworkEntry(
 
 /** Lenient on read, so one bad line in a hand-edited file does not reset every setting. */
 export const OutboundWebhookNetwork = Schema.Struct({
-  allowLoopback: Schema.Boolean,
-  allowed: Schema.Array(Schema.String),
+  allowLoopback: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(false))),
+  allowed: Schema.Array(Schema.String).pipe(Schema.withDecodingDefault(Effect.succeed([]))),
 });
 export type OutboundWebhookNetwork = typeof OutboundWebhookNetwork.Type;
 
