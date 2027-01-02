@@ -4,6 +4,7 @@ import { hostSupported } from "../paths.ts";
 import {
   authorityMatrix,
   crashCuts,
+  eligibilityAtDispatch,
   entryPoints,
   harnessDispatch,
   nativeSlots,
@@ -230,6 +231,42 @@ it.skipIf(!hostSupported)(
           ].map((mode) => [`${op}-${mode}`, "replayed"]),
         ]),
       ),
+    });
+  },
+);
+
+it.skipIf(!hostSupported)(
+  "asks Accounts before staging and again under T3's lock, and starts only on an eligible verdict naming T3's proof",
+  () => {
+    using files = fixtureFiles();
+    // Refused before staging: nothing staged, consumed or started.
+    const early = (reason: string) => [`ineligible: ${reason}`, ["free"], 0, 0, 0];
+    // Staged, refused under T3's lock and rolled back: nothing consumed or started.
+    const late = (reason: string) => [`ineligible: ${reason}`, ["free", "busy"], 1, 0, 0];
+    expect(eligibilityAtDispatch(files)).toEqual({
+      invalid: "ineligible: invalid-eligibility",
+      results: {
+        eligible: ["started", ["free", "busy"], 1, 1, 1],
+        "early-revoked": early("grant-revoked"),
+        "early-quota": early("quota-exhausted"),
+        "early-throws": early("evidence-unavailable"),
+        "late-revoked": late("grant-revoked"),
+        "late-sign-in": late("sign-in-required"),
+        "late-quota": late("quota-exhausted"),
+        "late-expired": late("eligibility-mismatch"),
+        "late-malformed": late("invalid-evidence"),
+        "late-unknown-kind": late("invalid-evidence"),
+        "late-attempt": late("eligibility-mismatch"),
+        "late-payer": late("eligibility-mismatch"),
+        "late-grant": late("eligibility-mismatch"),
+        "late-route": late("eligibility-mismatch"),
+        "late-generation": late("eligibility-mismatch"),
+        "late-epoch": late("eligibility-mismatch"),
+        "late-store": late("eligibility-mismatch"),
+      },
+      // Each verdict is asked at the very instant its reservation proof was read, the second under T3's lock.
+      instants: { clock: [1_001, 1_002], asked: [1_001, 1_002], frozen: true, own: true },
+      lockAfter: "free",
     });
   },
 );

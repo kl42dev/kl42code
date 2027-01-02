@@ -49,6 +49,8 @@ const Reason = Schema.Literals([
   "generation-changed",
   // A model attempt T3 does not prove reserved, for this worker or for the assignment it was staged with.
   "unreserved",
+  // Accounts no longer proves the reserved attempt eligible: a wait, unreadable evidence or other facts than T3's proof.
+  "ineligible",
   "no-worker",
   "wrong-seal",
   "reentrant",
@@ -142,6 +144,26 @@ export interface PausedTask {
 
 export const syntheticModelGrants = Symbol("synthetic model grants");
 
+export type ProvenReservation = Extract<ReservationProof, { readonly outcome: "proven" }>;
+/** Structurally Accounts' fixed-instance decision, read without importing the server. */
+export type DispatchEligibilityVerdict =
+  | {
+      readonly kind: "eligible";
+      readonly attemptId: string;
+      readonly destination: string;
+      readonly providerInstanceId: string;
+      readonly driver: string;
+      readonly model: string;
+      readonly routeId: string;
+      readonly mode: { readonly value: string };
+      readonly payer: { readonly kind: string; readonly ref: string };
+      readonly grant: { readonly ref: string; readonly expiresAt: number };
+      readonly generation: number;
+      readonly epoch: string;
+      readonly storeId: string;
+    }
+  | { readonly kind: "wait"; readonly reason: string };
+
 export interface DispatchGateOptions {
   readonly control: PlacementControl;
   readonly store: ConsumptionStore;
@@ -154,6 +176,11 @@ export interface DispatchGateOptions {
     | ((attemptId: string) => { attemptId: string; workerId: string } | undefined);
   /** Milliseconds as a safe integer, compared with `expiresAt`. */
   readonly now: () => number;
+  /**
+   * Accounts' synchronous decision on a proven model reservation, asked before staging and again under T3's lock at the
+   * instant that lock's proof was read. Only an eligible verdict naming every fact of that proof admits the attempt.
+   */
+  readonly eligibility?: (proof: ProvenReservation, at: number) => DispatchEligibilityVerdict;
 }
 
 const named = (value: unknown) => typeof value === "string" && value !== "" && value.isWellFormed();
@@ -204,18 +231,25 @@ const mismatch = (
 export type DispatchGate = ReturnType<typeof openDispatchGate>;
 
 export function openDispatchGate(options: DispatchGateOptions) {
-  const { control, store, owner, grant, now, worker } = options;
+  const { control, store, owner, grant, now, worker, eligibility } = options;
   const { workerId, epoch, storeId } = owner ?? {};
   if (![workerId, epoch, storeId].every(isText)) throw refuse("invalid-owner");
   if (epoch !== control.ownerEpoch) throw refuse("stale-epoch");
   if (worker !== syntheticModelGrants && typeof worker !== "function") throw refuse("no-worker");
+  if (eligibility !== undefined && typeof eligibility !== "function")
+    throw refuse("ineligible", "invalid-eligibility");
   let active = false;
   const check = (record: Consumption) => {
     const reason = mismatch(grant(record.attemptId), record, now());
     return reason === undefined ? undefined : refuse(reason);
   };
   // Every fact the staged record claims, against what T3's proof returned; before staging the seal is taken from it.
-  const proven = (operation: DispatchOperation, record: Consumption, proof: ReservationProof) => {
+  const proven = (
+    operation: DispatchOperation,
+    record: Consumption,
+    proof: ReservationProof,
+    at: number,
+  ) => {
     if (proof.outcome !== "proven") return refuse("unreserved", proof.reason);
     if (proof.attemptId !== record.attemptId || proof.receiptId !== record.receiptId)
       return refuse("wrong-attempt");
@@ -234,7 +268,42 @@ export function openDispatchGate(options: DispatchGateOptions) {
     if (evidence === undefined) return refuse("no-worker");
     if (!Predicate.isObject(evidence) || evidence.attemptId !== record.attemptId)
       return refuse("wrong-attempt");
-    return evidence.workerId === workerId ? undefined : refuse("wrong-owner");
+    if (evidence.workerId !== workerId) return refuse("wrong-owner");
+    return eligibility === undefined ? undefined : eligible(proof, at);
+  };
+  // Accounts read once, on a frozen copy of T3's proof; a throw is unavailable evidence, never a start.
+  const eligible = (proof: ProvenReservation, at: number) => {
+    let verdict: unknown;
+    try {
+      verdict = eligibility!(Object.freeze({ ...proof }), at);
+    } catch {
+      return refuse("ineligible", "evidence-unavailable");
+    }
+    if (!Predicate.isObject(verdict)) return refuse("ineligible", "invalid-evidence");
+    if (verdict.kind === "wait")
+      return refuse("ineligible", isText(verdict.reason) ? verdict.reason : "invalid-evidence");
+    if (verdict.kind !== "eligible") return refuse("ineligible", "invalid-evidence");
+    const { mode, payer, grant: granted } = verdict;
+    const bound =
+      verdict.attemptId === proof.attemptId &&
+      verdict.destination === proof.destination &&
+      verdict.providerInstanceId === proof.providerInstanceId &&
+      verdict.driver === proof.binding.driver &&
+      verdict.model === proof.binding.model &&
+      verdict.routeId === proof.routeId &&
+      Predicate.isObject(mode) &&
+      mode.value === proof.mode &&
+      Predicate.isObject(payer) &&
+      payer.kind === proof.payer.kind &&
+      payer.ref === proof.payer.ref &&
+      Predicate.isObject(granted) &&
+      granted.ref === proof.grantRef &&
+      Number.isSafeInteger(granted.expiresAt) &&
+      at < Number(granted.expiresAt) &&
+      verdict.generation === proof.generation &&
+      verdict.epoch === proof.epoch &&
+      verdict.storeId === proof.storeId;
+    return bound ? undefined : refuse("ineligible", "eligibility-mismatch");
   };
 
   const admitted = <A>(
@@ -258,10 +327,13 @@ export function openDispatchGate(options: DispatchGateOptions) {
       generation: control.generation,
     };
     const reserved = worker !== syntheticModelGrants && kind === "model";
+    // The instant each reservation proof was read at, under T3's lock for the late one, is the one Accounts decides at.
+    let checkedAt = Number.NaN;
+    const clock = () => (checkedAt = now());
     if (reserved) {
-      const early = control.reservation(attemptId, now);
+      const early = control.reservation(attemptId, clock);
       if (early.outcome === "proven") record = { ...record, seal: early.seal };
-      const refusal = proven(operation, record, early);
+      const refusal = proven(operation, record, early, checkedAt);
       if (refusal !== undefined) throw refusal;
     } else {
       const refusal = check(record);
@@ -278,7 +350,9 @@ export function openDispatchGate(options: DispatchGateOptions) {
     };
     try {
       if (reserved)
-        control.admitReserved(attemptId, now, (late) => commit(proven(operation, record, late)));
+        control.admitReserved(attemptId, clock, (late) =>
+          commit(proven(operation, record, late, checkedAt)),
+        );
       else control.admit(() => commit(check(record)));
     } catch (error) {
       if (!consumed) {

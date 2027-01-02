@@ -25,11 +25,13 @@ import {
   syntheticModelGrants,
   type ConsumptionStore,
   type DispatchAttempt,
+  type DispatchEligibilityVerdict,
   type DispatchGate,
   type DispatchGateOptions,
   type DispatchGrant,
   type FactoryToolApi,
   type PausedTask,
+  type ProvenReservation,
 } from "./FactoryDispatch.ts";
 import { fileIdentity, reservationReader, sealOf } from "./FactoryControlProof.ts";
 import type { PhaseEntry } from "./FactoryPhaseIdentity.ts";
@@ -134,6 +136,8 @@ function openGate(
     now?: () => number;
     worker?: DispatchGateOptions["worker"];
     grant?: DispatchGateOptions["grant"];
+    /** Deliberately untyped, so a test can pass what no typed caller could. */
+    eligibility?: unknown;
     wrap?: (store: ConsumptionStore) => ConsumptionStore;
   } = {},
 ) {
@@ -161,6 +165,9 @@ function openGate(
     grant: options.grant ?? ((attemptId) => grants.get(attemptId)),
     now: options.now ?? (() => 0),
     worker: options.worker ?? syntheticModelGrants,
+    ...(options.eligibility === undefined
+      ? {}
+      : { eligibility: options.eligibility as NonNullable<DispatchGateOptions["eligibility"]> }),
   });
   return {
     gate,
@@ -1312,6 +1319,142 @@ function enterTool(gate: DispatchGate, identify: () => DispatchAttempt, start: (
   const transport = () => (start(), Promise.resolve({ output: [] }));
   const tool = gatedTool({ tool: PROBE, gate, identify, transport });
   return tool.execute({}, {} as Parameters<ToolRegistration["execute"]>[1], {} as never);
+}
+
+/** Accounts' eligible verdict naming exactly the facts of T3's proof, the way the fixed-instance decision does. */
+const eligibleOf = (proof: ProvenReservation): DispatchEligibilityVerdict => ({
+  kind: "eligible",
+  attemptId: proof.attemptId,
+  destination: proof.destination,
+  providerInstanceId: proof.providerInstanceId,
+  driver: proof.binding.driver,
+  model: proof.binding.model,
+  routeId: proof.routeId,
+  mode: { value: proof.mode },
+  payer: { kind: proof.payer.kind, ref: proof.payer.ref },
+  grant: { ref: proof.grantRef, expiresAt: 10_000 },
+  generation: proof.generation,
+  epoch: proof.epoch,
+  storeId: proof.storeId,
+});
+type Verdict = (proof: ProvenReservation, at: number) => unknown;
+const eligible: Verdict = eligibleOf;
+const wait =
+  (reason: string): Verdict =>
+  () => ({ kind: "wait", attemptId: null, reason, recheckAt: null });
+const changed =
+  (change: object): Verdict =>
+  (proof) => ({ ...eligibleOf(proof), ...change });
+
+/** Accounts' answer at the early check, then under T3's lock; a missing second answer is never asked. */
+const ELIGIBILITY: Record<string, readonly Verdict[]> = {
+  eligible: [eligible, eligible],
+  "early-revoked": [wait("grant-revoked")],
+  "early-quota": [wait("quota-exhausted")],
+  "early-throws": [
+    () => {
+      throw new Error("accounts unreadable");
+    },
+  ],
+  "late-revoked": [eligible, wait("grant-revoked")],
+  "late-sign-in": [eligible, wait("sign-in-required")],
+  "late-quota": [eligible, wait("quota-exhausted")],
+  // The grant ends exactly at the locked instant.
+  "late-expired": [
+    eligible,
+    (proof, at) => ({ ...eligibleOf(proof), grant: { ref: proof.grantRef, expiresAt: at } }),
+  ],
+  "late-malformed": [eligible, () => null],
+  "late-unknown-kind": [eligible, (proof) => ({ ...eligibleOf(proof), kind: "granted" })],
+  "late-attempt": [eligible, changed({ attemptId: "attempt-other" })],
+  "late-payer": [
+    eligible,
+    (proof) => ({ ...eligibleOf(proof), payer: { ...proof.payer, ref: "other" } }),
+  ],
+  "late-grant": [eligible, changed({ grant: { ref: "grant-other", expiresAt: 10_000 } })],
+  "late-route": [eligible, changed({ routeId: "route-other" })],
+  "late-generation": [
+    eligible,
+    (proof) => ({ ...eligibleOf(proof), generation: proof.generation + 1 }),
+  ],
+  "late-epoch": [eligible, changed({ epoch: "epoch-other" })],
+  "late-store": [eligible, changed({ storeId: "store-other" })],
+};
+
+/**
+ * One reserved model attempt per case on T3's real intake and ledger, dispatched with Accounts' verdicts: before
+ * staging, then under T3's lock at the instant its proof was read. Also a gate opened with an eligibility that is no
+ * function.
+ */
+export function eligibilityAtDispatch(files: Files) {
+  const names = Object.keys(ELIGIBILITY);
+  const reserved = ledger(
+    files.intake,
+    names.map((name) => ({
+      op: "setup",
+      name,
+      nativeKey: {
+        storeId: `store-${name}`,
+        storageId: "storage-1",
+        entry: GEN[0],
+        conversationId: GEN[1],
+        taskId: GEN[2],
+        attempt: GEN[3],
+      },
+    })),
+  );
+  const invalid = outcome(() => openGate(files, { instanceId: names[0], eligibility: "yes" }));
+  const results: Record<string, unknown[]> = {};
+  const instants: Record<string, unknown> = {};
+  for (const [index, name] of names.entries()) {
+    const t3 = reserved[index]!;
+    const storeId = `store-${name}`;
+    let time = 1_000;
+    const clock: number[] = [];
+    const asked: Array<{ at: number; lock: string; frozen: boolean; attemptId: string }> = [];
+    const answers = ELIGIBILITY[name]!;
+    using opened = openGate(files, {
+      instanceId: name,
+      storeId,
+      storageId: "storage-1",
+      now: () => (clock.push(++time), time),
+      worker: (attemptId) => ({ attemptId, workerId: "worker-1" }),
+      grant: () => undefined,
+      eligibility: (proof: ProvenReservation, at: number) => {
+        asked.push({
+          at,
+          lock: controlLock(files.intake),
+          frozen: Object.isFrozen(proof),
+          attemptId: proof.attemptId,
+        });
+        const answer = answers[asked.length - 1];
+        if (answer === undefined) throw new Error("Asked Accounts once too often");
+        return answer(proof, at);
+      },
+    });
+    let handoffs = 0;
+    const sent: DispatchAttempt = {
+      attemptId: t3.attemptId,
+      receiptId: t3.receiptId,
+      kind: "model",
+      target: targetOf(storeId, "storage-1", GEN),
+    };
+    const settled = outcome(() => opened.gate.dispatch("stream", sent, () => handoffs++));
+    results[name] = [
+      settled,
+      asked.map(({ lock }) => lock),
+      opened.consumed.staged.length,
+      opened.consumed.ids().length,
+      handoffs,
+    ];
+    instants[name] = {
+      clock,
+      asked: asked.map(({ at }) => at),
+      frozen: asked.every(({ frozen }) => frozen),
+      own: asked.every(({ attemptId }) => attemptId === t3.attemptId),
+    };
+  }
+  return { invalid, results, instants: instants.eligible, lockAfter: controlLock(files.intake) };
 }
 
 /** An actual F1 Stop from a second process at each cut around one start of the offline provider. */
