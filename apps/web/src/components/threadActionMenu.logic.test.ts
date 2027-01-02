@@ -1,3 +1,4 @@
+import { EnvironmentId, ThreadId } from "@t3tools/contracts";
 import { describe, expect, it } from "vite-plus/test";
 
 import { buildThreadActionMenuItems, type ThreadActionMenuState } from "./threadActionMenu.logic";
@@ -93,5 +94,31 @@ describe("buildThreadActionMenuItems", () => {
   it("disables only rename where no inline title editor exists", () => {
     const items = buildThreadActionMenuItems({ ...baseState, canRename: false });
     expect(items.filter((item) => item.disabled).map((item) => item.id)).toEqual(["rename"]);
+  });
+
+  it("offers each thread the captain moves that fit it", () => {
+    const captainIds = (state: Partial<ThreadActionMenuState>) =>
+      buildThreadActionMenuItems({ ...baseState, ...state })
+        .filter(({ icon }) => icon === "ship-wheel")
+        .map(({ id, disabled, children }) => [
+          id,
+          disabled === true,
+          ...(children ?? []).map((child) => child.id),
+        ]);
+    const captain = (id: string) => ({
+      environmentId: EnvironmentId.make("here"),
+      id: ThreadId.make(id),
+      title: id,
+    });
+    expect(captainIds({})).toEqual([]);
+    expect(captainIds({ captain: false, captains: [captain("one")] })).toEqual([
+      ["captain:one", false],
+      ["make-captain", false],
+    ]);
+    expect(captainIds({ captains: [captain("one"), captain("two")] })).toEqual([
+      ["captains", false, "captain:one", "captain:two"],
+    ]);
+    expect(captainIds({ captain: true, isRunning: true })).toEqual([["end-captain", true]]);
+    expect(captainIds({ canLeaveCaptain: true })).toEqual([["leave-captain", false]]);
   });
 });

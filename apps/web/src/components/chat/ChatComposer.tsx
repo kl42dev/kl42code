@@ -460,6 +460,10 @@ export interface ChatComposerProps {
   sideChatDisabledReason?: string | null;
   /** Arms a fresh session for the next message; absent where `/clear` is unavailable. */
   onFreshSession?: (() => void) | undefined;
+  /** Makes this thread or draft a captain; absent where `/captain` is unavailable. */
+  onBecomeCaptain?: (() => unknown) | undefined;
+  /** A captain takes every message into its running turn, whatever the follow-up setting says. */
+  isCaptain?: boolean;
   environmentUnavailable: {
     readonly label: string;
     readonly connection: EnvironmentConnectionPresentation;
@@ -1268,6 +1272,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
     sideChatAvailable: props.sideChatAvailable === true,
     sideChatDisabledReason: props.sideChatDisabledReason ?? null,
     freshSessionAvailable: props.onFreshSession !== undefined,
+    captainAvailable: props.onBecomeCaptain !== undefined,
     compactSlashCommandAvailable,
     selectedProvider,
     selectedProviderSkills,
@@ -1305,6 +1310,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
     .filter((requestId) => !heldRequestIds.has(requestId));
   const hasVisiblePendingApproval = visiblePendingApprovalIds.length > 0;
   const deliveryModeOverride = useComposerDeliveryMode(composerDraftTarget);
+  const followUpBehavior = props.isCaptain ? "steer" : settings.followUpBehavior;
   const composerSuggestionsVisible = composerMenuOpen;
   const composerSuggestionListVisible = composerSuggestionsVisible && composerMenuItems.length > 0;
   const activePendingUserInput = pendingUserInputs[0] ?? null;
@@ -2030,6 +2036,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
     usageLimits: props.onUsageLimitsCommand !== undefined,
     codexFeedback: selectedProvider === "codex" && multipleModelSelections === null,
     freshSession: props.onFreshSession !== undefined,
+    captain: props.onBecomeCaptain !== undefined,
   });
   // After /clear the next message starts a fresh session that cannot see what the suggestion refers to.
   const freshSessionArmed = useFreshSessionArmed(scopedThreadKey(routeThreadRef));
@@ -2048,7 +2055,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
     {
       ...deliveryRun,
       running: running && !isEditingQueuedMessage,
-      activeTurnDefault: settings.followUpBehavior,
+      activeTurnDefault: followUpBehavior,
       threadOverride: deliveryModeOverride,
       canSteer,
       canInterrupt,
@@ -2076,7 +2083,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
     if (!canChooseDelivery || !deliveryState.availableOptions.includes(mode)) return;
     setComposerDeliveryMode(
       composerDraftTarget,
-      resolveComposerDeliveryOverride(mode, settings.followUpBehavior),
+      resolveComposerDeliveryOverride(mode, followUpBehavior),
     );
   };
   const handleSelectDeliveryModeStable = useStableCallback(handleSelectDeliveryMode);
@@ -2186,13 +2193,14 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
         }
         return;
       }
-      if (item.command === "clear") {
+      if (item.command === "clear" || item.command === "captain") {
         const applied = applyPromptReplacement(trigger.rangeStart, trigger.rangeEnd, "", {
           expectedText: snapshot.value.slice(trigger.rangeStart, trigger.rangeEnd),
         });
         if (applied) {
           setComposerHighlightedItemId(null);
-          props.onFreshSession?.();
+          if (item.command === "captain") void props.onBecomeCaptain?.();
+          else props.onFreshSession?.();
         }
         return;
       }

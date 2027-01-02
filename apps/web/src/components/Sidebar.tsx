@@ -166,6 +166,15 @@ import {
   useAcknowledgeThreadWoke,
   useThreadActions,
 } from "../hooks/useThreadActions";
+import { captainMenuState } from "@t3tools/client-runtime/state/captain";
+import { captainOfMenu } from "../captainText";
+import {
+  readCaptainsFor,
+  readReturningCaptainId,
+  threadRefsOf,
+  useMoveToCaptain,
+} from "../hooks/useMoveToCaptain";
+import { useSetThreadCaptain } from "../hooks/useSetThreadCaptain";
 import { useHandleNewThread, useStartThread } from "../hooks/useHandleNewThread";
 import { useOrderWhileOpen } from "../hooks/useOrderWhileOpen";
 import { useProjectPin } from "../hooks/useProjectGroupUpdate";
@@ -183,6 +192,7 @@ import {
   usePrimaryEnvironmentId,
 } from "../state/environments";
 import {
+  readEnvironmentCaptainsEnabled,
   readThreadShell,
   useAllEnvironmentProjectSnapshotsReady,
   useDelegatedUnderParent,
@@ -215,6 +225,7 @@ import { EnvironmentMachineIcon } from "./EnvironmentMachineIcon";
 import { ProjectEnvironmentBadge } from "./ProjectEnvironmentBadge";
 import { ProjectRowActions } from "./ProjectComboboxRow";
 import {
+  buildCaptainMoveItems,
   buildDraftActionMenuItems,
   buildThreadActionMenuItems,
   threadActionRequiresOperate,
@@ -259,6 +270,8 @@ import {
 import {
   createSidebarCollisionDetection,
   createSidebarSortingStrategy,
+  isOverMoveTarget,
+  restingBox,
   restrictBelowSidebarLabel,
 } from "./Sidebar.drag";
 import { SidebarPointerSensor } from "./Sidebar.pointer";
@@ -1412,6 +1425,8 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
   const startThread = useStartThread();
   const primaryEnvironmentId = usePrimaryEnvironmentId();
   const clearSelection = useThreadSelectionStore((s) => s.clearSelection);
+  const setThreadCaptain = useSetThreadCaptain();
+  const moveToCaptain = useMoveToCaptain();
   const setSelectionAnchor = useThreadSelectionStore((s) => s.setAnchor);
   const toggleThreadSelection = useThreadSelectionStore((s) => s.toggleThread);
   const rangeSelectTo = useThreadSelectionStore((s) => s.rangeSelectTo);
@@ -1478,7 +1493,10 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
     readonly activationY: number | null;
     readonly targetSection: SidebarSection | null;
     readonly contextDrag: boolean;
+    /** Over a captain that would take the dragged threads, so nothing sorts. */
+    readonly overCaptain: boolean;
   } | null>(null);
+  const moveTargetRowRef = useRef<HTMLElement | null>(null);
   const dragSensorRef = useRef<SidebarPointerSensor | null>(null);
   const contextDragKeyRef = useRef<string | null>(null);
   const dragScrollRef = useRef<{ readonly viewport: Element; readonly top: number } | null>(null);
@@ -2518,12 +2536,15 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
     dragState?.contextDrag === true ||
     dragState?.activeSection === "working" ||
     (dragState != null && groupedThreadKeys.has(dragState.activeKey));
-  const dragTargetSection = isContextDrag ? null : (dragState?.targetSection ?? null);
+  // Over a captain that takes the thread, the lifted row goes home so it does not cover it.
+  const rowsAtRest = isContextDrag || dragState?.overCaptain === true;
+  const dragTargetSection = rowsAtRest ? null : (dragState?.targetSection ?? null);
   const finishThreadDrag = (started: boolean) => {
     dragSensorRef.current = null;
     contextDragKeyRef.current = null;
     dragScrollRef.current = null;
     endThreadContextDrag();
+    showMoveTarget(null);
     if (started) {
       listMotionRef.current?.release();
       setDragState(null);
@@ -2558,26 +2579,104 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
     const scroll = dragScrollRef.current;
     if (scroll && scroll.viewport.scrollTop !== scroll.top) scroll.viewport.scrollTop = scroll.top;
   };
+  // Names the grabbed row, or the first of `moving` when that row itself stays.
+  const contextDragTitle = (moving?: ReadonlyArray<EnvironmentThreadShell>) => {
+    const dragKey = contextDragKeyRef.current ?? "";
+    const threadRef = parseScopedThreadKey(dragKey);
+    const grabbed =
+      moving === undefined || moving.some((thread) => threadShellKey(thread) === dragKey)
+        ? threadRef && readThreadShell(threadRef)
+        : moving[0];
+    return grabbed?.title.trim() || gt("Thread");
+  };
+  const showMoveTarget = (row: HTMLElement | null) => {
+    if (moveTargetRowRef.current === row) return;
+    moveTargetRowRef.current?.removeAttribute("data-thread-move-over");
+    row?.setAttribute("data-thread-move-over", "");
+    moveTargetRowRef.current = row;
+  };
+  // The captain the drag is over, for threads it can take over.
+  const resolveCaptainMove = (point: { x: number; y: number }) => {
+    const list = threadListRef.current;
+    const dragKey = contextDragKeyRef.current;
+    const viewport = list?.closest('[data-slot="scroll-area-viewport"]')?.getBoundingClientRect();
+    if (
+      !list ||
+      dragKey === null ||
+      pointerOutsideThreadList(point) ||
+      // A captain can be scrolled out of sight under the sidebar's own header or footer.
+      (viewport && (point.y < viewport.top || point.y > viewport.bottom))
+    ) {
+      return null;
+    }
+    const dragged = contextDragThreads().flatMap((ref) => readThreadShell(ref) ?? []);
+    const threads = dragged.filter((thread) => !thread.captain);
+    // Rows that never sort here leave the whole captain to drop on.
+    const sorts =
+      projectFolders === null &&
+      !groupedThreadKeys.has(dragKey) &&
+      sectionByThreadKeyRef.current.get(dragKey) !== "working";
+    const restingRow = (key: string) => {
+      const row = list.querySelector<HTMLElement>(`[data-sidebar-row="${CSS.escape(key)}"]`);
+      const item = row?.closest("li");
+      return row && item ? { row, box: restingBox(item) } : null;
+    };
+    for (const captain of readCaptainsFor(dragged)) {
+      const key = scopedThreadKey(scopeThreadRef(captain.environmentId, captain.id));
+      const section = sectionByThreadKeyRef.current.get(key);
+      if (key === dragKey || section === "settled" || section === "snoozed") continue;
+      const target = restingRow(key);
+      if (target === null) continue;
+      const from = sorts ? (restingRow(dragKey)?.box.top ?? null) : null;
+      // The part in sight, so its far end can still be reached where the list scrolls.
+      const top = Math.max(target.box.top, viewport?.top ?? -Infinity);
+      const bottom = Math.min(target.box.top + target.box.height, viewport?.bottom ?? Infinity);
+      if (isOverMoveTarget(point.y, { top, height: bottom - top }, from)) {
+        return threads.length > 0 && canOperateThreads(threads)
+          ? { captain, threads, row: target.row }
+          : null;
+      }
+    }
+    return null;
+  };
   const moveThreadContextDrag = (point: { x: number; y: number }) => {
     // Search results cannot reorder, so their context preview starts inside the list.
     const contextDrag = searchResultsListRef.current !== null || pointerOutsideThreadList(point);
+    const captainMove = contextDrag ? null : resolveCaptainMove(point);
+    const overCaptain = captainMove !== null;
     setDragState((current) =>
-      current === null || current.contextDrag === contextDrag
+      current === null ||
+      (current.contextDrag === contextDrag && current.overCaptain === overCaptain)
         ? current
-        : { ...current, contextDrag },
+        : { ...current, contextDrag, overCaptain },
     );
+    showMoveTarget(captainMove?.row ?? null);
+    if (captainMove !== null) {
+      moveThreadContextDragGhost(point, {
+        title: contextDragTitle(captainMove.threads),
+        count: captainMove.threads.length,
+        action: gt("Move to {captain}", { captain: captainMove.captain.title }),
+      });
+      return true;
+    }
     if (!contextDrag) {
       endThreadContextDrag();
       return false;
     }
     restoreDragScroll();
-    const threads = contextDragThreads();
-    const threadRef = parseScopedThreadKey(contextDragKeyRef.current ?? "");
-    const title = (threadRef && readThreadShell(threadRef)?.title.trim()) || gt("Thread");
-    moveThreadContextDragGhost(point, { title, count: threads.length });
+    moveThreadContextDragGhost(point, {
+      title: contextDragTitle(),
+      count: contextDragThreads().length,
+    });
     return true;
   };
   const dropThreadContextDrag = (point: { x: number; y: number }) => {
+    const captainMove = resolveCaptainMove(point);
+    if (captainMove) {
+      clearSelection();
+      moveToCaptain(threadRefsOf(captainMove.threads), { to: captainMove.captain.id });
+      return true;
+    }
     if (!pointerOutsideThreadList(point)) return false;
     restoreDragScroll();
     dropThreadContext(point, contextDragThreads());
@@ -2721,6 +2820,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
       activeSection,
       targetSection: activeSection,
       contextDrag: false,
+      overCaptain: false,
       occurredAt: new Date().toISOString(),
       activationY:
         event.activatorEvent instanceof PointerEvent ? event.activatorEvent.clientY : null,
@@ -2846,7 +2946,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
         });
   const sidebarSortingStrategy = createSidebarSortingStrategy({
     items: sidebarListItems,
-    enabled: !isContextDrag,
+    enabled: !rowsAtRest,
     boundaryLabelHeight: SIDEBAR_DRAG_LABEL_HEIGHT,
     settledOrder: draggedSettledOrder,
     ...(draggedActiveOrder === undefined ? {} : { activeOrder: draggedActiveOrder }),
@@ -3180,6 +3280,9 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
                   },
                 ]
               : []),
+            ...(canOperateThreads(selectedThreads)
+              ? buildCaptainMoveItems(readCaptainsFor(selectedThreads), messages)
+              : []),
             { id: "mark-unread", label: gt("Mark unread ({count})", { count }) },
             {
               id: "delete",
@@ -3208,6 +3311,12 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
               : selectedThreads;
       if (clicked.value === "settle" && actionTargets.length === 0) return;
       if (clicked.value !== "mark-unread" && !checkThreadOperations(actionTargets)) return;
+      const captain = captainOfMenu(clicked.value, readCaptainsFor(selectedThreads));
+      if (captain) {
+        clearSelection();
+        moveToCaptain(threadRefsOf(selectedThreads), { to: captain.id });
+        return;
+      }
       if (clicked.value?.startsWith("snooze:")) {
         const preset =
           clicked.value === "snooze:custom"
@@ -3433,6 +3542,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
         const isSettled = settledThreadKeysRef.current.has(threadKey);
         const isSnoozed = snoozedThreadKeysRef.current.has(threadKey);
         const isPinned = thread.pinnedAt != null;
+        const captainThreadId = readReturningCaptainId(thread);
         const snoozePresets = resolveSnoozePresets(
           new Date(),
           timestampFormat,
@@ -3506,6 +3616,12 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
                 ),
                 canTurnIntoProject: canTurnThreadIntoProject(threadRef),
                 canRename: !fromSearch,
+                captain: captainMenuState(
+                  thread,
+                  readEnvironmentCaptainsEnabled(thread.environmentId),
+                ),
+                captains: readCaptainsFor([thread]),
+                canLeaveCaptain: captainThreadId !== null,
                 supports: {
                   settlement: configLoaded,
                   autoSettleOptOut: supportsAutoSettleOptOut,
@@ -3560,7 +3676,19 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
           if (preset) attemptSnooze(threadRef, preset);
           return;
         }
+        const captain = captainOfMenu(clicked.value, readCaptainsFor([thread]));
+        if (captain) {
+          moveToCaptain([threadRef], { to: captain.id });
+          return;
+        }
         switch (clicked.value) {
+          case "make-captain":
+          case "end-captain":
+            void setThreadCaptain(threadRef, clicked.value === "make-captain");
+            return;
+          case "leave-captain":
+            if (captainThreadId !== null) moveToCaptain([threadRef], { from: captainThreadId });
+            return;
           case "filter-by-project":
             if (threadProjectGroup) {
               setProjectScopeKeys(
@@ -4422,7 +4550,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
                           <SortableThreadRow
                             key={threadKey}
                             sortableId={threadKey}
-                            contextDrag={isContextDrag || grouped}
+                            contextDrag={rowsAtRest || grouped}
                             sortableDisabled={
                               isChatMode ||
                               renamingThreadKey === threadKey ||

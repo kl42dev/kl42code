@@ -33,6 +33,7 @@ export function LabsSettingsPanel() {
         <LinkedEnvironmentsRow />
         <PromptSuggestionsRow />
         <ActivePromptsRow />
+        <CaptainsRow />
         <SimlockHostsRow />
         <FastWorktreeCheckoutRow />
       </SettingsSection>
@@ -278,6 +279,42 @@ function ActivePromptsRow() {
           checked={settings.activePromptsEnabled}
           onCheckedChange={(checked) => updateSettings({ activePromptsEnabled: Boolean(checked) })}
           aria-label={gt("Active prompts")}
+        />
+      }
+    />
+  );
+}
+
+function CaptainsRow() {
+  const searchableSetting = useSearchableSetting();
+  const settings = useScopedSettings();
+  const updateSettings = useUpdateScopedSettings();
+  const gt = useGT();
+  return (
+    <SettingsRow
+      serverScoped
+      {...searchableSetting("captains")}
+      settingKeys={["captainsEnabled"]}
+      description={
+        <T>
+          Let one thread run your other threads for you. Inspired by{" "}
+          <a
+            href="https://docs.capy.ai/captains"
+            target="_blank"
+            rel="noreferrer"
+            className="underline underline-offset-2"
+          >
+            Captains in Capy
+          </a>
+          .
+        </T>
+      }
+      control={
+        <ScopedSwitch
+          settingKeys={["captainsEnabled"]}
+          checked={settings.captainsEnabled}
+          onCheckedChange={(checked) => updateSettings({ captainsEnabled: Boolean(checked) })}
+          aria-label={gt("Captains")}
         />
       }
     />

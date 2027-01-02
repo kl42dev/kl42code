@@ -139,6 +139,7 @@ import { Tooltip, TooltipPopup, TooltipTrigger } from "../ui/tooltip";
 import { toastManager } from "../ui/toast";
 import { Spinner } from "../ui/spinner";
 import { cn } from "~/lib/utils";
+import type { CaptainThreadEntry } from "./captainThreads.logic";
 import {
   THREAD_DETAILS_PANEL_CHEVRON_CLASS,
   THREAD_DETAILS_PANEL_ICON_CLASS,
@@ -196,17 +197,24 @@ type RemoteSubagent = OrchestrationV2Subagent & {
 
 /** A task delegated to a linked environment has no thread here, so it gets its own row kind. */
 type LineageRow =
+  | CaptainThreadEntry
   | ThreadRelationshipWalkRow
   | { readonly remote: RemoteSubagent }
   | { readonly link: ThreadRosterLink };
 
 const lineageRowStatus = (row: LineageRow) =>
-  "remote" in row ? row.remote.status : "link" in row ? row.link.status : row.edge.status;
+  "remote" in row
+    ? row.remote.status
+    : "link" in row
+      ? row.link.status
+      : "edge" in row
+        ? row.edge.status
+        : row.status;
 
 const isFinishedAgentStatus = (status: string | null | undefined) =>
   ["completed", "failed", "error", "cancelled", "interrupted", "idle"].includes(status ?? "");
 
-function ThreadLineageGroup<Row extends LineageRow>(props: {
+export function ThreadLineageGroup<Row extends LineageRow>(props: {
   readonly label: string | null;
   readonly icon?: LucideIcon;
   readonly rows: ReadonlyArray<Row>;
@@ -1065,6 +1073,8 @@ export function ThreadRelationshipsPanel(props: {
   readonly threadId: ThreadId;
   readonly showLineage: boolean;
   readonly showSideChats: boolean;
+  /** Its threads have their own section, so they stay out of this one. */
+  readonly isCaptain?: boolean;
   /** Same-observation generations proved by the subagent projection; absent until WP1b/WP2b. */
   readonly provenGenerations?: ReadonlyMap<NodeId, ThreadTaskGeneration>;
 }) {
@@ -1239,10 +1249,11 @@ export function ThreadRelationshipsPanel(props: {
     if (!isParent && graph.nodes.get(threadId)?.thread?.lineage.sideChat === true)
       return "sideChats";
     if (edge.kind !== "subagent" || isParent) return "related";
+    if (props.isCaptain) return "listedByCaptain";
     return isFinishedAgentStatus(edge.status) ? "previous" : "active";
   });
   const { remoteActive = [], remotePrevious = [] } = groupBy(
-    (roster?.subagents ?? [])
+    (props.isCaptain ? [] : (roster?.subagents ?? []))
       .filter((agent): agent is RemoteSubagent => agent.remoteChild !== undefined)
       // Only a thread known to be hidden: an unloaded one follows this visible thread.
       .filter(({ remoteChild }) => !hiddenKeys.has(threadKey(remoteChild)))
@@ -1606,9 +1617,9 @@ export function ThreadRelationshipsPanel(props: {
                       onEdit={(change, failureTitle) => void editRoster.edit(change, failureTitle)}
                       {...rosterRowContext}
                     />
-                  ) : (
+                  ) : "edge" in row ? (
                     renderRelationshipRow(row)
-                  ),
+                  ) : null,
                 )
               }
             </ThreadLineageGroup>

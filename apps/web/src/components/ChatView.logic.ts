@@ -1705,7 +1705,8 @@ export function deriveAvailableRevertTurnCounts(projection: ThreadStructure | nu
     }
   }
   for (const run of projection.runs) {
-    if (run.activeAttemptId === null) continue;
+    // A provider that rewinds its own thread leaves checkpoints without a snapshot as they are.
+    if (run.status === "rolled_back" || run.activeAttemptId === null) continue;
     const attempt = attemptsById.get(run.activeAttemptId);
     const providerTurn =
       latestTurnByAttempt.get(run.activeAttemptId) ??

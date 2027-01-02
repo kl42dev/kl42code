@@ -1553,6 +1553,16 @@ describe("deriveAvailableRevertTurnCounts", () => {
     expect(deriveAvailableRevertTurnCounts(projection({ providerSessionId: null })).size).toBe(0);
     expect(deriveAvailableRevertTurnCounts(null).size).toBe(0);
   });
+
+  it("leaves out runs a provider rewound itself, whose missing checkpoints never turn stale", () => {
+    const state = projection({ providerSessionId: ProviderSessionId.make("session") });
+    const available = deriveAvailableRevertTurnCounts({
+      ...state,
+      runs: state.runs.map((run) => (run.ordinal === 3 ? { ...run, status: "rolled_back" } : run)),
+      checkpoints: state.checkpoints.map((checkpoint) => ({ ...checkpoint, status: "missing" })),
+    });
+    expect([...available].toSorted()).toEqual([0, 1]);
+  });
 });
 
 describe("deriveThreadPendingBackgroundTasks", () => {

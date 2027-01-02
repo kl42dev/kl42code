@@ -1103,7 +1103,8 @@ export function deriveTimelineEntriesFromVisibleTurnItemsWithState(
   };
 }
 
-// Run ordinals keep increasing after a rewind; only visible local runs define predecessors.
+// Run ordinals keep increasing after a rewind. A predecessor is a local run that is still in the
+// thread, also one that a captain's chat leaves out.
 export function deriveRevertTurnCountByUserMessageId(input: {
   readonly timelineEntries: ReadonlyArray<TimelineEntry>;
   readonly checkpoints: ReadonlyArray<ThreadCheckpointSummary>;
@@ -1115,6 +1116,18 @@ export function deriveRevertTurnCountByUserMessageId(input: {
   for (const checkpoint of input.checkpoints) {
     if (isRewindableCheckpoint(checkpoint)) {
       turnCountByRunId.set(checkpoint.runId, checkpoint.checkpointTurnCount);
+    }
+  }
+  // A captain's chat leaves out the turns its threads started, and an edit must not undo them.
+  const turnCountBefore = new Map<RunId, number>();
+  let before = 0;
+  for (const { runId } of input.checkpoints.toSorted(
+    (a, b) => a.checkpointTurnCount - b.checkpointTurnCount,
+  )) {
+    turnCountBefore.set(runId, before);
+    const count = turnCountByRunId.get(runId);
+    if (count !== undefined && input.availableRevertTurnCounts?.has(count) !== false) {
+      before = count;
     }
   }
   const targetByRunId = new Map<RunId, number | undefined>();
@@ -1148,7 +1161,11 @@ export function deriveRevertTurnCountByUserMessageId(input: {
     const { message } = entry;
     if (message.role !== "user" || message.runId === input.unsettledRunId) continue;
     if (message.inputIntent !== "turn_start" && message.inputIntent !== "queued_turn") continue;
-    const target = targetByRunId.get(runId);
+    const shownTarget = targetByRunId.get(runId);
+    const target =
+      shownTarget === undefined
+        ? undefined
+        : Math.max(shownTarget, turnCountBefore.get(runId) ?? 0);
     if (
       target !== undefined &&
       (input.availableRevertTurnCounts === undefined || input.availableRevertTurnCounts.has(target))

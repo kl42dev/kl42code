@@ -4,6 +4,7 @@ import type { SortingStrategy } from "@dnd-kit/sortable";
 import {
   createSidebarCollisionDetection,
   createSidebarSortingStrategy,
+  isOverMoveTarget,
   restrictBelowSidebarLabel,
 } from "./Sidebar.drag";
 import {
@@ -725,4 +726,18 @@ describe("lifted card clearance", () => {
     expect(511 + apply(511, 36, -500, 96).y).toBe(128);
     expect(511 + apply(511, 36, -500, 136, 114).y).toBe(250);
   });
+});
+
+it("drops into a captain's row up to the end that keeps its place in the order", () => {
+  const row = { top: 100, height: 100 };
+  // A row that never sorts can drop anywhere on it.
+  expect([99, 100, 200, 201].map((y) => isOverMoveTarget(y, row, null))).toEqual([
+    false,
+    true,
+    true,
+    false,
+  ]);
+  // From above, passing the lower end sorts below it; from below, the upper end sorts above it.
+  expect([100, 169, 171].map((y) => isOverMoveTarget(y, row, 20))).toEqual([true, true, false]);
+  expect([129, 131, 200].map((y) => isOverMoveTarget(y, row, 400))).toEqual([false, true, true]);
 });

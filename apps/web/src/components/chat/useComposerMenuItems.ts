@@ -79,6 +79,7 @@ export function useComposerMenuItems({
   sideChatAvailable,
   sideChatDisabledReason,
   freshSessionAvailable,
+  captainAvailable,
   compactSlashCommandAvailable,
   selectedProvider,
   selectedProviderSkills,
@@ -102,6 +103,7 @@ export function useComposerMenuItems({
   readonly sideChatAvailable: boolean;
   readonly sideChatDisabledReason: string | null;
   readonly freshSessionAvailable: boolean;
+  readonly captainAvailable: boolean;
   readonly compactSlashCommandAvailable: boolean;
   readonly selectedProvider: ProviderDriverKind;
   readonly selectedProviderSkills: ServerProvider["skills"];
@@ -322,6 +324,17 @@ export function useComposerMenuItems({
                 command: "clear",
                 label: "/clear",
                 description: gt("Start a fresh session; earlier messages stay visible"),
+              },
+            ] as const)
+          : []),
+        ...(captainAvailable
+          ? ([
+              {
+                id: "slash:captain",
+                type: "slash-command",
+                command: "captain",
+                label: "/captain",
+                description: gt("Make this thread a captain that runs other threads"),
               },
             ] as const)
           : []),

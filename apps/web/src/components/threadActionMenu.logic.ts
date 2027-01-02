@@ -1,7 +1,9 @@
+import type { ListedCaptain } from "@t3tools/client-runtime/state/captain";
 import type { ContextMenuItem } from "@t3tools/contracts";
 import type { SnoozePreset } from "@t3tools/client-runtime/state/thread-settled";
 import { msg } from "gt-react";
 
+import { captainMoveMenu } from "../captainText";
 import { m, type MessageResolver } from "../i18n/messages";
 
 export type ThreadActionMenuId =
@@ -20,6 +22,9 @@ export type ThreadActionMenuId =
   | "snooze"
   | `snooze:${string}`
   | "unsnooze"
+  | "make-captain"
+  | "end-captain"
+  | CaptainMoveMenuId
   | "rename"
   | "regenerate-title"
   | "mark-unread"
@@ -31,6 +36,9 @@ export type ThreadActionMenuId =
   | "copy-thread-id"
   | "archive"
   | "delete";
+
+/** `captain:<id>` moves the thread there. `captains` is the submenu itself. */
+export type CaptainMoveMenuId = "captains" | `captain:${string}` | "leave-captain";
 
 export type DraftActionMenuId =
   | "copy"
@@ -125,6 +133,12 @@ export interface ThreadActionMenuState {
   readonly canShareWithGuest?: boolean;
   /** A No project thread with its own folder, on a server that can promote it. */
   readonly canTurnIntoProject?: boolean;
+  /** Whether the thread is a captain. Omitted where it can neither become nor stop being one. */
+  readonly captain?: boolean | undefined;
+  /** The captains this thread can move to. */
+  readonly captains?: ReadonlyArray<ListedCaptain>;
+  /** A captain runs this thread and can give it back. */
+  readonly canLeaveCaptain?: boolean;
 }
 
 const TEAM_SHARE_ACTIONS: ReadonlySet<ThreadActionMenuId> = new Set([
@@ -148,6 +162,55 @@ export function threadActionRequiresOperate(action: string): boolean {
     "copy-thread",
     "copy-thread-id",
   ].includes(action);
+}
+
+export function buildCaptainMoveItems(
+  captains: ReadonlyArray<ListedCaptain>,
+  resolve: MessageResolver,
+): ReadonlyArray<ContextMenuItem<CaptainMoveMenuId>> {
+  const menu = captainMoveMenu(captains, resolve);
+  if (menu === null) return [];
+  return [
+    {
+      id: menu.id,
+      label: menu.title,
+      icon: "ship-wheel",
+      ...(menu.choices.length === 0
+        ? {}
+        : { children: menu.choices.map(({ id, title }) => ({ id, label: title })) }),
+    },
+  ];
+}
+
+/** A captain's tools come with its session, so the role changes only between turns. */
+function captainMenuItems(
+  state: Pick<ThreadActionMenuState, "captain" | "captains" | "canLeaveCaptain" | "isRunning">,
+  resolve: MessageResolver,
+): ReadonlyArray<ContextMenuItem<ThreadActionMenuId>> {
+  return [
+    ...buildCaptainMoveItems(state.captains ?? [], resolve),
+    ...(state.canLeaveCaptain
+      ? [
+          {
+            id: "leave-captain" as const,
+            label: resolve(msg("Remove from captain")),
+            icon: "ship-wheel",
+          },
+        ]
+      : []),
+    ...(state.captain === undefined
+      ? []
+      : [
+          {
+            id: state.captain ? ("end-captain" as const) : ("make-captain" as const),
+            label: state.captain
+              ? resolve(msg("Stop being captain"))
+              : resolve(msg("Make captain")),
+            icon: "ship-wheel",
+            disabled: state.isRunning,
+          },
+        ]),
+  ];
 }
 
 export function buildThreadActionMenuItems(
@@ -209,6 +272,7 @@ export function buildThreadActionMenuItems(
               },
         ]
       : []),
+    ...captainMenuItems(state, resolve),
     {
       id: "rename",
       label: resolve(msg("Rename thread")),

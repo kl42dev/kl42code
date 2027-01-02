@@ -35,12 +35,17 @@ import { Atom } from "effect/reactivity";
 import { appAtomRegistry } from "../rpc/atomRegistry";
 import { environmentProjects } from "./projects";
 import { environmentPresentations } from "./presentation";
-import { environmentServerConfigsAtom } from "./server";
+import { readEnvironmentCaptainsEnabled as readCaptainsEnabled } from "@t3tools/client-runtime/state/captain";
+import { environmentServerConfigsAtom, serverEnvironment } from "./server";
 import {
   allEnvironmentProjectSnapshotsReadyAtom,
   allEnvironmentShellsBootstrappedAtom,
 } from "./shell";
-import { environmentThreadDetails, environmentThreadShells } from "./threads";
+import {
+  captainRequestThreadsAtom,
+  environmentThreadDetails,
+  environmentThreadShells,
+} from "./threads";
 import { waitForAtomValue } from "./waitForAtomValue";
 import { m } from "../i18n/messages";
 
@@ -177,9 +182,14 @@ export function useQuietThreadShells(): ReadonlyArray<EnvironmentThreadShell> {
   return useAtomValue(environmentThreadShells.quietThreadShellsAtom);
 }
 
-export function useChildThreadInputs(ref: ScopedThreadRef | null) {
+/** The child threads that wait for the user. A captain answers some of them itself first. */
+export function useChildThreadInputs(ref: ScopedThreadRef | null, isCaptain = false) {
   return useAtomValue(
-    ref === null ? EMPTY_THREAD_SHELLS_ATOM : environmentThreadShells.childThreadInputsAtom(ref),
+    ref === null
+      ? EMPTY_THREAD_SHELLS_ATOM
+      : isCaptain
+        ? captainRequestThreadsAtom(ref)
+        : environmentThreadShells.childThreadInputsAtom(ref),
   );
 }
 
@@ -401,6 +411,11 @@ export function readEnvironmentSupportsAutoSettleOptOut(environmentId: Environme
     appAtomRegistry.get(environmentServerConfigsAtom).get(environmentId)?.environment.capabilities
       .threadAutoSettleOptOut === true
   );
+}
+
+/** Whether the environment's Labs → Captains setting is on. */
+export function readEnvironmentCaptainsEnabled(environmentId: EnvironmentId): boolean {
+  return readCaptainsEnabled(appAtomRegistry, serverEnvironment.configValueAtom, environmentId);
 }
 
 export function readEnvironmentThreadRefs(

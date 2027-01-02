@@ -1,3 +1,4 @@
+import { useAtomValue } from "@effect/atom-react";
 import type { SideThreadOpenIntent } from "@t3tools/client-runtime/side-thread";
 import type {
   ThreadRosterLink,
@@ -5,6 +6,7 @@ import type {
   ThreadRosterTarget,
 } from "@t3tools/client-runtime/state/thread-roster";
 import type { EnvironmentId, ScopedThreadRef, ThreadId } from "@t3tools/contracts";
+import { Atom } from "effect/reactivity";
 import { T, useGT, useMessages, Var } from "gt-react";
 import {
   CornerLeftUpIcon,
@@ -22,13 +24,14 @@ import { useSideThreadTrigger } from "../../hooks/useSideThreadTrigger";
 import { useEnvironment } from "../../state/environments";
 import { useLinkedThreadOpener } from "../../state/linkedThreadView";
 import type { ThreadRosterEdit } from "../../state/threadRoster";
+import { environmentThreadDetails } from "../../state/threads";
 import { Menu, MenuItem, MenuPopup, MenuTrigger } from "../ui/menu";
 import { Tooltip, TooltipPopup, TooltipTrigger } from "../ui/tooltip";
 import { ThreadDetailsControl } from "./ThreadDetailsControl";
 import { THREAD_DETAILS_PANEL_ICON_CLASS } from "./threadDetailsPanelStyles";
 import { ThreadRelationshipIcon, threadRelationshipStatusLabel } from "./ThreadRelationshipIcon";
 
-interface RosterRowContext {
+export interface RosterRowContext {
   /** The thread whose roster this is; its panel shows what opens beside it. */
   readonly parentRef: ScopedThreadRef;
   /** Names of the environments `parentRef`'s environment links to. */
@@ -261,6 +264,68 @@ export function LinkedThreadRow(
       }
     />
   );
+}
+
+/** A thread a captain runs: what it asks for, and its way back to an ordinary thread. */
+export function CaptainThreadRow(
+  props: RosterRowContext & {
+    readonly target: ThreadRosterTarget;
+    readonly title: string;
+    readonly status: string | null;
+    readonly needsYou: boolean;
+    readonly onRemove: (() => void) | undefined;
+  },
+) {
+  const gt = useGT();
+  const title = props.title || gt("Untitled thread");
+  const removeLabel = gt("Remove {title} from captain", { title });
+  return (
+    <RosterThreadRow
+      icon={MessageSquareIcon}
+      title={title}
+      target={useRosterTarget(props, props.target, title)}
+      hint={gt("The captain runs this thread")}
+      status={props.status}
+      note={useCaptainThreadRequest(props.needsYou ? props.target : null)}
+      anyInstanceBadge={props.anyInstanceBadge}
+      actions={
+        props.onRemove === undefined ? undefined : (
+          <Tooltip>
+            <TooltipTrigger
+              render={
+                <ThreadDetailsControl
+                  size="icon-xs"
+                  variant="ghost"
+                  part="icon"
+                  aria-label={removeLabel}
+                  onClick={props.onRemove}
+                />
+              }
+            >
+              <UnlinkIcon aria-hidden className="size-3.5" />
+            </TooltipTrigger>
+            <TooltipPopup side="left">
+              <T>Remove from captain</T>
+            </TooltipPopup>
+          </Tooltip>
+        )
+      }
+    />
+  );
+}
+
+const NO_REQUESTS_ATOM = Atom.make(null);
+
+/** The first thing a thread asks the user, in one line. Loads the thread's detail while shown. */
+function useCaptainThreadRequest(target: ThreadRosterTarget | null): string | null {
+  const gt = useGT();
+  const requests = useAtomValue(
+    target === null ? NO_REQUESTS_ATOM : environmentThreadDetails.pendingRequestsAtom(target),
+  );
+  if (target === null) return null;
+  const approval = requests?.approvals[0];
+  const question = requests?.userInputs[0]?.questions[0]?.question;
+  return approval?.detail || approval?.reason || question || gt("Open it to see what it needs");
 }
 
 /** The thread's note, one line of it; opens in full for reading or editing. */

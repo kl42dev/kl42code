@@ -16,8 +16,18 @@ import { primaryServerKeybindingsAtom } from "../state/server";
 import * as ThreadUndo from "@t3tools/client-runtime/state/thread-undo";
 
 type UndoOptions = {
-  action: "Settled" | "Snoozed" | "Unpinned" | "Archived" | "Discarded";
-  undo: () => Promise<AtomCommandResult<unknown, unknown>>;
+  action:
+    | "Settled"
+    | "Snoozed"
+    | "Unpinned"
+    | "Archived"
+    | "Discarded"
+    | "MovedToCaptain"
+    | "RemovedFromCaptain";
+  /** A number is how many threads it restored, with failures already shown. */
+  undo: () => Promise<AtomCommandResult<unknown, unknown> | number>;
+  /** How many threads the action covers. One without it. */
+  count?: number;
   failureTitle: string;
   claim: ReturnType<typeof ThreadUndo.begin>;
   commit?: () => void;
@@ -37,6 +47,12 @@ const SUMMARY = {
   Unpinned: msg("Unpinned {count, plural, one {{count} thread} other {{count} threads}}"),
   Archived: msg("Archived {count, plural, one {{count} thread} other {{count} threads}}"),
   Discarded: msg("Discarded {count, plural, one {{count} draft} other {{count} drafts}}"),
+  MovedToCaptain: msg(
+    "Moved {count, plural, one {{count} thread} other {{count} threads}} to the captain",
+  ),
+  RemovedFromCaptain: msg(
+    "Removed {count, plural, one {{count} thread} other {{count} threads}} from the captain",
+  ),
 } satisfies Record<UndoOptions["action"], string>;
 
 const UNDONE = {
@@ -45,6 +61,12 @@ const UNDONE = {
   Unpinned: msg("Undid unpin of {count, plural, one {{count} thread} other {{count} threads}}"),
   Archived: msg("Undid archive of {count, plural, one {{count} thread} other {{count} threads}}"),
   Discarded: msg("Undid discard of {count, plural, one {{count} draft} other {{count} drafts}}"),
+  MovedToCaptain: msg(
+    "Undid the move of {count, plural, one {{count} thread} other {{count} threads}}",
+  ),
+  RemovedFromCaptain: msg(
+    "Returned {count, plural, one {{count} thread} other {{count} threads}} to the captain",
+  ),
 } satisfies Record<UndoOptions["action"], string>;
 
 function threadUndoNoticeSummary(notice: Pick<UndoNotice, "action" | "count">): string {
@@ -102,7 +124,7 @@ function refreshNotice() {
   }
   setNotice({
     action: latest.action,
-    count: group.length,
+    count: group.reduce((total, { count = 1 }) => total + count, 0),
     undo: async () => {
       const current = group.filter((entry) => liveUndos.includes(entry) && entry.claim.isCurrent());
       liveUndos = liveUndos.filter((entry) => !group.includes(entry));
@@ -123,7 +145,8 @@ function refreshNotice() {
           };
           try {
             const result = await undo();
-            if (result._tag === "Success") undone++;
+            if (typeof result === "number") undone += result;
+            else if (result._tag === "Success") undone++;
             else if (!isAtomCommandInterrupted(result)) {
               reportFailure(squashAtomCommandFailure(result));
             }

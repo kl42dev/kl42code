@@ -22,6 +22,7 @@ import ProjectScriptsControl, {
 import { T, useGT } from "gt-react";
 import { useState, type ComponentProps } from "react";
 import { ActivePromptsControl } from "./ActivePromptsControl";
+import { CaptainThreadsPanel } from "./CaptainThreadsPanel";
 import { ThreadDetailsCard } from "./ThreadDetailsCard";
 import { ThreadDetailsProjectRow } from "./ThreadDetailsProjectRow";
 import { OpenInPicker } from "./OpenInPicker";
@@ -38,7 +39,7 @@ import {
 import { ThreadDetailsItemsMenuItems } from "./ThreadDetailsItemsMenu";
 import { resolveThreadDetailsVisibility, THREAD_DETAILS_ITEMS } from "./threadDetailsItems";
 import { useClientSettings } from "../../hooks/useSettings";
-import { useProject, useServerConfigs } from "../../state/entities";
+import { useProject, useQuietThreadShell, useServerConfigs } from "../../state/entities";
 import { filesystemEnvironment } from "../../state/filesystem";
 import { useIsTeamShare } from "../../state/presentation";
 import { useEnvironmentQuery } from "../../state/query";
@@ -111,6 +112,7 @@ export function ThreadDetailsPanel(props: ThreadDetailsPanelProps) {
     props.activeProjectScripts && visible.scripts && !isTeamShare ? props.gitCwd : null,
   );
   const activeThreadRef = { environmentId: props.environmentId, threadId: props.threadId };
+  const isCaptain = useQuietThreadShell(activeThreadRef)?.captain != null;
   const project = useProject(scopeProjectRef(props.environmentId, props.projectId));
   const serverConfig = useServerConfigs().get(props.environmentId);
   const tracksFolders = (project?.trackedFolders?.length ?? 0) > 0;
@@ -214,11 +216,14 @@ export function ThreadDetailsPanel(props: ThreadDetailsPanelProps) {
         return (
           <>
             <div className="group/details-items">
+              {isCaptain && density !== "essential" ? (
+                <CaptainThreadsPanel threadRef={activeThreadRef} />
+              ) : null}
               {show.project || show.environment || show.openIn || show.scripts || show.skills ? (
                 <ThreadDetailsSection
                   headingId="thread-details-workspace-heading"
                   title={gt("Workspace")}
-                  separated={false}
+                  separated={isCaptain}
                   showHeading={false}
                 >
                   <div className="flex flex-col">
@@ -348,6 +353,7 @@ export function ThreadDetailsPanel(props: ThreadDetailsPanelProps) {
                 <ThreadRelationshipsPanel
                   environmentId={props.environmentId}
                   threadId={props.threadId}
+                  isCaptain={isCaptain}
                   showLineage={visible.lineage}
                   showSideChats={visible.sideChats && !isTeamShare}
                 />

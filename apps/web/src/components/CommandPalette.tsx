@@ -54,6 +54,7 @@ import {
 import {
   AuthSourceControlWriteScope,
   AuthFilesystemReadScope,
+  AuthOrchestrationOperateScope,
   type DesktopWslState,
   type EnvironmentId,
   type FilesystemBrowseResult,
@@ -86,6 +87,7 @@ import {
   PinIcon,
   PinOffIcon,
   PlugIcon,
+  ShipWheelIcon,
   SquarePenIcon,
   TextSearchIcon,
   UserPlusIcon,
@@ -128,6 +130,9 @@ import { readLocalApi } from "../localApi";
 import { configuredHostedAppUrl } from "../hostedPairing";
 import { desktopLocalBackendId } from "../connection/desktopLocal";
 import { filesystemEnvironment, useFilesystemReadAccess } from "../state/filesystem";
+import { captainMenuState } from "@t3tools/client-runtime/state/captain";
+import { threadRuntimeCanArchive } from "@t3tools/client-runtime/state/models";
+import { useSetThreadCaptain } from "../hooks/useSetThreadCaptain";
 import { inTeamScope } from "@t3tools/client-runtime/state/team-scope";
 import { projectEnvironment } from "../state/projects";
 import { useTeamScope } from "../state/teamScope";
@@ -525,6 +530,10 @@ function OpenCommandPaletteDialog(props: {
     reportFailure: false,
   });
   const { environments } = useEnvironments();
+  const captainsEnabledIn = (environmentId: EnvironmentId) =>
+    environments.find((environment) => environment.environmentId === environmentId)?.serverConfig
+      ?.settings.captainsEnabled === true;
+  const setThreadCaptain = useSetThreadCaptain();
   const desktopLocalBootstraps = useDesktopLocalBootstraps();
   const primaryEnvironmentId = usePrimaryEnvironmentId();
   const localWorkspaceEnvironmentId = useAtomValue(localEnvironmentIdAtom);
@@ -1421,6 +1430,35 @@ function OpenCommandPaletteDialog(props: {
       });
     }
 
+    if (
+      activeProjectTitle &&
+      contextualProjectRef !== null &&
+      teamScope.includes(contextualProjectRef.environmentId) &&
+      captainsEnabledIn(contextualProjectRef.environmentId)
+    ) {
+      actionItems.push({
+        kind: "action",
+        value: "action:new-captain",
+        searchTerms: ["new captain", "orchestrate", "delegate", "agents", "threads"],
+        title: (
+          <T>
+            New captain in{" "}
+            <bdi className="font-semibold">
+              <Var>{activeProjectTitle}</Var>
+            </bdi>
+          </T>
+        ),
+        searchTitle: gt("New captain in {project}", { project: activeProjectTitle }),
+        icon: <ShipWheelIcon className={ITEM_ICON_CLASS} />,
+        run: async () => {
+          await startThread({
+            mode: "code",
+            code: { projectRef: contextualProjectRef, options: { captain: true } },
+          });
+        },
+      });
+    }
+
     actionItems.push({
       kind: "submenu",
       value: "action:new-thread-in",
@@ -1714,6 +1752,29 @@ function OpenCommandPaletteDialog(props: {
         },
       });
     }
+  }
+
+  const isCaptain = activeThread
+    ? captainMenuState(activeThread, captainsEnabledIn(activeThread.environmentId))
+    : undefined;
+  if (
+    activeThread &&
+    isCaptain !== undefined &&
+    // The role comes with the agent session, so it changes only between turns.
+    threadRuntimeCanArchive(activeThread.runtime) &&
+    readEnvironmentScope(activeThread.environmentId, AuthOrchestrationOperateScope)
+  ) {
+    const threadRef = scopeThreadRef(activeThread.environmentId, activeThread.id);
+    actionItems.push({
+      kind: "action",
+      value: "action:toggle-captain",
+      searchTerms: ["captain", "orchestrate", "delegate", "agents", "threads"],
+      title: isCaptain ? gt("Stop being captain") : gt("Make this thread a captain"),
+      icon: <ShipWheelIcon className={ITEM_ICON_CLASS} />,
+      run: async () => {
+        await setThreadCaptain(threadRef, !isCaptain);
+      },
+    });
   }
 
   if (activeThread !== null) {
