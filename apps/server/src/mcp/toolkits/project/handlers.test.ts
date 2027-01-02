@@ -14,6 +14,7 @@ import {
   type ModelSelection,
   type ProjectScript,
   type RuntimeMode,
+  type OrchestrationV2DelegatedFrom,
   type OrchestrationV2ThreadShell,
   ThreadId,
 } from "@t3tools/contracts";
@@ -69,6 +70,7 @@ const clientLaunchHarness = (input: {
   readonly workspaceRoot?: string;
   readonly checkWorktreeBase?: ThreadLaunch.ThreadLaunchService["Service"]["checkWorktreeBase"];
   readonly hostedAppUrl?: string;
+  readonly linked?: true;
   /** The orchestrator refuses the new thread's mode, as under a managed ceiling. */
   readonly refusedByCeiling?: true;
 }) => {
@@ -121,6 +123,7 @@ const clientLaunchHarness = (input: {
         label: "Claude Code",
         access: input.clientAccess ?? input.runtimeModeCeiling,
         hostedAppUrl: input.hostedAppUrl,
+        ...(input.linked === undefined ? {} : { linked: input.linked }),
       },
       issuedAt: 0,
       capabilities: new Set(["orchestration" as const]),
@@ -226,9 +229,12 @@ it.effect(
           readonly overrideModel?: ModelSelection;
           readonly hostedAppUrl?: string;
           readonly refusedByCeiling?: true;
+          readonly linked?: true;
+          readonly delegatedFrom?: OrchestrationV2DelegatedFrom;
         },
       ) {
-        const { targeted, overrideModel, hostedAppUrl, refusedByCeiling, ...input } = params;
+        const { targeted, overrideModel, hostedAppUrl, refusedByCeiling, linked, ...input } =
+          params;
         const launched: Array<ThreadLaunch.ThreadLaunchInput> = [];
         const { projectId, modelSelection, dependencies } = clientLaunchHarness({
           runtimeModeCeiling,
@@ -237,6 +243,7 @@ it.effect(
           ...(overrideModel === undefined ? {} : { overrideModel }),
           ...(hostedAppUrl === undefined ? {} : { hostedAppUrl }),
           ...(refusedByCeiling === undefined ? {} : { refusedByCeiling }),
+          ...(linked === undefined ? {} : { linked }),
         });
         const toolkit = yield* ProjectToolkit.pipe(
           Effect.provide(
@@ -295,6 +302,20 @@ it.effect(
         runtimeMode: "auto",
       });
       expect(requested.launched[0]?.runtimeMode).toBe("auto");
+
+      // Over a link, only a delegated task has a parent whose mode it takes instead of the default.
+      const linked = yield* launchWith("full-access", "auto", { title: "Fix", linked: true });
+      expect(linked.launched[0]?.runtimeMode).toBe("auto");
+      const delegated = yield* launchWith("full-access", "auto", {
+        title: "Fix",
+        linked: true,
+        delegatedFrom: {
+          environmentId: EnvironmentId.make("elsewhere"),
+          threadId: ThreadId.make("thread:parent"),
+          title: "Parent",
+        },
+      });
+      expect(delegated.launched[0]?.runtimeMode).toBe("full-access");
 
       const escalated = yield* launchWith("auto-accept-edits", "auto-accept-edits", {
         title: "Fix",

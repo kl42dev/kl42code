@@ -4,6 +4,7 @@ import { NodeHttpServer } from "@effect/platform-node";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import {
+  canonicalJsonDigest,
   CommandId,
   EventId,
   MessageId,
@@ -18,6 +19,7 @@ import {
   type Project,
   type RepositoryIdentity,
   RunId,
+  RuntimeRequestId,
   type ServerProvider,
   ThreadId,
   TurnItemId,
@@ -155,6 +157,8 @@ interface BoxThread {
   readonly releaseStop: Deferred.Deferred<void>;
   /** Messages sent to the thread there after its launch, each starting a later run. */
   readonly sent: Ref.Ref<ReadonlyArray<string>>;
+  /** The questions the run there is blocked on. */
+  readonly questions: SubscriptionRef.SubscriptionRef<ReadonlyArray<RuntimeRequestId>>;
   /** Runs as the launch there is answered, before the laptop hears back. */
   readonly afterLaunch: Ref.Ref<Effect.Effect<void>>;
 }
@@ -199,6 +203,7 @@ const makeBoxThread = Effect.gen(function* () {
     stopStarted: yield* Deferred.make<void>(),
     releaseStop: yield* Deferred.make<void>(),
     sent: yield* Ref.make<ReadonlyArray<string>>([]),
+    questions: yield* SubscriptionRef.make<ReadonlyArray<RuntimeRequestId>>([]),
     afterLaunch: yield* Ref.make<Effect.Effect<void>>(Effect.void),
   } satisfies BoxThread;
 });
@@ -347,9 +352,30 @@ const boxToolkitLayer = (thread: BoxThread) => {
               : {}),
           };
         }
-        const done = yield* Deferred.await(thread.finished).pipe(
+        const waited = yield* Deferred.await(thread.finished).pipe(
           Effect.timeoutOption(input.timeoutMs),
+          Effect.map((done) => ({ done, questions: undefined })),
+          Effect.raceFirst(
+            SubscriptionRef.changes(thread.questions).pipe(
+              Stream.filter(
+                (ids) =>
+                  input.questionCursor !== undefined &&
+                  canonicalJsonDigest(ids) !== input.questionCursor,
+              ),
+              Stream.runHead,
+              Effect.map((ids) => ({ done: Option.none(), questions: Option.getOrThrow(ids) })),
+            ),
+          ),
         );
+        if (waited.questions !== undefined) {
+          return {
+            threadId: input.threadId,
+            run: { id: runId, status: "running" } as OrchestrationV2Run,
+            timedOut: false,
+            pendingQuestionRequestIds: waited.questions,
+          };
+        }
+        const { done } = waited;
         // Only a waiter that asks waits past the run for the thread's own task.
         if (
           Option.isSome(done) &&
@@ -1415,6 +1441,88 @@ it.effect("follows an open task again after the laptop restarts", () =>
       expect(task).toMatchObject({ status: "completed", result: "Finished while you were away." });
     }),
   ).pipe(Effect.provide(NodeHttpServer.layerTest)),
+);
+
+it.effect.each([
+  { answered: "while the laptop follows", restarts: false },
+  { answered: "while the laptop is down", restarts: true },
+])(
+  "a linked question wakes its parent once and an answer $answered withdraws the queued wake",
+  ({ restarts }) =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const thread = yield* makeBoxThread;
+        const b = yield* serveBox(thread);
+        const offers = yield* SubscriptionRef.make<
+          ReadonlyArray<ProviderContinuationRequests.ProviderContinuationRequest>
+        >([]);
+        const database = yield* SqlitePersistence.layerMemory.pipe(Layer.build);
+        const requestId = RuntimeRequestId.make("request:node-version");
+        const ask = Effect.fnUntraced(function* (
+          asking: Effect.Success<ReturnType<typeof makeLaptop>>,
+        ) {
+          yield* linkTo(asking.links, b, "full-access");
+          yield* seedParent(asking);
+          const delegated = yield* delegateToBox(asking);
+          yield* SubscriptionRef.set(thread.questions, [requestId]);
+          yield* asking.orchestrator
+            .streamStoredEventsFrom({
+              threadId: parentThreadId,
+              afterSequence: 0,
+              eventType: "message.updated",
+            })
+            .pipe(
+              Stream.filter(
+                ({ event }) =>
+                  event.type === "message.updated" && event.payload.text.includes(requestId),
+              ),
+              Stream.runHead,
+            );
+          const queued = (yield* asking.orchestrator.getThreadProjection(parentThreadId)).runs.find(
+            (run) => run.status === "queued",
+          );
+          return { delegated, wakeRunId: queued?.id };
+        });
+        const answer = SubscriptionRef.set(thread.questions, []);
+        const before = restarts
+          ? yield* Effect.scoped(Effect.flatMap(makeLaptop(database, offers), ask))
+          : undefined;
+        if (restarts) yield* answer;
+        const a = yield* makeLaptop(database, offers);
+        if (restarts) {
+          yield* linkTo(a.links, b, "full-access");
+          yield* a.remote.start();
+        }
+        const { delegated, wakeRunId } = before ?? (yield* ask(a));
+        if (!restarts) yield* answer;
+
+        yield* a.orchestrator
+          .streamStoredEventsFrom({
+            threadId: parentThreadId,
+            afterSequence: 0,
+            eventType: "run.updated",
+          })
+          .pipe(
+            Stream.filter(
+              ({ event }) =>
+                event.type === "run.updated" &&
+                event.payload.id === wakeRunId &&
+                event.payload.status === "cancelled",
+            ),
+            Stream.runHead,
+          );
+        const parent = yield* a.orchestrator.getThreadProjection(parentThreadId);
+        const wakes = parent.messages.filter((message) => message.text.includes(requestId));
+        expect(wakes).toHaveLength(1);
+        expect(wakes[0]?.text).toContain(box.environmentId);
+        expect(wakes[0]?.text).toContain(delegated.remoteChild.threadId);
+        expect(wakes[0]?.notification?.source).toEqual({
+          kind: "delegated_task",
+          taskIds: [delegated.taskId],
+        });
+        expect(parent.subagents.find((task) => task.id === delegated.taskId)?.result).toBeNull();
+      }),
+    ).pipe(Effect.provide(NodeHttpServer.layerTest)),
 );
 
 it.effect("fails the task when the box revokes the link, and cancel interrupts it there", () =>
