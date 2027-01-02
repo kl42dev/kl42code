@@ -2834,6 +2834,7 @@ it.effect("hides unavailable tools from tool_search as well as tools/list and to
           McpSchema.EnabledWhen,
           McpInvocationContext.captainsOnly,
         ),
+        tool("t3_orchestration_roster", "Reads this thread's roster."),
         tool("t3_background_wait", "Waits for background tasks to finish.").annotate(
           McpSchema.EnabledWhen,
           McpInvocationContext.hiddenWithoutBackgroundWait,
@@ -2858,6 +2859,7 @@ it.effect("hides unavailable tools from tool_search as well as tools/list and to
               t3_environment_links: reads,
               pull_request_merge: reads,
               message_user: reads,
+              t3_orchestration_roster: reads,
               t3_background_wait: reads,
               profile_only_tool: reads,
             }),
@@ -3033,9 +3035,13 @@ it.effect("hides unavailable tools from tool_search as well as tools/list and to
       expect(yield* captain.listed).toEqual([
         "delegate_task",
         "message_user",
+        "t3_orchestration_roster",
         "watch_pull_request",
       ]);
       expect((yield* captain.callRaw("message_user"))?.result).toMatchObject({ isError: false });
+      expect((yield* captain.callRaw("t3_orchestration_roster"))?.result).toMatchObject({
+        isError: false,
+      });
       for (const name of ["preview_open", "link_pull_request", "tool_search"]) {
         expect((yield* captain.callRaw(name))?.error?.message, name).toContain(
           "Captains cannot use this tool",

@@ -216,7 +216,12 @@ it.effect("shows a captain the tools it is left with", () =>
     expect(snapshot.attachment).toMatchObject({ issued: { captain: "granted" } });
     const names = snapshot.groups.flatMap((group) => group.tools.map((tool) => tool.name));
     expect(names).toEqual(
-      expect.arrayContaining(["message_user", "user_status_update", "t3_captain_thread"]),
+      expect.arrayContaining([
+        "message_user",
+        "user_status_update",
+        "t3_captain_thread",
+        "t3_orchestration_roster",
+      ]),
     );
     for (const withheld of ["create_threads", "t3_thread_launch", "preview_open"]) {
       expect(names).not.toContain(withheld);

@@ -69,6 +69,9 @@ describe("the captain role", () => {
 
         // Taking the role starts nothing. The brief rides on the user's next message instead.
         yield* story.promote(captainId);
+        const detaches = yield* story.detachEffects(captainId);
+        assert.isTrue(detaches.length >= 1);
+        assert.equal(detaches.at(-1)!.revokeMcpCredential, true);
         assert.deepEqual(story.unloaded, [captainId]);
         assert.deepEqual(yield* story.statuses(captainId), ["completed"]);
         assert.isNotNull((yield* story.shell(captainId)).captain ?? null);
@@ -89,6 +92,9 @@ describe("the captain role", () => {
         yield* story.advance("1 minute");
 
         yield* story.promote(captainId, false);
+        const detachesAfterDemote = yield* story.detachEffects(captainId);
+        assert.equal(detachesAfterDemote.length, detaches.length + 1);
+        assert.equal(detachesAfterDemote.at(-1)!.revokeMcpCredential, true);
         assert.lengthOf(story.unloaded, 2);
         yield* story.send(captainId, "thanks");
         assert.match(
@@ -417,6 +423,43 @@ describe("threads moved to a captain", () => {
         yield* story.complete(thread, "The crash is fixed.");
         assert.lengthOf(story.started(captainId), 1);
         assert.deepEqual(yield* story.statuses(captainId), ["completed"]);
+      }),
+    ),
+  );
+
+  it.effect("hears a new follow-up after re-taking a thread whose earlier task was dropped", () =>
+    captainStory("captain-retake-followup", (story) =>
+      Effect.gen(function* () {
+        yield* idleCaptain(story);
+        yield* running(story, thread);
+        yield* story.assign(thread, captainId);
+        // Giving the thread back mid-run cancels and disposes that first task.
+        yield* story.giveBack(thread);
+        yield* story.complete(thread, "First run done.");
+        yield* story.assign(thread, captainId);
+        const { subagents: beforeFollowup } = yield* story.projections.getThreadRecords(captainId, [
+          "subagents",
+        ]);
+        assert.lengthOf(beforeFollowup, 1);
+        assert.equal(beforeFollowup[0]!.status, "cancelled");
+        assert.isNull(beforeFollowup[0]!.result);
+        yield* story.send(thread, "A background check finished.", {
+          deliveryIntent: undefined,
+          notification: {
+            source: { kind: "system" },
+            outcome: "updated",
+            summary: "done",
+          },
+          createdBy: "agent",
+          creationSource: "server",
+        } as never);
+        const { subagents: afterFollowup } = yield* story.projections.getThreadRecords(captainId, [
+          "subagents",
+        ]);
+        assert.lengthOf(afterFollowup, 2);
+        yield* story.complete(thread, "Follow-up finished.");
+        yield* story.hears(captainId);
+        assert.match(story.started(captainId).at(-1)!, /Follow-up finished/);
       }),
     ),
   );

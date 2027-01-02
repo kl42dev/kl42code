@@ -7950,8 +7950,10 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
                           : command.type === "thread.captain.set"
                             ? "Tools changed."
                             : "Provider or model selection changed.",
-                // Terminal detaches revoke MCP credentials; reattachments need other detach reasons to preserve them.
-                ...(command.type === "thread.archive" ? { revokeMcpCredential: true } : {}),
+                // Terminal and role-changing detaches revoke MCP credentials; workspace handoffs preserve them.
+                ...(command.type === "thread.archive" || command.type === "thread.captain.set"
+                  ? { revokeMcpCredential: true }
+                  : {}),
               },
             } satisfies PendingOrchestrationEffectV2;
             yield* Ref.update(effects, (existing) => [...existing, pendingEffect]);
@@ -13357,6 +13359,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         task.id !== latestFollowupId ||
         task.origin !== "app_owned" ||
         task.childThreadId !== child.id ||
+        task.completedAt !== null ||
         task.result !== null
       ) {
         return false;
@@ -19298,7 +19301,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             : childRun.status === "waiting"
               ? "waiting"
               : "running";
-        if (task.result !== null || task.status === status) return;
+        if (task.completedAt !== null || task.result !== null || task.status === status) return;
         const parent = yield* projectionStore.getThreadRecords(
           childControls.thread.lineage.parentThreadId,
           ["nodes", "turnItems"],
@@ -19634,6 +19637,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       (task) =>
         task.origin === "app_owned" &&
         task.childThreadId === childThreadId &&
+        !(task.completedAt !== null && task.result === null) &&
         !(task.result !== null && resultSent),
     );
     const { controls: childControls, progress } = yield* readDelegatedChildControls(

@@ -16,6 +16,7 @@ export const CAPTAIN_TOOLS: ReadonlySet<string> = new Set<ThreadToolsToolName>([
   "t3_thread_read",
   "t3_thread_send",
   "t3_thread_interrupt",
+  "t3_orchestration_roster",
   "t3_captain_thread",
   "t3_pending_request",
   // For a pull request no thread works on; its threads watch their own.
