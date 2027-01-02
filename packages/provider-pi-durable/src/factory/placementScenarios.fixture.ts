@@ -33,6 +33,8 @@ import {
   type PlacementLease,
 } from "./PlacementFence.ts";
 
+// Scenarios start hundreds of Node processes that load the same modules; compiling them once halves the CPU cost.
+process.env.NODE_COMPILE_CACHE ??= NodePath.join(NodeOS.tmpdir(), "t3-factory-compile-cache");
 const WORKER = NodeURL.fileURLToPath(new URL("./placementWorker.fixture.ts", import.meta.url));
 // The authoritative v2 intake writer, run in its own process as T3 would.
 export const INTAKE_STORE = new URL(
