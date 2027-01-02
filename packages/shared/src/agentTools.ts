@@ -134,14 +134,14 @@ function shellCommandArgIndices(command: string, args: ReadonlyArray<string>): R
         break;
       }
       if (arg === "--split-string" || /^-[a-zA-Z]*S$/.test(arg)) {
-        if (i + 1 < args.length) hidden.add(i + 1);
+        for (let j = i + 1; j < args.length; j++) hidden.add(j);
         return hidden;
       }
       if (arg.startsWith("--split-string=") || /^-[a-zA-Z]*S.+$/s.test(arg)) {
-        hidden.add(i);
+        for (let j = i; j < args.length; j++) hidden.add(j);
         return hidden;
       }
-      if (arg === "-u" || arg === "-C" || arg === "--unset" || arg === "--chdir") {
+      if (arg === "--unset" || arg === "--chdir" || /^-[a-zA-Z]*[uCP]$/.test(arg)) {
         i += 2;
         continue;
       }
@@ -160,30 +160,82 @@ function shellCommandArgIndices(command: string, args: ReadonlyArray<string>): R
     if (executable === "env") return hidden;
   }
 
-  for (let i = start; i < args.length; i++) {
-    const arg = args[i]!;
-    if (arg === "--") break;
-    if (UNIX_SHELLS.has(executable)) {
-      if (/^-[a-zA-Z]*c[a-zA-Z]*$/.test(arg)) {
+  if (UNIX_SHELLS.has(executable)) {
+    let commandMode = false;
+    for (let i = start; i < args.length; i++) {
+      const arg = args[i]!;
+      if (arg === "--" || arg === "-") {
+        if (commandMode && i + 1 < args.length) hidden.add(i + 1);
+        break;
+      }
+      if (arg === "--command") {
         if (i + 1 < args.length) hidden.add(i + 1);
         break;
       }
-      if (/^-[a-zA-Z]*c.+$/s.test(arg)) {
+      if (arg.startsWith("--command=")) {
         hidden.add(i);
         break;
       }
-    }
-    if (executable === "cmd") {
-      if (/^\/[ck]$/i.test(arg)) {
+      if (arg === "--init-command" || (executable === "fish" && /^-[a-zA-Z]*C$/.test(arg))) {
         if (i + 1 < args.length) hidden.add(i + 1);
+        i += 1;
+        continue;
+      }
+      if (
+        arg.startsWith("--init-command=") ||
+        (executable === "fish" && /^-[a-zA-Z]*C.+$/s.test(arg))
+      ) {
+        hidden.add(i);
+        continue;
+      }
+      if (arg === "--rcfile" || arg === "--init-file") {
+        i += 1;
+        continue;
+      }
+      if (arg.startsWith("--")) {
+        continue;
+      }
+      if (arg.startsWith("-") || arg.startsWith("+")) {
+        if (/^-[a-zA-Z]*c[a-zA-Z]*$/.test(arg)) {
+          commandMode = true;
+          if (arg.endsWith("o")) i += 1;
+          continue;
+        }
+        if (/^-[a-zA-Z]*c.+$/s.test(arg)) {
+          hidden.add(i);
+          break;
+        }
+        if (/^[-+][a-zA-Z]*o$/.test(arg)) {
+          i += 1;
+        }
+        continue;
+      }
+      if (commandMode) hidden.add(i);
+      break;
+    }
+    return hidden;
+  }
+
+  if (executable === "cmd") {
+    for (let i = start; i < args.length; i++) {
+      const arg = args[i]!;
+      if (/^\/[ck]$/i.test(arg)) {
+        for (let j = i + 1; j < args.length; j++) hidden.add(j);
         break;
       }
       if (/^\/[ck].+$/is.test(arg)) {
-        hidden.add(i);
+        for (let j = i; j < args.length; j++) hidden.add(j);
         break;
       }
+      if (!arg.startsWith("/")) break;
     }
-    if (POWERSHELL_SHELLS.has(executable)) {
+    return hidden;
+  }
+
+  if (POWERSHELL_SHELLS.has(executable)) {
+    for (let i = start; i < args.length; i++) {
+      const arg = args[i]!;
+      if (arg === "--") break;
       if (/^-(?:c|command)$/i.test(arg)) {
         for (let j = i + 1; j < args.length; j++) hidden.add(j);
         break;
@@ -192,10 +244,23 @@ function shellCommandArgIndices(command: string, args: ReadonlyArray<string>): R
         if (i + 1 < args.length) hidden.add(i + 1);
         break;
       }
-      if (/^-(?:c|command|e|enc|encodedcommand)[:=].+$/is.test(arg)) {
+      if (/^-(?:c|command)[:=].+$/is.test(arg)) {
+        for (let j = i; j < args.length; j++) hidden.add(j);
+        break;
+      }
+      if (/^-(?:e|enc|encodedcommand)[:=].+$/is.test(arg)) {
         hidden.add(i);
         break;
       }
+      if (
+        /^-(?:ep|ex|executionpolicy|wd|workingdirectory|w|windowstyle|if|inputformat|of|outputformat|configurationname|configurationfile|settingsfile|custompipename)$/i.test(
+          arg,
+        )
+      ) {
+        i += 1;
+        continue;
+      }
+      if (/^-(?:f|file)$/i.test(arg) || !arg.startsWith("-")) break;
     }
   }
   return hidden;

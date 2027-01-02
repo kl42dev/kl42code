@@ -321,6 +321,44 @@ describe("what agents read of a server", () => {
     ],
     ["sh", ["-cexec mcp-server --api-key s3cret"], ["<redacted>"]],
     ["cmd.exe", ["/cmcp-server --api-key s3cret"], ["<redacted>"]],
+    ["env", ["-Ssh -c", "exec mcp-server --api-key s3cret"], ["<redacted>", "<redacted>"]],
+    [
+      "env",
+      ["-S", "sh -c", "exec mcp-server --api-key s3cret"],
+      ["-S", "<redacted>", "<redacted>"],
+    ],
+    [
+      "env",
+      ["--split-string=sh -c", "exec mcp-server --api-key s3cret"],
+      ["<redacted>", "<redacted>"],
+    ],
+    ["sh", ["launcher.sh", "-config=fixture"], ["launcher.sh", "-config=fixture"]],
+    [
+      "sh",
+      ["-o", "errexit", "launcher.sh", "-config=fixture"],
+      ["-o", "errexit", "launcher.sh", "-config=fixture"],
+    ],
+    [
+      "sh",
+      ["-o", "errexit", "-c", "exec mcp-server --api-key s3cret"],
+      ["-o", "errexit", "-c", "<redacted>"],
+    ],
+    [
+      "sh",
+      ["-co", "errexit", "exec mcp-server --api-key s3cret"],
+      ["-co", "errexit", "<redacted>"],
+    ],
+    ["cmd.exe", ["launcher.bat", "/config=fixture"], ["launcher.bat", "/config=fixture"]],
+    [
+      "pwsh",
+      ["-File", "launcher.ps1", "-Command:status"],
+      ["-File", "launcher.ps1", "-Command:status"],
+    ],
+    [
+      "pwsh",
+      ["-ExecutionPolicy", "Bypass", "-Command", "mcp-server --api-key s3cret"],
+      ["-ExecutionPolicy", "Bypass", "-Command", "<redacted>"],
+    ],
   ] as const)("redacts inline shell command strings for %s %j", (command, args, shown) => {
     expect(agentSafeMcpServer({ type: "stdio", command, args, env: [] })).toMatchObject({
       command,
