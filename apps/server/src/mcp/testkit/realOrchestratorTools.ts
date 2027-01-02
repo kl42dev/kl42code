@@ -72,7 +72,11 @@ const layerOrchestrator = Layer.mergeAll(
   ProviderReplayHarness.layerWithRegistry(
     { name: "mcp-tools" },
     ProviderAdapterRegistry.layerFromAdapters([adapter]),
-    { databaseLayer: layerDatabase, runEffectWorker: false },
+    {
+      databaseLayer: layerDatabase,
+      runEffectWorker: false,
+      serverSettings: { captainsEnabled: true },
+    },
   ),
 );
 export const layerOrchestration = ThreadManagement.layer.pipe(
@@ -139,6 +143,7 @@ const layerTools = (doubles: ToolDoubles) =>
   Layer.mergeAll(
     McpHttpServer.layerOrchestratorToolkit,
     McpHttpServer.layerThreadToolkit,
+    McpHttpServer.layerMessageToolkit,
     McpHttpServer.layerProjectRegistration,
   ).pipe(
     Layer.provide(DocumentText.layer.pipe(Layer.provideMerge(NodeServices.layer))),

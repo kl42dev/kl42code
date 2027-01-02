@@ -97,6 +97,7 @@ const context = {
   cwd: "/work/tools",
   projectPresent: true,
   delegated: false,
+  captain: false,
   extensionActivityCount: null,
   toolkitPolicySummary: undefined,
 } satisfies ProjectionStore.ThreadToolsContext;
@@ -202,6 +203,36 @@ it.effect("restricts provider evidence to sessions with every owner scope", () =
           Effect.succeed({
             driver: ProviderDriverKind.make("claudeAgent"),
             backgroundWait: true,
+          }),
+      }),
+    ),
+  ),
+);
+
+it.effect("shows a captain the tools it is left with", () =>
+  Effect.gen(function* () {
+    const service = yield* ThreadToolsService.ThreadToolsService;
+    const snapshot = yield* service.read({ threadId }, owner);
+    expect(snapshot.attachment).toMatchObject({ issued: { captain: "granted" } });
+    const names = snapshot.groups.flatMap((group) => group.tools.map((tool) => tool.name));
+    expect(names).toEqual(
+      expect.arrayContaining(["message_user", "user_status_update", "t3_captain_thread"]),
+    );
+    for (const withheld of ["create_threads", "t3_thread_launch", "preview_open"]) {
+      expect(names).not.toContain(withheld);
+    }
+    expect(Buffer.byteLength(JSON.stringify(encode(snapshot)))).toBeLessThanOrEqual(32 * 1024);
+  }).pipe(
+    Effect.provide(
+      layerTest({
+        findThread: () => Effect.succeed({ ...context, captain: true }),
+        peekAttachment: () =>
+          Effect.succeed({
+            incarnation: 42,
+            driver: ProviderDriverKind.make("claudeAgent"),
+            capabilities: new Set(["orchestration", "captain"]),
+            evidenceCredentialId: undefined,
+            facts: { attachment: "attached" },
           }),
       }),
     ),

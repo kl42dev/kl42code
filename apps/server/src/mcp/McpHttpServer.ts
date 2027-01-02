@@ -49,6 +49,7 @@ import {
   toolOutcome,
 } from "../telemetry/ProviderDimensions.ts";
 import { advertisedJsonSchema, advertisedParametersSchema } from "./advertisedJsonSchema.ts";
+import { CAPTAIN_TOOL_REFUSAL, CAPTAIN_TOOLS } from "./captainTools.ts";
 import * as McpCatalogEvidence from "./McpCatalogEvidence.ts";
 import * as McpInvocationContext from "./McpInvocationContext.ts";
 import * as McpToolAccess from "./McpToolAccess.ts";
@@ -1402,7 +1403,7 @@ export const layerOrchestratorToolkit = toolkitRegistration(
 
 export const layerThreadToolkit = toolkitRegistration(ThreadToolkit, ThreadHandlers.layer);
 
-const layerMessageToolkit = toolkitRegistration(MessageToolkit, MessageHandlers.layer);
+export const layerMessageToolkit = toolkitRegistration(MessageToolkit, MessageHandlers.layer);
 
 const layerWorktreeToolkitRegistration = toolkitRegistration(
   WorktreeToolkit,
@@ -1471,17 +1472,35 @@ export const layerInProcessMcpServer = McpServer.middleware<{
   { global: true },
 ).pipe(Layer.provideMerge(McpServer.McpServer.layer));
 
+const isCaptain = Effect.map(
+  Effect.serviceOption(McpInvocationContext.McpInvocationContext),
+  Option.exists((scope) => scope.capabilities.has("captain")),
+);
+
+/** A thread that became a captain can still name a tool from its earlier turns. */
+const layerCaptainCalls = McpServer.middleware()(
+  (effect, { method, target }) =>
+    method !== "tools/call" || CAPTAIN_TOOLS.has(target)
+      ? effect
+      : Effect.flatMap(isCaptain, (captain) =>
+          captain
+            ? Effect.fail(new McpSchema.InvalidParams({ message: CAPTAIN_TOOL_REFUSAL }))
+            : effect,
+        ),
+  { global: true },
+);
+
 // A call by name still reaches the handler so it can explain the missing capability.
 const layerCapabilityListing = McpServer.visibility(
   ({ method, target }) =>
     method === "tools/list"
       ? Effect.serviceOption(McpInvocationContext.McpInvocationContext).pipe(
-          Effect.map((scope) =>
-            McpToolExposure.hasDiscoveryCapability(
-              target,
-              Option.getOrUndefined(scope)?.capabilities,
-            ),
-          ),
+          Effect.map((scope) => {
+            const capabilities = Option.getOrUndefined(scope)?.capabilities;
+            return capabilities?.has("captain")
+              ? CAPTAIN_TOOLS.has(target)
+              : McpToolExposure.hasDiscoveryCapability(target, capabilities);
+          }),
         )
       : Effect.succeed(true),
   { global: true },
@@ -1494,7 +1513,7 @@ export const layerMcpTransport = <RA, RE, RR>(registrations: Layer.Layer<RA, RE,
     path: MCP_HTTP_PATH,
     protocols: mcpProtocols,
     allowSessionTermination: true,
-    registrations: Layer.merge(registrations, layerCapabilityListing),
+    registrations: Layer.mergeAll(registrations, layerCapabilityListing, layerCaptainCalls),
   }).pipe(Layer.provide(layerMcpAuthMiddleware), Layer.provideMerge(McpCatalogEvidence.layer));
 
 /** Every tool the T3 MCP server advertises. AgentContextBudget.test.ts measures this set. */
@@ -1537,7 +1556,8 @@ const layerToolExposure = Layer.effect(
 /**
  * A provider session that sends `MCP_TOOL_EXPOSURE_HEADER: deferred` lists only
  * the direct tools and what its `tool_search` calls loaded. Calls are never
- * gated, and every other client lists everything but `tool_search`.
+ * gated, and every other client lists everything but `tool_search`. A captain lists its own short
+ * set, however its client loads tools.
  */
 const layerDeferredListing = McpServer.visibility(
   Effect.gen(function* () {
@@ -1550,7 +1570,9 @@ const layerDeferredListing = McpServer.visibility(
       const invocation = Option.getOrUndefined(scope);
       const providerSessionId = invocation?.thread?.providerSessionId;
       const deferred =
-        headers[MCP_TOOL_EXPOSURE_HEADER] === "deferred" && providerSessionId !== undefined;
+        headers[MCP_TOOL_EXPOSURE_HEADER] === "deferred" &&
+        providerSessionId !== undefined &&
+        invocation?.capabilities.has("captain") !== true;
       if (invocation !== undefined && Option.isSome(catalog)) {
         catalog.value.markListRequest(invocation, deferred ? "deferred" : "plain");
       }
