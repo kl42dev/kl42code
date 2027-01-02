@@ -51,6 +51,7 @@ import {
   createEnvironmentRpcSubscriptionAtomFamily,
   createEnvironmentSubscriptionAtomFamily,
   createRuntimeCommand,
+  provideCommandPermissionGuard,
   selectEnvironmentQueryData,
 } from "./runtime.ts";
 import { isLimitedTeamHost } from "../connection/model.ts";
@@ -2343,7 +2344,13 @@ export function createServerEnvironmentAtoms<R, E>(
       staleTimeMs: 5_000,
       refreshTrigger: ({ environmentId }) => mcpServerSettingsAtom(environmentId),
       execute: (input: EnvironmentRpcInput<typeof WS_METHODS.toolsList>) =>
-        requestGuarded(WS_METHODS.toolsList, input),
+        AtomRegistry.AtomRegistry.pipe(
+          Effect.flatMap((registry) =>
+            requestGuarded(WS_METHODS.toolsList, input).pipe(
+              provideCommandPermissionGuard(runtime, registry),
+            ),
+          ),
+        ),
     }),
     listThreadContextFiles: createEnvironmentRpcCommand(runtime, {
       label: "environment-data:thread:list-context-files",
