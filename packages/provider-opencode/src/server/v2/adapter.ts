@@ -366,6 +366,10 @@ interface ThreadState {
   unsettled: boolean;
   /** A late first start belongs to the failed prompt; only a subsequent start proves a lost end. */
   unsettledStarted: boolean;
+  /** Stopped after the stream was resubscribed: its end, and maybe its start, are still to be read. */
+  stoppedEndAhead: boolean;
+  /** The last start read may be the locally ended run's own, so that run's end may still follow. */
+  lateStart: boolean;
   /** Execution starts seen; lets a check that awaited OpenCode notice a run that began meanwhile. */
   starts: number;
   directory: string;
@@ -751,6 +755,8 @@ export function buildOpenCode2Instructions(input: {
 
 export const OPENCODE_2_STILL_STOPPING =
   "OpenCode is still stopping the previous turn. Send the message again in a moment.";
+const STOPPING_RUN_TIMEOUT = "4 seconds";
+const STOPPED_RUN_CHECK_TIMEOUT = "1 second";
 const REQUEST_REPLY_TIMEOUT = "10 seconds";
 
 const deliver = <E>(answer: Effect.Effect<void, E>) =>
@@ -979,8 +985,9 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (instanceId: Pr
     const emit = (event: ProviderAdapter.ProviderAdapterV2Event) =>
       Queue.offer(events, event).pipe(Effect.asVoid);
     const ownerOf = (sessionId: string) => childOwners.get(sessionId) ?? threads.get(sessionId);
-    const markUnsettled = (state: ThreadState) => {
+    const markUnsettled = (state: ThreadState, stoppedEndAhead = false) => {
       state.unsettled = true;
+      state.stoppedEndAhead = stoppedEndAhead;
       state.unsettledStarted = busy.has(state.sessionId);
     };
 
@@ -1001,6 +1008,8 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (instanceId: Pr
       model: undefined,
       unsettled: false,
       unsettledStarted: false,
+      stoppedEndAhead: false,
+      lateStart: false,
       starts: 0,
       directory,
       agent: "build",
@@ -3475,14 +3484,17 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (instanceId: Pr
         ) {
           // Executions are serial: a second start proves the unsettled run lost its end.
           const state = threads.get(sessionId);
-          if (state !== undefined) state.starts += 1;
-          if (state?.unsettled === true) {
+          if (state !== undefined) {
+            state.starts += 1;
+            state.lateStart = !state.unsettledStarted;
             if (state.unsettledStarted) state.unsettled = false;
-            else state.unsettledStarted = true;
+            state.unsettledStarted = true;
           }
           busy.add(sessionId);
         } else if (event.type === "unreadable.execution.ended" || executionEnd(event.type)) {
           busy.delete(sessionId);
+          const state = threads.get(sessionId);
+          if (state !== undefined) state.unsettledStarted = true;
         }
       }
       if (event.type === "session.created" && event.data.parentID !== undefined) {
@@ -3659,6 +3671,7 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (instanceId: Pr
       }
       const turn = state.active;
       if (turn === undefined) {
+        if (started && state.unsettled && state.stoppedEndAhead) return;
         if (started && state.subagent === undefined) return yield* onWake(state);
         return;
       }
@@ -3671,6 +3684,8 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (instanceId: Pr
 
     // Terminal events are volatile; reconnects lose events and restarted servers cannot end lost executions.
     let streamFailure: string | undefined;
+    /** While reconnecting: the new stream is open, so nothing OpenCode does from here on is missed. */
+    let resubscribed = false;
     let reconnected = yield* Deferred.make<void>();
     const failAll = Effect.fnUntraced(function* (message: string) {
       streamFailure = message;
@@ -3852,7 +3867,9 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (instanceId: Pr
       const active = { ...(yield* client.session.active()) };
       for (const sessionId of busy) if (!(sessionId in active)) busy.delete(sessionId);
       for (const state of threads.values()) {
-        if (state.unsettled && !(state.sessionId in active)) state.unsettledStarted = true;
+        if (state.unsettled && !state.stoppedEndAhead && !(state.sessionId in active)) {
+          state.unsettledStarted = true;
+        }
       }
       for (const childId of strays.keys()) if (!(childId in active)) strays.delete(childId);
       for (const [sessionId, state] of running) {
@@ -3977,6 +3994,9 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (instanceId: Pr
         },
       };
       currentScope = scope;
+      resubscribed = true;
+      // A retry replaces the stream that was to bring a stopped run's end.
+      for (const state of threads.values()) state.stoppedEndAhead = false;
       yield* Scope.close(previous, Exit.void);
       // A restarted server forgot T3's MCP servers; the next turn adds them again.
       // The gap may have started a pending prompt unseen, so none may set a later wake's boundary.
@@ -4044,6 +4064,7 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (instanceId: Pr
         Effect.flatMap(() =>
           Effect.gen(function* () {
             streamFailure = "The OpenCode event stream was lost. Reconnecting.";
+            resubscribed = false;
             yield* Effect.logWarning("Lost the OpenCode event stream; reconnecting.");
             // Failures may contain URLs or response text; annotate only the tag and keep details in cause.
             const next = yield* reconnect.pipe(
@@ -4700,6 +4721,11 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (instanceId: Pr
       const wake = state.wakes.at(-1);
       if (wake?.running !== true) return;
       state.wakes.pop();
+      // The joined run's start already passed. A stopped run's late start keeps the wait, so that
+      // run's end cannot settle this turn; an idle answer clears unsettled before either is read.
+      if (state.active !== undefined && !state.unsettled && !state.lateStart) {
+        state.active.awaitingStart = false;
+      }
       yield* replay(wake);
       for (const session of sessionsOf(state).toReversed()) yield* syncRoster(session);
       yield* syncRosterAncestors(state);
@@ -5101,17 +5127,41 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (instanceId: Pr
               const afterUnsettled = state.unsettled;
               let stillStopping = false;
               if (state.unsettled) {
-                const active = yield* client.session
-                  .active()
-                  .pipe(Effect.timeout(ACTIVE_CHECK_TIMEOUT));
-                stillStopping = sessionId in active;
+                const running = client.session.active().pipe(
+                  Effect.timeout(ACTIVE_CHECK_TIMEOUT),
+                  Effect.map((active) => sessionId in active),
+                );
+                stillStopping = yield* running;
                 if (stillStopping) {
-                  yield* client.session
+                  const interrupted = yield* client.session
                     .interrupt({ sessionID: Session.ID.make(sessionId) })
-                    .pipe(Effect.timeout(INTERRUPT_TIMEOUT), Effect.ignore({ log: true }));
-                } else {
-                  state.unsettled = false;
+                    .pipe(
+                      Effect.timeout(INTERRUPT_TIMEOUT),
+                      Effect.tapError((cause) =>
+                        Effect.logWarning("Could not stop the previous OpenCode run.", cause),
+                      ),
+                      Effect.option,
+                    );
+                  // Stopped background work reports back in a run of its own, which ends moments
+                  // later. An unanswered interrupt could still hit this prompt, so that one fails.
+                  if (Option.isSome(interrupted)) {
+                    yield* Effect.sync(() => !state.unsettled).pipe(
+                      Effect.repeat({
+                        until: (ended) => ended,
+                        schedule: Schedule.spaced("50 millis"),
+                      }),
+                      Effect.timeoutOption(STOPPING_RUN_TIMEOUT),
+                    );
+                    // Without an answer the run may still be going, so this prompt fails as unsent.
+                    stillStopping =
+                      state.unsettled &&
+                      (yield* running.pipe(
+                        Effect.timeout(STOPPED_RUN_CHECK_TIMEOUT),
+                        Effect.orElseSucceed(() => true),
+                      ));
+                  }
                 }
+                if (!stillStopping) state.unsettled = false;
               }
               const begin = beginTurn(state, turnInput, afterUnsettled);
               if (stillStopping) {
@@ -5324,6 +5374,7 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (instanceId: Pr
             return;
           }
           turn.interrupted = true;
+          const sentOn = currentScope;
           const reply = yield* client.session
             .interrupt({ sessionID: Session.ID.make(sessionId) })
             .pipe(
@@ -5349,7 +5400,8 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (instanceId: Pr
             return yield* lock.withPermit(
               Effect.gen(function* () {
                 if (state.active !== turn) return;
-                markUnsettled(state);
+                // Only a stream already open when Stop was sent is sure to bring the run's end.
+                markUnsettled(state, resubscribed && currentScope === sentOn);
                 yield* finishTurn(state, { status: "interrupted" });
               }),
             );

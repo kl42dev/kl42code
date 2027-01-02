@@ -1,6 +1,7 @@
 import { noExactWork } from "./testkit/ProviderSessionManagerFixtures.ts";
 import { expect, it } from "@effect/vitest";
 import {
+  canonicalJsonDigest,
   CommandId,
   EnvironmentId,
   MessageId,
@@ -16,6 +17,7 @@ import {
   ProjectId,
   ProviderInstanceId,
   RunId,
+  RuntimeRequestId,
   ThreadId,
 } from "@t3tools/contracts";
 import * as Deferred from "effect/Deferred";
@@ -408,6 +410,91 @@ it.effect("waitForThread follows a restart continuation instead of the cut run",
       timedOut: false,
       run: { id: continuationId, status: "completed" },
     });
+  }),
+);
+
+it.effect("waitForThread ends when a run's pending question is not in the caller's cursor", () =>
+  Effect.gen(function* () {
+    const projectId = ProjectId.make("project:thread-management:wait-question");
+    const threadId = ThreadId.make("thread:thread-management:wait-question");
+    const runId = RunId.make("run:thread-management:wait-question");
+    const requestId = RuntimeRequestId.make("request:question");
+    const subscribed = yield* Deferred.make<void>();
+    const events = yield* Queue.unbounded<OrchestrationV2StoredEvent>();
+    const question = (id: RuntimeRequestId, nodeId: string, type: "live" | "stale") => ({
+      id,
+      nodeId,
+      kind: "user_input",
+      status: "pending",
+      responseCapability: { type },
+    });
+    // Neither a stale question nor one of another run blocks the run waited for.
+    let runtimeRequests = [
+      question(RuntimeRequestId.make("request:stale"), "node:active", "stale"),
+      question(RuntimeRequestId.make("request:other"), "node:other", "live"),
+    ];
+    const layerTest = ThreadManagementService.layer.pipe(
+      Layer.provide(Layer.mock(ProviderSessionManager.ProviderSessionManagerV2)(noExactWork)),
+      Layer.provide(
+        Layer.mock(Orchestrator.OrchestratorV2)({
+          getThreadEventSequence: () => Effect.succeed(0),
+          restartContinuationPending: () => Effect.succeed(false),
+          streamStoredEventsFrom: (input) =>
+            input?.eventType === "runtime-request.updated"
+              ? Stream.fromEffect(Deferred.succeed(subscribed, undefined)).pipe(
+                  Stream.drain,
+                  Stream.concat(Stream.fromQueue(events)),
+                )
+              : Stream.never,
+          getThreadRecords: () =>
+            Effect.sync(
+              () =>
+                ({
+                  thread: { id: threadId, projectId, deletedAt: null },
+                  runs: [{ id: runId, ordinal: 1, status: "running" }],
+                  messages: [],
+                  nodes: [
+                    { id: "node:active", runId },
+                    { id: "node:other", runId: "run:other" },
+                  ],
+                  runtimeRequests,
+                }) as unknown as OrchestrationV2ThreadProjection,
+            ),
+        }),
+      ),
+      Layer.provide(ServerSettings.layerTest()),
+      Layer.provide(layerReceiptsTest),
+    );
+    const service = yield* ThreadManagementService.ThreadManagementService.pipe(
+      Effect.provide(layerTest),
+    );
+    const wait = (known: ReadonlyArray<string>) =>
+      service.waitForThread({
+        projectId,
+        threadId,
+        runId,
+        timeoutMs: 60_000,
+        questionCursor: canonicalJsonDigest(known),
+      });
+    const fiber = yield* wait([]).pipe(Effect.forkChild);
+    yield* Effect.raceFirst(Deferred.await(subscribed), Fiber.await(fiber));
+    runtimeRequests = [...runtimeRequests, question(requestId, "node:active", "live")];
+    yield* Queue.offer(events, {
+      sequence: 1,
+      event: { threadId, type: "runtime-request.updated", payload: {} },
+    } as unknown as OrchestrationV2StoredEvent);
+    expect(yield* Fiber.join(fiber)).toMatchObject({
+      timedOut: false,
+      run: { id: runId, status: "running" },
+      pendingQuestionRequestIds: [requestId],
+    });
+
+    // A caller that already knows the question keeps waiting.
+    const known = yield* wait([requestId]).pipe(Effect.forkChild);
+    yield* TestClock.adjust("1 minute");
+    const result = yield* Fiber.join(known);
+    expect(result.timedOut).toBe(true);
+    expect(result).not.toHaveProperty("pendingQuestionRequestIds");
   }),
 );
 

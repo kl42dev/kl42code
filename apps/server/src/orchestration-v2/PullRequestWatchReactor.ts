@@ -169,6 +169,9 @@ const snapshotFingerprint = ({ link }: WatchTarget) => {
       ].join(" ");
 };
 
+const savedAsEnded = ({ snapshot }: ThreadPullRequestLink) =>
+  snapshot !== null && snapshot.state !== "open";
+
 function planRead(
   group: WatchGroup,
   last: LastRead | undefined,
@@ -788,20 +791,21 @@ export const make = Effect.gen(function* () {
     });
   });
 
-  /** Every watch, or with `changed`, only that pull request's after its host reported a change. */
-  // The sweep and change reads each name their own span.
-  const pass = Effect.fnUntraced(function* (changed: string | undefined) {
+  /** Every watch, those saved as merged or closed, or one pull request's after its host reported a change. */
+  // Each trigger names its own span.
+  const pass = Effect.fnUntraced(function* (trigger: "sweep" | "ended" | { pullRequest: string }) {
     held = [];
     const threads = yield* projections.getThreadsWithPullRequests();
     const targets = threads.flatMap((thread) =>
       visibleThreadPullRequests(thread.pullRequests ?? []).flatMap((link) =>
         link.watch === undefined ||
-        (changed !== undefined && threadPullRequestKeyOf(link) !== changed)
+        (trigger === "ended" && !savedAsEnded(link)) ||
+        (typeof trigger === "object" && threadPullRequestKeyOf(link) !== trigger.pullRequest)
           ? []
           : [{ thread, link, watch: link.watch }],
       ),
     );
-    if (changed === undefined) {
+    if (trigger === "sweep") {
       const present = new Set(targets.map(lifeKey));
       yield* Effect.forEach(
         [...lives].filter(([key]) => !present.has(key)),
@@ -827,7 +831,7 @@ export const make = Effect.gen(function* () {
       targets: members,
       fingerprint: [...new Set(members.map(snapshotFingerprint))].toSorted().join("\n"),
     }));
-    if (changed === undefined) {
+    if (trigger === "sweep") {
       currentGroups = groups;
       for (const cache of [readFailures, lastReads, threadTails]) {
         for (const key of cache.keys()) if (!byPullRequest.has(key)) cache.delete(key);
@@ -854,7 +858,7 @@ export const make = Effect.gen(function* () {
       groups,
       (group) =>
         // The host just reported a change, so a cached fingerprint may predate it.
-        (changed === undefined
+        (trigger === "sweep"
           ? Effect.void
           : pullRequests.invalidate({ reference: referenceOf(group) })
         ).pipe(
@@ -862,7 +866,7 @@ export const make = Effect.gen(function* () {
           Effect.tap((fingerprint) => {
             const last = lastReads.get(group.key);
             // Open pull request views refresh only when the host state moved.
-            return changed !== undefined &&
+            return trigger !== "sweep" &&
               fingerprint !== null &&
               fingerprint !== "paused" &&
               (last === undefined ||
@@ -888,7 +892,7 @@ export const make = Effect.gen(function* () {
     yield* sendHeld;
   }, passes.withPermit);
 
-  const sweep = pass(undefined).pipe(
+  const sweep = pass("sweep").pipe(
     Effect.catchCause(logFailure("pull request watch sweep failed", {})),
     Effect.withSpan("PullRequestWatchReactor.sweep"),
   );
@@ -896,7 +900,7 @@ export const make = Effect.gen(function* () {
   const pullRequestOf = (group: WatchGroup) => threadPullRequestKeyOf(group.targets[0]!.link);
 
   const readOnChange = (pullRequest: string) =>
-    pass(pullRequest).pipe(
+    pass({ pullRequest }).pipe(
       Effect.catchCause(logFailure("pull request watch change read failed", { pullRequest })),
       Effect.withSpan("PullRequestWatchReactor.readOnChange"),
     );
@@ -1004,6 +1008,26 @@ export const make = Effect.gen(function* () {
         );
         return Effect.forEach(new Set(unread), readOnChange, { discard: true });
       }).pipe(Effect.catchCause(logFailure("pull request watch event stream failed", {}))),
+    );
+    // The sidebar shows a merge or close once the sync saves it, so its wake must not wait for a
+    // sweep. The layers of a merged stack are saved moments apart and share one wake.
+    yield* forkParked(
+      engine.streamDomainEvents.pipe(
+        Stream.filter(
+          (event) =>
+            event.type === "thread.pull-request-link-updated" &&
+            event.payload.watch !== undefined &&
+            savedAsEnded(event.payload),
+        ),
+        Stream.debounce("1 second"),
+        Stream.runForEach(() =>
+          pass("ended").pipe(
+            Effect.catchCause(logFailure("pull request watch ended pass failed", {})),
+            Effect.withSpan("PullRequestWatchReactor.ended"),
+          ),
+        ),
+        Effect.catchCause(logFailure("pull request watch ended stream failed", {})),
+      ),
     );
     yield* forkParked(
       sweep.pipe(

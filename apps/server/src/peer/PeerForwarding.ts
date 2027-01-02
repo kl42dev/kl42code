@@ -75,6 +75,7 @@ export class PeerForwarding extends Context.Service<
       scope: Scope,
       environmentId: EnvironmentId,
       input: OrchestratorMcpThreadWaitInput,
+      questionCursor?: string,
     ) => Effect.Effect<OrchestratorMcpThreadWaitResult, OrchestratorMcpFailure>;
     /** The environments this one links to, as an agent sees them. */
     readonly links: (
@@ -191,6 +192,7 @@ const make = Effect.gen(function* () {
     options?: {
       readonly requiredCapability?: keyof ExecutionEnvironmentCapabilities;
       readonly decodeFailureMessage?: string;
+      readonly questionCursor?: string | undefined;
     },
   ) {
     const { caller, limits } = yield* forwardingCaller(scope);
@@ -229,6 +231,7 @@ const make = Effect.gen(function* () {
       ...(inherited ? { inherited } : {}),
       environmentId,
       tool: toolName,
+      questionCursor: options?.questionCursor,
       arguments: args,
       limits,
       ...(sender === undefined ? {} : { sender }),
@@ -266,7 +269,12 @@ const make = Effect.gen(function* () {
       input,
     );
 
-  const waitForThread: PeerForwarding["Service"]["waitForThread"] = (scope, environmentId, input) =>
+  const waitForThread: PeerForwarding["Service"]["waitForThread"] = (
+    scope,
+    environmentId,
+    input,
+    questionCursor,
+  ) =>
     forward<OrchestratorMcpThreadWaitResult>(
       scope,
       "t3_thread_wait",
@@ -280,6 +288,7 @@ const make = Effect.gen(function* () {
           Math.max(1, input.timeoutMs ?? DEFAULT_WAIT_TIMEOUT_MS),
         ),
       },
+      { questionCursor },
     );
 
   // While the beta is off, agents start nothing over links. Tasks already running there keep
