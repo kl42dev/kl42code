@@ -109,4 +109,13 @@ describe("thread undo notice", () => {
     expect(add).toHaveBeenCalledOnce();
     expect(announce).not.toHaveBeenCalled();
   });
+
+  it("counts every thread of one move, and only those its undo restored", async () => {
+    const { options } = setup();
+    showThreadUndoNotice({ ...options, action: "MovedToCaptain", count: 3, undo: async () => 2 });
+    expect(notice().count).toBe(3);
+    vi.mocked(announce).mockClear();
+    await notice().undo();
+    expect(announce).toHaveBeenCalledExactlyOnceWith("Undid the move of 2 threads");
+  });
 });

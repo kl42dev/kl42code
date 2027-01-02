@@ -24,6 +24,8 @@ import {
   squashAtomCommandFailure,
 } from "./runtime.ts";
 import { type CaptainWorker, isAnsweringChildQuestion } from "./threadShell.ts";
+
+export type { CaptainWorker };
 import * as ThreadUndo from "./threadUndo.ts";
 
 /** Labs turns captains on per environment, so a menu asks the one its thread lives in. */
@@ -107,7 +109,9 @@ export async function moveThreadsWithOneUndo(
     readonly showUndo: (notice: {
       readonly action: "MovedToCaptain" | "RemovedFromCaptain";
       readonly claim: ReturnType<typeof ThreadUndo.begin>;
-      readonly undo: () => Promise<void>;
+      /** Resolves to the number of threads that went back. Failures went to `failed`. */
+      readonly undo: () => Promise<number>;
+      readonly count: number;
     }) => void;
   },
 ): Promise<void> {
@@ -137,11 +141,13 @@ export async function moveThreadsWithOneUndo(
         for (const { claim } of live) claim.finish();
       },
     },
+    count: live.length,
     undo: async () => {
-      await send(
+      const undone = await send(
         live.map(({ thread }) => thread),
         "to" in move ? { from: move.to } : { to: move.from },
       );
+      return undone.size;
     },
   });
 }

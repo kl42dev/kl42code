@@ -1006,6 +1006,28 @@ export function resolveSidebarRowStatus(
   return hasUnseenRunFailure(thread) ? status : "ready";
 }
 
+/**
+ * A captain's row: what its threads need from the user outranks its own work, and it still works
+ * between its turns while they do.
+ */
+export function resolveCaptainRowStatus(
+  captain: ThreadStatusInput & SidebarThreadStatusInput,
+  needsYou: ReadonlyArray<Pick<SidebarThreadSummary, "hasPendingApprovals">>,
+  workingCount: number,
+): SidebarThreadStatus {
+  const status = resolveSidebarRowStatus({
+    ...captain,
+    // A question the captain still answers itself is not one for the user.
+    pendingSubagentRequest:
+      needsYou.length === 0
+        ? null
+        : needsYou.some((thread) => thread.hasPendingApprovals)
+          ? "approval"
+          : "user_input",
+  });
+  return workingCount > 0 && (status === "waiting" || status === "ready") ? "working" : status;
+}
+
 /** What the window title says the open thread is doing, in the words its announcer uses. */
 export function resolveWindowTitleThreadStatus(
   thread: SidebarThreadStatusInput,

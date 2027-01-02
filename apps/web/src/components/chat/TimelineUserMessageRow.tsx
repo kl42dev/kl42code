@@ -89,6 +89,7 @@ import { WorkflowOpeningBlock } from "./WorkflowOpeningBlock";
 import { useTallEnoughToFold } from "./useTallEnoughToFold";
 import { TimelineRowCtx, TimelineRowActivityCtx, type TimelineRow } from "./timelineRowContext";
 import {
+  CaptainTimelineContext,
   MESSAGE_HEADING_LEVEL,
   MessageAuthorHeading,
   TimelineRowTimestamp,
@@ -1149,6 +1150,8 @@ function UserMessageIntentMarker({
   readonly unread: boolean;
 }) {
   const gt = useGT();
+  // A captain reads every message at once, so its chat does not say so each time.
+  if (use(CaptainTimelineContext)) return null;
   return (
     <Tooltip>
       <TooltipTrigger

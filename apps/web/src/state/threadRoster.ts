@@ -25,6 +25,7 @@ import { useAtomCommand } from "./use-atom-command";
 const threadRoster = createThreadRosterAtoms({
   threadOutlineAtom: environmentThreadDetails.threadOutlineAtom,
   quietThreadShellAtom: environmentThreadShells.quietThreadShellAtom,
+  lineageChildrenAtom: environmentThreadShells.lineageChildrenAtom,
   hiddenThreadKeysAtom: environmentThreadShells.hiddenThreadKeysAtom,
   anyEnvironmentHidingAtom: environmentThreadShells.anyEnvironmentHidingAtom,
   catalogValueAtom: environmentCatalog.catalogValueAtom,

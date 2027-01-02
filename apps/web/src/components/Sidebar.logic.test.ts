@@ -21,6 +21,7 @@ import {
   orderItemsByPreferredIds,
   pinOrderKeyBetween,
   resolveSidebarSweepKeys,
+  resolveCaptainRowStatus,
   resolveSidebarRowStatus,
   resolveSidebarThreadStatus,
   resolveThreadStatusPill,
@@ -367,6 +368,25 @@ describe("resolveSidebarRowStatus", () => {
     expect(hasUnseenCompletion(opened)).toBe(false);
     // A runtime failure without a failed run has no date, so a visit cannot settle it.
     expect(resolveSidebarRowStatus({ ...opened, latestRun: null })).toBe("failed");
+  });
+
+  it("shows what a captain's threads need before its own state", () => {
+    const captain = {
+      ...failed,
+      runtime: null,
+      latestRun: null,
+      lastVisitedAt: undefined,
+      // One of its threads asks, and the captain may still answer that itself.
+      pendingSubagentRequest: "user_input" as const,
+    };
+    const question = { hasPendingApprovals: false };
+    expect(resolveCaptainRowStatus(captain, [], 0)).toBe("ready");
+    expect(resolveCaptainRowStatus(captain, [], 2)).toBe("working");
+    expect(resolveCaptainRowStatus(captain, [question], 2)).toBe("input");
+    expect(resolveCaptainRowStatus(captain, [question, { hasPendingApprovals: true }], 2)).toBe(
+      "approval",
+    );
+    expect(resolveCaptainRowStatus({ ...captain, runtime: failedRuntime }, [], 2)).toBe("failed");
   });
 
   it("does not show a stopped run as an unseen completion", () => {

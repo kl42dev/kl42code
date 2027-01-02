@@ -26,7 +26,14 @@ import {
 } from "./keybindings";
 
 export type ComposerTriggerKind = "path" | "pull-request" | "slash-command" | "skill";
-export type ComposerSlashCommand = "model" | "plan" | "default" | "side" | "btw" | "clear";
+export type ComposerSlashCommand =
+  | "model"
+  | "plan"
+  | "default"
+  | "side"
+  | "btw"
+  | "clear"
+  | "captain";
 export type ComposerSubmissionIntent = "foreground" | "background" | "alternate";
 
 export interface ComposerTrigger {
@@ -363,3 +370,20 @@ export function extendReplacementRangeForTrailingSpace(
 }
 
 export { replaceTextRange } from "@t3tools/shared/composerTrigger";
+
+/**
+ * Runs a command picked from the menu and takes its text out of the prompt once it was accepted.
+ * A refused command stays, so the user can send it again.
+ */
+export async function runPickedCommand(
+  inFlight: { current: boolean },
+  run: () => Promise<boolean>,
+  removeText: () => void,
+): Promise<void> {
+  if (inFlight.current) return;
+  inFlight.current = true;
+  const accepted = await run().finally(() => {
+    inFlight.current = false;
+  });
+  if (accepted) removeText();
+}

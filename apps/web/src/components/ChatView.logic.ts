@@ -18,7 +18,13 @@ import type { SetStateAction } from "react";
 import { applyClaudePromptEffortPrefix, resolvePromptInjectedEffort } from "@t3tools/shared/model";
 import { getProviderModelCapabilities } from "../providerModels";
 import { sanitizeThreadErrorMessage, thrownErrorMessage } from "@t3tools/client-runtime/errors";
-import type { EnvironmentThread, ThreadStructure } from "@t3tools/client-runtime/state/shell";
+import { captainMenuState } from "@t3tools/client-runtime/state/captain";
+import { threadRuntimeCanArchive } from "@t3tools/client-runtime/state/models";
+import type {
+  EnvironmentThread,
+  EnvironmentThreadShell,
+  ThreadStructure,
+} from "@t3tools/client-runtime/state/shell";
 import {
   ANTIGRAVITY_DEFAULT_MODEL,
   PROVIDER_SEND_TURN_MAX_ATTACHMENTS,
@@ -1705,7 +1711,8 @@ export function deriveAvailableRevertTurnCounts(projection: ThreadStructure | nu
     }
   }
   for (const run of projection.runs) {
-    if (run.activeAttemptId === null) continue;
+    // A provider that rewinds its own thread leaves checkpoints without a snapshot as they are.
+    if (run.status === "rolled_back" || run.activeAttemptId === null) continue;
     const attempt = attemptsById.get(run.activeAttemptId);
     const providerTurn =
       latestTurnByAttempt.get(run.activeAttemptId) ??
@@ -1723,4 +1730,27 @@ export function isThreadEnvironmentLocked(input: {
   readonly activeProviderThreadId: ProviderThreadId | null;
 }): boolean {
   return input.messageCount > 0 || input.hasRuntime || input.activeProviderThreadId !== null;
+}
+
+/**
+ * Whether `/captain` can run here. "busy" is a thread that can become a captain once its agent is
+ * done: the role comes with the agent session, so it changes only between turns.
+ */
+export function resolveCaptainCommand(input: {
+  readonly thread:
+    | "draft"
+    | Pick<EnvironmentThreadShell, "captain" | "lineage" | "delegatedFrom" | "runtime">
+    | null;
+  readonly hasUnfinishedRuns?: boolean;
+  readonly startsAsCaptain: boolean;
+  readonly captainsEnabled: boolean;
+  readonly canOperate: boolean;
+}): "ready" | "busy" | null {
+  const { thread, captainsEnabled } = input;
+  if (!input.canOperate) return null;
+  if (thread === "draft") return captainsEnabled && !input.startsAsCaptain ? "ready" : null;
+  if (thread === null || captainMenuState(thread, captainsEnabled) !== false) return null;
+  return input.hasUnfinishedRuns !== true && threadRuntimeCanArchive(thread.runtime)
+    ? "ready"
+    : "busy";
 }

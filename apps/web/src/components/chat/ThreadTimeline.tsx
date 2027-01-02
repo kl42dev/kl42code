@@ -1,4 +1,9 @@
-import type { ScopedThreadRef } from "@t3tools/contracts";
+import {
+  type CaptainCounts,
+  captainStatus,
+  selectCaptainConversation,
+} from "@t3tools/client-runtime/state/captain";
+import type { ScopedThreadRef, ThreadCaptain } from "@t3tools/contracts";
 import { type ComponentProps, useLayoutEffect } from "react";
 import { useIncrementalTimelineEntries } from "../../hooks/useIncrementalTimelineEntries";
 import type { TimelineEntriesInput, TimelineEntry } from "../../session-logic";
@@ -9,7 +14,9 @@ import {
   resolveThreadSwitchTimeline,
   timelineHasEphemeralPreviewUrls,
 } from "../ChatView.logic";
+import { CaptainStatusLine } from "./CaptainStatusLine";
 import { MessagesTimeline } from "./MessagesTimeline";
+import { CaptainTimelineContext } from "./TimelineRowParts";
 
 /**
  * The timeline with the streamed text. ChatView reads the thread through its quiet
@@ -24,6 +31,10 @@ export function ThreadTimeline({
   activeThreadKey,
   syncing,
   detailLoading,
+  captain,
+  captainWorking,
+  captainCounts,
+  onShowCaptainActivity,
   ...timelineProps
 }: Omit<ComponentProps<typeof MessagesTimeline>, "timelineEntries"> & {
   /** Null until the thread's detail may load; see resolveThreadDetailRef. */
@@ -34,8 +45,24 @@ export function ThreadTimeline({
   activeThreadKey: string | null;
   syncing: boolean;
   detailLoading: boolean;
+  /** Set while the thread is a captain whose work stays hidden. */
+  captain: ThreadCaptain | null;
+  captainWorking: boolean;
+  captainCounts: CaptainCounts;
+  onShowCaptainActivity: () => void;
 }) {
-  const visibleTurnItems = useTimelineVisibleTurnItems(threadDetailRef);
+  const allTurnItems = useTimelineVisibleTurnItems(threadDetailRef);
+  const visibleTurnItems = selectCaptainConversation(allTurnItems, captain);
+  const status =
+    captain === null || detailLoading
+      ? null
+      : captainStatus({
+          rows: allTurnItems,
+          shown: visibleTurnItems,
+          sending: entriesInput.optimisticMessages.length > 0 && captainWorking,
+          working: captainWorking,
+          counts: captainCounts,
+        });
   const serverEntries = useIncrementalTimelineEntries(activeThreadKey, {
     ...entriesInput,
     visibleTurnItems,
@@ -55,6 +82,22 @@ export function ThreadTimeline({
     rememberReadyThreadTimeline({ threadKey: activeThreadKey, entries });
   }, [activeThreadKey, detailLoading, entries]);
   return (
-    <MessagesTimeline {...timelineProps} syncing={syncing} timelineEntries={displayedEntries} />
+    <CaptainTimelineContext value={captain !== null}>
+      <MessagesTimeline
+        {...timelineProps}
+        {...(status === null
+          ? {}
+          : {
+              footer: (
+                <>
+                  <CaptainStatusLine status={status} onShowActivity={onShowCaptainActivity} />
+                  {timelineProps.footer}
+                </>
+              ),
+            })}
+        syncing={syncing}
+        timelineEntries={displayedEntries}
+      />
+    </CaptainTimelineContext>
   );
 }

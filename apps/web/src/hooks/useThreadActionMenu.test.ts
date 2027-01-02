@@ -56,6 +56,7 @@ vi.mock("../state/session", () => ({
 }));
 vi.mock("../state/presentation", () => ({ readIsTeamShare: () => false }));
 vi.mock("../state/entities", () => ({
+  readEnvironmentCaptainsEnabled: () => false,
   readEnvironmentServerConfigLoaded: () => true,
   readEnvironmentSupportsAutoSettleOptOut: () => true,
   readThreadShell: () => ({
@@ -136,6 +137,11 @@ vi.mock("./useSettings", () => ({
       confirmThreadArchive: true,
       timestampFormat: "12-hour",
     }),
+}));
+vi.mock("./useMoveToCaptain", () => ({
+  readCaptainsFor: () => [],
+  readReturningCaptainId: () => null,
+  useMoveToCaptain: () => vi.fn(),
 }));
 vi.mock("./useThreadActions", () => ({
   canTurnThreadIntoProject: () => false,

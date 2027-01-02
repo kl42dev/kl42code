@@ -34,6 +34,7 @@ import { useOrchestrationCommand } from "../state/use-orchestration-command";
 import { readIsTeamShare } from "../state/presentation";
 import { readEnvironmentScope } from "../state/session";
 import {
+  readEnvironmentCaptainsEnabled,
   readEnvironmentServerConfigLoaded,
   readEnvironmentSupportsAutoSettleOptOut,
   readThreadShell,
@@ -51,6 +52,10 @@ import { buildPhysicalToLogicalProjectKeyMap } from "../sidebarProjectGrouping";
 import { threadRuntimeCanArchive } from "@t3tools/client-runtime/state/models";
 import { useCopyToClipboard } from "./useCopyToClipboard";
 import { useStartThread } from "./useHandleNewThread";
+import { captainMenuState } from "@t3tools/client-runtime/state/captain";
+import { captainOfMenu } from "../captainText";
+import { readCaptainsFor, readReturningCaptainId, useMoveToCaptain } from "./useMoveToCaptain";
+import { useSetThreadCaptain } from "./useSetThreadCaptain";
 import { useClientSettings } from "./useSettings";
 import { canTurnThreadIntoProject, useThreadActions } from "./useThreadActions";
 
@@ -97,6 +102,8 @@ export function useThreadActionMenu(input: {
   const regenerateThreadTitle = useOrchestrationCommand(threadEnvironment.regenerateTitle, {
     reportFailure: false,
   });
+  const setThreadCaptain = useSetThreadCaptain();
+  const moveToCaptain = useMoveToCaptain();
   const startThread = useStartThread();
   const confirmThreadDelete = useClientSettings((s) => s.confirmThreadDelete);
   const confirmThreadArchive = useClientSettings((s) => s.confirmThreadArchive);
@@ -140,6 +147,7 @@ export function useThreadActionMenu(input: {
       };
       const isRegeneratingTitle = thread.titleRegeneration != null;
       const snoozePresets = resolveSnoozePresets(now, timestampFormat, threadRef.environmentId);
+      const captainThreadId = readReturningCaptainId(thread);
       const items = buildThreadActionMenuItems({
         canOperate: readEnvironmentScope(threadRef.environmentId, AuthOrchestrationOperateScope),
         isTeamShare: readIsTeamShare(threadRef.environmentId),
@@ -157,6 +165,9 @@ export function useThreadActionMenu(input: {
         snoozePresets,
         canShareWithGuest,
         canTurnIntoProject: canTurnThreadIntoProject(threadRef),
+        captain: captainMenuState(thread, readEnvironmentCaptainsEnabled(thread.environmentId)),
+        captains: readCaptainsFor([thread]),
+        canLeaveCaptain: captainThreadId !== null,
       });
       const clicked = await settlePromise(() => api.contextMenu.show(items, position));
       if (clicked._tag === "Failure" || clicked.value === null) return;
@@ -188,6 +199,11 @@ export function useThreadActionMenu(input: {
         }
         return;
       }
+      if (action.startsWith("captain:")) {
+        const captain = captainOfMenu(action, readCaptainsFor([thread]));
+        if (captain) moveToCaptain([threadRef], { to: captain.id });
+        return;
+      }
       const reportFailure = async (
         title: string,
         run: () => Promise<AtomCommandResult<unknown, unknown>>,
@@ -198,6 +214,13 @@ export function useThreadActionMenu(input: {
         }
       };
       switch (action) {
+        case "make-captain":
+        case "end-captain":
+          void setThreadCaptain(threadRef, action === "make-captain");
+          return;
+        case "leave-captain":
+          if (captainThreadId !== null) moveToCaptain([threadRef], { from: captainThreadId });
+          return;
         case "find":
           onFind?.(threadRef);
           return;

@@ -49,6 +49,7 @@ import { THREAD_FIND_BAR_RESERVED_HEIGHT } from "./chat/ThreadFindBar";
 import { useUsageLimitRecoveryBannerItem } from "./chat/UsageLimitRecoveryBanner";
 import {
   isThreadEnvironmentLocked,
+  resolveCaptainCommand,
   resolveDraftHeroState,
   resolveThreadErrorBanner,
 } from "./ChatView.logic";
@@ -72,7 +73,7 @@ import { resolveWorktreeRepositorySelection } from "@t3tools/client-runtime/stat
 import { visibleThreadPullRequests } from "@t3tools/shared/threadPullRequests";
 import type { UsageLimitSourceSnapshots } from "@t3tools/contracts";
 import { feedbackBannerItem } from "./chat/ComposerFeedback";
-import { freshSessionBannerItem } from "./chat/ComposerFreshSession";
+import { captainDraftBannerItem, freshSessionBannerItem } from "./chat/ComposerFreshSession";
 import { armFreshSession, disarmFreshSession, useFreshSessionArmed } from "./chat/freshSessionArms";
 import { useUsageLimitsPanel } from "./chat/useUsageLimitsPanel";
 import { useWorktreeSetup } from "./chat/useWorktreeSetup";
@@ -176,7 +177,7 @@ import {
   squashAtomCommandFailure,
   type AtomCommandResult,
 } from "@t3tools/client-runtime/state/runtime";
-import { AsyncResult } from "effect/reactivity";
+import { AsyncResult, Atom } from "effect/reactivity";
 import { isElectron } from "../env";
 import { useActiveThreadRef } from "../hooks/useActiveThreadRef";
 import { composerRequiresModifier } from "../composer-logic";
@@ -287,7 +288,7 @@ import { useIsTeamShare } from "~/state/presentation";
 import { useEnvironmentScope } from "~/state/session";
 import { primaryServerKeybindingsAtom, serverEnvironment } from "../state/server";
 import { hostEnvironmentIdAtom } from "../state/primaryEnvironment";
-import { threadEnvironment } from "../state/threads";
+import { environmentThreadShells, runningCaptainAtom, threadEnvironment } from "../state/threads";
 import {
   resolveProviderSkillsForCwd,
   resolveProvidersForCwd,
@@ -312,6 +313,7 @@ import {
   useThreadStatus,
   useThreadSynchronized,
   useThreadHistory,
+  useChildThreadInputs,
   useQuietThreadShell,
   useThreadCheckpointSummaries,
 } from "../state/entities";
@@ -332,6 +334,7 @@ import { useCitedHistory } from "./chat/citationProcedure";
 import type { MessagesTimelineHistoryControls } from "./chat/MessagesTimeline";
 import { ThreadTimeline } from "./chat/ThreadTimeline";
 import { NativeChildWorkDialog } from "./chat/NativeChildWorkDialog";
+import { CaptainWorkerBar } from "./chat/CaptainWorkerBar";
 import { ProviderSubagentBar } from "./chat/ProviderSubagentBar";
 import { getTriggerDisplayModelName } from "./chat/providerIconUtils";
 import { resolveScrollToEndClearance } from "./composerFooterLayout";
@@ -429,7 +432,21 @@ import {
   remoteComposerStopBannerItem,
 } from "./chat/ThreadActivityBanners";
 import { ThreadNow } from "./chat/ThreadNow";
-import { threadRuntimeIsActive, type ThreadStructure } from "@t3tools/client-runtime/state/shell";
+import {
+  threadRuntimeIsActive,
+  type EnvironmentThreadShell,
+  type ThreadStructure,
+} from "@t3tools/client-runtime/state/shell";
+import {
+  canRemoveFromCaptain,
+  captainCounts,
+  type CaptainCounts,
+  type CaptainWorker,
+} from "@t3tools/client-runtime/state/captain";
+import { threadContextRecord } from "@t3tools/shared/composerContextReferences";
+import { useCaptainActivityStore } from "../captainActivityStore";
+import { useMoveToCaptain } from "../hooks/useMoveToCaptain";
+import { useSetThreadCaptain } from "../hooks/useSetThreadCaptain";
 import { useDelayedStatus } from "../hooks/useDelayedStatus";
 import { useTimelineFollow } from "./chat/useTimelineFollow";
 import {
@@ -445,6 +462,9 @@ import {
   makeThreadErrorSetter,
 } from "./ChatView.logic";
 
+const NO_CAPTAIN_WORKERS_ATOM = Atom.make<ReadonlyArray<CaptainWorker>>([]);
+const NO_RUNNING_CAPTAIN_ATOM = Atom.make<EnvironmentThreadShell | null>(null);
+const NO_CAPTAIN_COUNTS: CaptainCounts = { asks: false, needsYou: 0, working: 0 };
 const EMPTY_PROVIDERS: ServerProvider[] = [];
 const EMPTY_PROVIDER_MODELS: ServerProvider["models"] = [];
 const EMPTY_USAGE_LIMIT_SOURCES: UsageLimitSourceSnapshots = [];
@@ -912,6 +932,13 @@ export default function ChatView(props: ChatViewProps) {
   const providerSubagentStatus =
     serverProjection === null ? null : deriveProviderSubagentStatus(serverProjection);
   const sideThreadKind = serverThread === null ? null : sideThreadKindOf(serverThread.source);
+  const activeCaptain = serverThread?.captain ?? null;
+  const captainActivityShown = useCaptainActivityStore((state) => state.shown.has(routeThreadKey));
+  // Null for an ordinary thread, and for a captain whose hidden work the user asked to see.
+  const captainView = captainActivityShown ? null : activeCaptain;
+  const runningCaptain = useAtomValue(
+    routeKind === "server" ? runningCaptainAtom(routeThreadRef) : NO_RUNNING_CAPTAIN_ATOM,
+  );
   const isProviderSubagent =
     sideThreadKind !== null && sideThreadComposer(sideThreadKind) === "read-only";
   const supportsProviderSwitchingViaHandoff = threadSupportsProviderHandoff(serverProjection);
@@ -1136,6 +1163,17 @@ export default function ChatView(props: ChatViewProps) {
   );
   const browserAvailable = isPreviewSupportedInRuntime() || activeEnvironmentServerBrowser;
   const activeThreadShell = serverThread;
+  const captainRef = activeCaptain === null ? null : activeThreadRef;
+  const captainRequestThreads = useChildThreadInputs(captainRef, true);
+  const captainWorkers = useAtomValue(
+    captainRef === null
+      ? NO_CAPTAIN_WORKERS_ATOM
+      : environmentThreadShells.captainWorkersAtom(captainRef),
+  );
+  const activeCaptainCounts =
+    activeThreadShell === null
+      ? NO_CAPTAIN_COUNTS
+      : captainCounts(activeThreadShell, captainWorkers, captainRequestThreads);
   const limitRecoveryRun =
     serverRuntime?.status === "failed" && serverRuntime.lastErrorClass === "usage_limit"
       ? (activeThreadShell?.latestRun ?? null)
@@ -2880,11 +2918,69 @@ export default function ChatView(props: ChatViewProps) {
     });
   };
   // While a question or approval owns the composer, its text answers that, not the agent.
-  const freshSessionCommandAvailable =
-    freshSessionAvailable && activePendingApproval === null && pendingUserInputs.length === 0;
+  const canRunThreadCommand = activePendingApproval === null && pendingUserInputs.length === 0;
+  const freshSessionCommandAvailable = freshSessionAvailable && canRunThreadCommand;
   const toggleKeepFullHistory = () => setKeepFullHistory(routeThreadKey, !keepFullHistory);
   const toggleKeepFullHistoryStable = useStableCallback(toggleKeepFullHistory);
   const armFreshSessionStable = useStableCallback(() => armFreshSession(routeThreadKey));
+  const captainsEnabled = serverConfig?.settings.captainsEnabled === true;
+  const startsAsCaptain = isLocalDraftThread && captainsEnabled && draftThread?.captain === true;
+  const hasUnfinishedRuns =
+    isServerThread &&
+    serverProjection?.runs.some(
+      (run) =>
+        run.status === "queued" ||
+        run.status === "preparing" ||
+        run.status === "starting" ||
+        run.status === "running" ||
+        run.status === "waiting",
+    ) === true;
+  const captainCommand = canRunThreadCommand
+    ? resolveCaptainCommand({
+        thread: isLocalDraftThread ? "draft" : activeThreadShell,
+        hasUnfinishedRuns,
+        startsAsCaptain,
+        captainsEnabled,
+        canOperate: canOperateThread,
+      })
+    : null;
+  const setThreadCaptain = useSetThreadCaptain();
+  const moveToCaptain = useMoveToCaptain();
+  const becomeCaptainStable = useStableCallback(async () => {
+    if (captainCommand !== "ready") {
+      toastManager.add({
+        type: "error",
+        title: gt("Could not make this thread a captain"),
+        description: gt("Wait until the agent is done, then try again."),
+      });
+      return false;
+    }
+    if (isLocalDraftThread) {
+      setDraftThreadContext(composerDraftTarget, { captain: true });
+      return true;
+    }
+    return activeThreadRef !== null && (await setThreadCaptain(activeThreadRef, true));
+  });
+  const showCaptainActivityStable = useStableCallback(() =>
+    useCaptainActivityStore.getState().setShown(routeThreadKey, true),
+  );
+  const askCaptainStable = useStableCallback(() => {
+    if (runningCaptain === null || activeThread === undefined) return;
+    const askedRef = scopeThreadRef(runningCaptain.environmentId, runningCaptain.id);
+    useComposerDraftStore
+      .getState()
+      .addThreadContexts(
+        askedRef,
+        [threadContextRecord(scopeThreadRef(environmentId, activeThread.id), activeThread.title)],
+        { insertAtCaret: false },
+      );
+    if (
+      parentPanel !== undefined &&
+      scopedThreadKey(parentPanel.hostRef) === scopedThreadKey(askedRef)
+    ) {
+      parentPanel.focusComposer();
+    } else onOpenRelatedThreadStable(runningCaptain.id, runningCaptain.environmentId);
+  });
   const handleRestoreThreadBranch = () => {
     if (!canWriteSourceControl) return;
     if (gitStatusQuery.data?.hasWorkingTreeChanges) {
@@ -3009,6 +3105,14 @@ export default function ChatView(props: ChatViewProps) {
       freshSessionPending && activePendingApproval === null
         ? [freshSessionBannerItem(() => disarmFreshSession(routeThreadKey), messages)]
         : [];
+    const captainDraftItems = startsAsCaptain
+      ? [
+          captainDraftBannerItem(
+            () => setDraftThreadContext(composerDraftTarget, { captain: false }),
+            messages,
+          ),
+        ]
+      : [];
     if (!localCheckoutBranchMismatch || !showBranchMismatchBanner || !activeBranchMismatchKey) {
       return [
         ...feedbackBannerItems,
@@ -3020,6 +3124,7 @@ export default function ChatView(props: ChatViewProps) {
         ...usageLimitsItems,
         ...projectCloneItems,
         ...freshSessionItems,
+        ...captainDraftItems,
         ...systemComposerBannerItems,
       ];
     }
@@ -3033,6 +3138,7 @@ export default function ChatView(props: ChatViewProps) {
       ...usageLimitsItems,
       ...projectCloneItems,
       ...freshSessionItems,
+      ...captainDraftItems,
       ...systemComposerBannerItems,
       branchMismatchBannerItem(
         {
@@ -3143,6 +3249,8 @@ export default function ChatView(props: ChatViewProps) {
         composerRef.current?.isCaretAtStart() === true &&
         queuedRunsControlRef.current?.editLatest(event.repeat) === true,
       "thread.stop": ({ event }) => {
+        // Stop reaches every thread a captain runs, so there it is a button, not a stray Escape.
+        if (activeCaptain !== null) return false;
         if (!canInterruptRunningThread && modelStop === null) return false;
         if (event.repeat) return;
         if (modelStop !== null) void modelStop.press("composer");
@@ -3368,6 +3476,8 @@ export default function ChatView(props: ChatViewProps) {
     panelAnimationDurationMs,
     keepFullHistory,
     freshSessionAvailable: freshSessionCommandAvailable,
+    // A typed command that cannot run yet is refused, not sent to the agent as a message.
+    onBecomeCaptain: captainCommand === null ? undefined : becomeCaptainStable,
     resumeCompactionTokens,
     usageLimitsKey,
     usageLimitsOffered,
@@ -3528,8 +3638,13 @@ export default function ChatView(props: ChatViewProps) {
   ]);
 
   const shownThreadSyncPhase = activeEnvironmentUnavailable ? null : delayedThreadSyncPhase;
+  // A captain's own status line says what it is doing.
+  const shownWorkNow = captainView === null ? workNow : null;
   const hasThreadNow =
-    attentionNow !== null || workNow !== null || goalNow !== null || shownThreadSyncPhase !== null;
+    attentionNow !== null ||
+    shownWorkNow !== null ||
+    goalNow !== null ||
+    shownThreadSyncPhase !== null;
   // The queue control is mounted for every server thread but joins the footer only while it shows
   // something, by its own rule: an optimistic message stops counting once the server has it.
   const hasQueuedTurns =
@@ -3572,7 +3687,7 @@ export default function ChatView(props: ChatViewProps) {
         <ThreadNow
           key={routeThreadKey}
           attention={attentionNow}
-          work={workNow}
+          work={shownWorkNow}
           syncPhase={shownThreadSyncPhase}
           goal={goalNow}
         />
@@ -3636,6 +3751,7 @@ export default function ChatView(props: ChatViewProps) {
     hostRef: scopeThreadRef(environmentId, threadId),
     openToolDiff: onOpenToolDiffStable,
     runShellCommand: runSideChatShellCommandStable,
+    focusComposer: scheduleComposerFocusStable,
   };
 
   const focusRequestStatus =
@@ -3953,6 +4069,7 @@ export default function ChatView(props: ChatViewProps) {
               progressive: serverConfig?.threadFindProgressive === true,
               thread: activeThreadRef,
               enabled: threadFindEnabled,
+              captainView: captainView !== null,
             }}
             store={chatCanvasStore}
             threadRef={activeThreadRef}
@@ -4006,6 +4123,10 @@ export default function ChatView(props: ChatViewProps) {
                   activeThreadKey={activeThreadKey}
                   syncing={threadSyncPhase !== null}
                   detailLoading={threadDetailLoading}
+                  captain={captainView}
+                  captainWorking={isWorking}
+                  captainCounts={activeCaptainCounts}
+                  onShowCaptainActivity={showCaptainActivityStable}
                   citationRequest={citationRequest}
                   citationHistory={citationHistory}
                   onCiteAssistantText={citeAssistantTextStable}
@@ -4013,9 +4134,9 @@ export default function ChatView(props: ChatViewProps) {
                   {...(activeProject && !runsOutsideHostCheckout
                     ? { onRunShellCommand: parentPanel?.runShellCommand ?? runShellCommandStable }
                     : {})}
-                  isWorking={isWorking}
-                  runlessWorkActive={runlessWorkStartedAt !== null}
-                  isCompacting={isCompacting}
+                  isWorking={isWorking && captainView === null}
+                  runlessWorkActive={runlessWorkStartedAt !== null && captainView === null}
+                  isCompacting={isCompacting && captainView === null}
                   awaitingUser={
                     activePendingApproval !== null
                       ? "approval"
@@ -4196,12 +4317,29 @@ export default function ChatView(props: ChatViewProps) {
                                 }
                               />
                             ) : null}
+                            {runningCaptain !== null && composerMounted ? (
+                              <CaptainWorkerBar
+                                captainTitle={runningCaptain.title}
+                                onAsk={askCaptainStable}
+                                onRemove={
+                                  canOperateThread &&
+                                  serverThread !== null &&
+                                  canRemoveFromCaptain(serverThread.source, runningCaptain.id)
+                                    ? () =>
+                                        moveToCaptain([routeThreadRef], {
+                                          from: runningCaptain.id,
+                                        })
+                                    : undefined
+                                }
+                              />
+                            ) : null}
                             {!composerMounted ? (
                               remoteStopBanner === null ? null : (
                                 <ComposerBannerStack items={remoteStopBannerItems} detached />
                               )
                             ) : (
                               <ChatComposer
+                                isCaptain={activeCaptain !== null}
                                 canOperateThread={canOperateThread}
                                 reportedModelSelection={reportedModelSelection}
                                 multipleModelSelections={multipleModelSelections}
@@ -4274,6 +4412,9 @@ export default function ChatView(props: ChatViewProps) {
                                 sideChatDisabledReason={sideChatDisabledReason}
                                 onFreshSession={
                                   freshSessionCommandAvailable ? armFreshSessionStable : undefined
+                                }
+                                onBecomeCaptain={
+                                  captainCommand === "ready" ? becomeCaptainStable : undefined
                                 }
                                 onUsageLimitsCommand={
                                   usageLimitsOffered &&

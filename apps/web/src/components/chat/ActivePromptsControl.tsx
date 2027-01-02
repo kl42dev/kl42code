@@ -87,7 +87,9 @@ export function ActivePromptsControl({
   const unavailableLabel =
     thread && config?.settings && resolved?.unavailable ? gt("Unavailable") : undefined;
   const missingLabel = missing > 0 ? gt("{count} missing", { count: missing }) : undefined;
-  const descriptionParts = [countLabel, unavailableLabel, missingLabel].filter(
+  // A captain gets none of them itself; they go to its threads.
+  const captainHint = thread?.captain ? gt("For the threads it starts") : undefined;
+  const descriptionParts = [captainHint, countLabel, unavailableLabel, missingLabel].filter(
     (part): part is string => part !== undefined,
   );
   return (
@@ -95,12 +97,18 @@ export function ActivePromptsControl({
       size="sm"
       variant="ghost"
       onClick={onOpen}
+      multiline={captainHint !== undefined}
       aria-label={gt("Skills")}
       aria-description={descriptionParts.length > 0 ? descriptionParts.join(" · ") : undefined}
     >
       <PinIcon className={THREAD_DETAILS_PANEL_ICON_CLASS} />
       <span className={cn("min-w-0 flex-1 truncate", THREAD_DETAILS_PANEL_LABEL_CLASS)}>
         {gt("Skills")}
+        {captainHint === undefined ? null : (
+          <span className="block truncate text-2xs font-normal text-muted-foreground">
+            {captainHint}
+          </span>
+        )}
       </span>
       {missingLabel ? (
         <Badge size="sm" variant="warning" aria-label={missingLabel}>

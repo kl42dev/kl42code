@@ -26,11 +26,14 @@ export function useThreadFind({
   enabled,
   progressive = false,
   skills = EMPTY_SKILLS,
+  captainView = false,
 }: {
   thread: ScopedThreadRef | null;
   enabled: boolean;
   progressive?: boolean;
   skills?: readonly InlineSkill[];
+  /** The timeline shows a captain's conversation without its work. */
+  captainView?: boolean;
 }) {
   // Read here rather than passed in: a streamed delta re-renders only the find
   // provider, which refreshes open results from it.
@@ -61,6 +64,7 @@ export function useThreadFind({
     skills,
     progressive,
     theme,
+    captainView,
   );
   const status: "loading" | "error" | null = remote.error
     ? "error"
@@ -293,6 +297,7 @@ function useServerResults(
   skills: readonly InlineSkill[],
   progressive: boolean,
   theme: ThemeAppearance,
+  captainView: boolean,
 ) {
   const skillLabels = skills.map(({ name, displayName }) => ({ name, displayName }));
   const normalizedQuery = query.trim();
@@ -310,6 +315,7 @@ function useServerResults(
             ...(start ? { start } : {}),
             ...(offset !== 0 ? { offset } : {}),
             skills: skillLabels,
+            ...(captainView ? { captainView } : {}),
           },
         }
       : null;
@@ -325,7 +331,14 @@ function useServerResults(
   }
   const result = useEnvironmentQuery(atom);
   const key = thread
-    ? JSON.stringify([thread.environmentId, thread.threadId, normalizedQuery, skillLabels, theme])
+    ? JSON.stringify([
+        thread.environmentId,
+        thread.threadId,
+        normalizedQuery,
+        skillLabels,
+        theme,
+        captainView,
+      ])
     : null;
   const [previous, setPrevious] = useState({
     key,

@@ -103,6 +103,8 @@ interface NewThreadOptions extends NewThreadWorkspaceOptions {
   replace?: boolean;
   /** Composer text for the draft, set before it shows. A draft with user text keeps it. */
   prompt?: string;
+  /** The draft starts a captain. */
+  captain?: boolean;
   /** Linked to the thread once the draft is sent. Applies only where the prompt does. */
   issue?: ThreadLaunchIssue;
 }
@@ -261,6 +263,11 @@ function createNewThreadHandler(router: AnyRouter) {
       if (composerDraftHasUserContent(getComposerDraft(draftId))) return;
       if (options?.issue !== undefined) setDraftThreadContext(draftId, { issue: options.issue });
       if (options?.prompt !== undefined) setPrompt(draftId, options.prompt);
+    };
+    // A draft that opens again starts an ordinary thread, unless it is the one already on screen.
+    const seedCaptain = (draftId: DraftId, isOpen: boolean) => {
+      if (options?.captain === undefined && isOpen) return;
+      setDraftThreadContext(draftId, { captain: options?.captain === true });
     };
     const requestingRouteHref = router.state.location.href;
     const routeChangedSinceRequest = () => router.state.location.href !== requestingRouteHref;
@@ -508,6 +515,7 @@ function createNewThreadHandler(router: AnyRouter) {
           threadId: emptyStoredDraftThread.threadId,
         };
         seedDraft(emptyStoredDraftThread.draftId);
+        seedCaptain(emptyStoredDraftThread.draftId, isDraftAlreadyOpen);
         const routeTargetAfterWrites = getCurrentRouteTarget();
         if (
           routeTargetAfterWrites?.kind === "draft" &&
@@ -547,6 +555,7 @@ function createNewThreadHandler(router: AnyRouter) {
         ...pickExplicitWorkspaceOptions(options),
       });
       seedDraft(currentRouteTarget.draftId);
+      seedCaptain(currentRouteTarget.draftId, true);
       return Promise.resolve({
         draftId: currentRouteTarget.draftId,
         threadId: latestActiveDraftThread.threadId,
@@ -576,6 +585,7 @@ function createNewThreadHandler(router: AnyRouter) {
           ...pickExplicitWorkspaceOptions(options),
         });
         seedDraft(racedDraft.draftId);
+        seedCaptain(racedDraft.draftId, true);
         await router.navigate({
           to: "/draft/$draftId",
           params: { draftId: racedDraft.draftId },
@@ -604,6 +614,7 @@ function createNewThreadHandler(router: AnyRouter) {
         setModelSelection(draftId, modelSelectionOverride, { replaceOptions: true });
       }
       seedDraft(draftId);
+      if (options?.captain) setDraftThreadContext(draftId, { captain: true });
       await router.navigate({
         to: "/draft/$draftId",
         params: { draftId },

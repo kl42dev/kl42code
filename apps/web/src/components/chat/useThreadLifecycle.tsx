@@ -562,7 +562,10 @@ export function useThreadLifecycle(input: ThreadLifecycleInput) {
     });
   };
   const onOpenRelatedThreadStable = useStableCallback(onOpenRelatedThread);
-  const childThreadInputs = useChildThreadInputs(activeThreadRef);
+  const childThreadInputs = useChildThreadInputs(
+    activeThreadRef,
+    activeThreadShell?.captain != null,
+  );
   const childInputNow = childInputNowItem(
     {
       childThreadInputs,

@@ -24,6 +24,7 @@ import {
   formatAssistantCitationForComposer,
   isPathSuggestionCurrent,
   replaceTextRange,
+  runPickedCommand,
 } from "./composer-logic";
 import { slashCommandItemsForPromptPosition } from "./components/chat/composerSlashCommandSearch";
 import { carryDisplacedCustomAnswerIntoPrompt } from "./pendingUserInput";
@@ -645,5 +646,25 @@ describe("side chat slash commands", () => {
     expect(slashCommandItemsForPromptPosition(items, false).map((item) => item.id)).toEqual([
       "slash:model",
     ]);
+  });
+});
+
+describe("runPickedCommand", () => {
+  it.each([
+    [false, "/captain"],
+    [true, ""],
+  ])("accepted=%s leaves %j in the prompt", async (accepted, expected) => {
+    let prompt = "/captain";
+    const inFlight = { current: false };
+    const answer = Promise.withResolvers<boolean>();
+    const remove = () => {
+      prompt = "";
+    };
+    const first = runPickedCommand(inFlight, () => answer.promise, remove);
+    expect(prompt).toBe("/captain");
+    answer.resolve(accepted);
+    await first;
+    expect(prompt).toBe(expected);
+    expect(inFlight.current).toBe(false);
   });
 });

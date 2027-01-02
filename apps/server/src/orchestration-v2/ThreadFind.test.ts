@@ -1041,4 +1041,77 @@ describe("V2 history materialization", () => {
       assert.deepEqual(sizes, [1, 1, 75, 3]);
     }).pipe(Effect.provide(layerTest)),
   );
+
+  it.effect("searches what a captain's chat shows, not the work it hides", () =>
+    Effect.gen(function* () {
+      const promotedAt = DateTime.formatIso(at(50));
+      yield* createProject(projectId);
+      const created = thread(threadId, projectId);
+      assert(created.type === "thread.created");
+      yield* commit([
+        { ...created, payload: { ...created.payload, captain: { promotedAt } } },
+        run(),
+      ]);
+      const projection = yield* ProjectionStore.ProjectionStoreV2;
+      // `item` starts at minute 100 - ordinal, so ordinals over 50 are from before the promotion.
+      const sent = (id: string, ordinal: number, toolName: string): OrchestrationV2TurnItem => {
+        const {
+          text: _text,
+          messageId: _messageId,
+          streaming: _streaming,
+          ...base
+        } = item(id, ordinal, "") as Extract<
+          OrchestrationV2TurnItem,
+          { type: "assistant_message" }
+        >;
+        return {
+          ...base,
+          type: "dynamic_tool",
+          toolName,
+          input: {},
+          output: { sentMessage: "needle" },
+        } as OrchestrationV2TurnItem;
+      };
+      yield* putItems([
+        item("before", 90, "needle"),
+        item("asked", 40, "needle", "user_message"),
+        item("hidden", 30, "needle needle"),
+        // The answer stays when the question card it would fold into is hidden work.
+        item("async-answer:question", 25, "needle", "user_message"),
+        {
+          ...item("question", 26, ""),
+          type: "user_input_request",
+          requestId: RuntimeRequestId.make("question"),
+          questions: [],
+          questionAnswer: { requestId: "question", answers: {}, attachmentsByQuestionId: {} },
+        },
+        // A card from before the promotion is on screen and holds its answer.
+        item("async-answer:earlier", 80, "needle", "user_message"),
+        {
+          ...item("earlier", 81, ""),
+          type: "user_input_request",
+          requestId: RuntimeRequestId.make("earlier"),
+          questions: [],
+          questionAnswer: { requestId: "earlier", answers: {}, attachmentsByQuestionId: {} },
+        },
+        sent("reply", 20, "mcp__t3-code__message_user"),
+        sent("other-tool", 10, "mcp__t3-code__delegate_task"),
+      ]);
+      const search = (captainView: boolean) =>
+        Effect.map(projection.searchThread({ threadId, query: "needle", captainView }), (found) =>
+          found.navigation?.map(({ entryId, count }) => [entryId, count]).toSorted(),
+        );
+      assert.deepEqual(yield* search(true), [
+        ["asked", 1],
+        ["async-answer:question", 1],
+        ["before", 1],
+        ["reply", 1],
+      ]);
+      assert.deepEqual(yield* search(false), [
+        ["asked", 1],
+        ["before", 1],
+        ["hidden", 2],
+      ]);
+    }).pipe(Effect.provide(layerTest)),
+  );
 });

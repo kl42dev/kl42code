@@ -3,7 +3,11 @@ import { captureNewThreadGroupFocus } from "../../sidebarGroupFocus";
 import { thrownErrorMessage } from "@t3tools/client-runtime/errors";
 import { gatewayImageBlockReason } from "@t3tools/client-runtime/model-gateway-settings";
 import { m } from "~/i18n/messages";
-import { isClearComposerCommand, parseSideChatCommand } from "@t3tools/shared/composerTrigger";
+import {
+  isClearComposerCommand,
+  parseCaptainCommand,
+  parseSideChatCommand,
+} from "@t3tools/shared/composerTrigger";
 import { readWorktreeBaseBranch } from "../../worktreeRepositoryChoiceStore";
 import { armFreshSession, disarmFreshSession, readFreshSessionArm } from "./freshSessionArms";
 import {
@@ -101,6 +105,7 @@ import {
   previewAnnotationContextReference,
   responseContextReference,
 } from "../../lib/composerContextRecords";
+import { readEnvironmentCaptainsEnabled } from "../../state/entities";
 import { environmentServerConfigsAtom } from "../../state/server";
 import { threadEnvironment } from "../../state/threads";
 import { runMobileComposerTransition } from "./draftHeroTransition";
@@ -251,6 +256,8 @@ interface ComposerSendInput {
   readonly keepFullHistory: boolean;
   /** `/clear` can arm a fresh session on this thread. */
   readonly freshSessionAvailable: boolean;
+  /** What `/captain` does here; undefined where it is unavailable. Resolves false if refused. */
+  readonly onBecomeCaptain: (() => Promise<boolean>) | undefined;
   readonly resumeCompactionTokens: number | null;
   readonly usageLimitsKey: string | null;
   readonly usageLimitsOffered: boolean;
@@ -349,6 +356,7 @@ export function useComposerSend(input: ComposerSendInput) {
     panelAnimationDurationMs,
     keepFullHistory,
     freshSessionAvailable,
+    onBecomeCaptain,
     resumeCompactionTokens,
     usageLimitsKey,
     usageLimitsOffered,
@@ -432,7 +440,7 @@ export function useComposerSend(input: ComposerSendInput) {
     e?.preventDefault();
     // What the user pressed send on; uploads below can take a while, and a redirect must not
     // decline approvals for a draft that changed meanwhile.
-    const promptAtSend = promptRef.current;
+    let promptAtSend = promptRef.current;
     const recordNewThreadGroup = isLocalDraftThread ? captureNewThreadGroupFocus() : null;
     if (
       usageLimitsOffered &&
@@ -447,6 +455,25 @@ export function useComposerSend(input: ComposerSendInput) {
         composerRef.current?.resetCursorState();
       }
       return;
+    }
+
+    const captainCommand =
+      onBecomeCaptain && !directAnnotation && !activePendingUserInput && !queuedRunEdit.isEditing
+        ? parseCaptainCommand(promptAtSend)
+        : null;
+    if (captainCommand && onBecomeCaptain) {
+      if (sendInFlightRef.current) return;
+      sendInFlightRef.current = true;
+      const became = await onBecomeCaptain().finally(() => {
+        sendInFlightRef.current = false;
+      });
+      if (!became || promptRef.current !== promptAtSend) return;
+      // The role is set, so only the words after the command are left to send, now or on a retry.
+      promptAtSend = captainCommand.prompt;
+      promptRef.current = promptAtSend;
+      setComposerDraftPrompt(composerDraftTarget, promptAtSend);
+      composerRef.current?.resetCursorState({ cursor: promptAtSend.length });
+      if (promptAtSend === "" && !draftHasNonPromptContent(composerDraftTarget)) return;
     }
 
     const expectedRuntimeMode =
@@ -1521,6 +1548,11 @@ export function useComposerSend(input: ComposerSendInput) {
     let backgroundDraftOpened = false;
     let turnStartSucceeded = false;
     if (failure === null && turnAttachmentsResult._tag === "Success") {
+      // Read live: a `/captain` in this same send set it after the last render.
+      const startsAsCaptain =
+        draftId !== null &&
+        useComposerDraftStore.getState().getDraftSession(draftId)?.captain === true &&
+        readEnvironmentCaptainsEnabled(environmentId);
       // Read the live session, not the render snapshot: the draft is finalized away once the
       // thread exists.
       const draftSession =
@@ -1542,6 +1574,7 @@ export function useComposerSend(input: ComposerSendInput) {
                       branch: activeThreadBranch,
                       worktreePath: activeThread.worktreePath,
                       createdAt: activeThread.createdAt,
+                      ...(startsAsCaptain ? { captain: true } : {}),
                       ...draftLaunchIssues(draftSession?.issue, outgoingMessageText),
                     },
                   }

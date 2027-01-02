@@ -5337,6 +5337,8 @@ export class OrchestrationGetWorkflowScriptError extends Schema.TaggedError<Orch
 
 export const OrchestrationV2SearchThreadInput = Schema.Struct({
   threadId: ThreadId,
+  /** Searches what a captain's chat shows, without the work it hides. */
+  captainView: Schema.optionalKey(Schema.Boolean),
   theme: Schema.optionalKey(Schema.Literals(["dark", "light"])),
   skills: Schema.optionalKey(
     Schema.Array(

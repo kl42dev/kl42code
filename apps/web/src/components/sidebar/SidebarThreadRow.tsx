@@ -53,6 +53,7 @@ import {
   PinIcon,
   PinOffIcon,
   ShieldQuestionIcon,
+  ShipWheelIcon,
   SquarePenIcon,
   TerminalIcon,
   Undo2Icon,
@@ -93,6 +94,7 @@ import {
   hasUnseenCompletion,
   resolveSidebarRowAccessibility,
   type SidebarDropVerb,
+  resolveCaptainRowStatus,
   resolveSidebarRowStatus,
   resolveThreadLastVisitedAt,
   shouldRecedeSidebarThread,
@@ -115,7 +117,16 @@ import {
   ThreadSearchPullRequestNumber,
 } from "../ThreadStatusIndicators";
 import { pickSnoozePreset, resolveSnoozePresets, type SnoozePreset } from "../Sidebar.snooze";
-import { useThreadShell } from "../../state/entities";
+import { useAtomValue } from "@effect/atom-react";
+import {
+  captainCounts,
+  captainWorkingSince,
+  type CaptainWorker,
+} from "@t3tools/client-runtime/state/captain";
+import { Atom } from "effect/reactivity";
+import { captainCountsText } from "../../captainText";
+import { environmentThreadShells } from "../../state/threads";
+import { useChildThreadInputs, useThreadShell } from "../../state/entities";
 import { ProjectFavicon, type ProjectFaviconProject } from "../ProjectFavicon";
 import { ThreadSearchMatchExcerpt } from "../ThreadSearchMatch";
 import { makeWorkspaceFileDropHandlers } from "../chat/workspaceFileDrop";
@@ -304,6 +315,11 @@ function SidebarThreadTooltip({
           ) : null
         }
       >
+        {thread.captain?.status ? (
+          <div className="text-foreground/75" dir={textDirection(thread.captain.status)}>
+            {thread.captain.status}
+          </div>
+        ) : null}
         {projectDisplayName ? (
           <div className="flex min-w-0 items-center gap-2">
             {project ? <ProjectFavicon project={project} className="size-3 shrink-0" /> : null}
@@ -676,6 +692,8 @@ function ThreadRenameInput(props: {
   );
 }
 
+const NO_CAPTAIN_WORKERS_ATOM = Atom.make<ReadonlyArray<CaptainWorker>>([]);
+
 const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThreadRowProps) {
   const gt = useGT();
   const messages = useMessages();
@@ -702,6 +720,7 @@ const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThreadRowP
     variant,
     variantAction,
   } = props;
+  const isCaptain = !!thread.captain;
   const threadRef = scopeThreadRef(thread.environmentId, thread.id);
   const threadKey = scopedThreadKey(threadRef);
   const canOperateThread = useEnvironmentScope(thread.environmentId, AuthOrchestrationOperateScope);
@@ -767,7 +786,38 @@ const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThreadRowP
     : null;
 
   const isUnread = hasUnseenCompletion({ ...thread, lastVisitedAt });
-  const status = resolveSidebarRowStatus({ ...thread, lastVisitedAt });
+  const captainNeeds = useChildThreadInputs(isCaptain ? threadRef : null, true);
+  const captainWorkers = useAtomValue(
+    isCaptain ? environmentThreadShells.captainWorkersAtom(threadRef) : NO_CAPTAIN_WORKERS_ATOM,
+  );
+  const captainThreads = isCaptain ? captainCounts(thread, captainWorkers, captainNeeds) : null;
+  const status =
+    captainThreads === null
+      ? resolveSidebarRowStatus({ ...thread, lastVisitedAt })
+      : resolveCaptainRowStatus({ ...thread, lastVisitedAt }, captainNeeds, captainThreads.working);
+  const captainCountsLabel = captainThreads && captainCountsText(captainThreads, messages);
+  // Its own words when it has any; the count of threads at work then goes on the title line.
+  const captainLine = thread.captain?.status ?? captainCountsLabel;
+  const captainBadge =
+    thread.captain?.status !== undefined &&
+    captainThreads !== null &&
+    captainThreads.working > 0 ? (
+      <span
+        role="img"
+        aria-label={captainCountsLabel ?? undefined}
+        className="inline-flex shrink-0 items-center gap-0.5 text-xs text-info-foreground tabular-nums"
+      >
+        <CircleDashedIcon aria-hidden className="size-3" />
+        {captainThreads.working}
+      </span>
+    ) : null;
+  const captainIcon = isCaptain ? (
+    <ShipWheelIcon
+      aria-label={gt("Captain")}
+      role="img"
+      className="size-3.5 shrink-0 text-muted-foreground"
+    />
+  ) : null;
   const lastVisitedDate = lastVisitedAt === undefined ? null : parseTimestampDate(lastVisitedAt);
   const wokeAtDate = props.wokeAt === null ? null : parseTimestampDate(props.wokeAt);
   const isWoke =
@@ -1039,6 +1089,8 @@ const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThreadRowP
       "opacity-70 transition-opacity hover:opacity-100 focus-within:opacity-100 motion-reduce:transition-none",
     isFileDragOver && "ring-1 ring-inset ring-primary/70",
     isFileDragOver && !props.isActive && !isSelected && "bg-sidebar-row-hover",
+    isCaptain &&
+      "data-thread-move-over:ring-2 data-thread-move-over:ring-inset data-thread-move-over:ring-primary/70",
     props.sortable?.isDragging &&
       "bg-sidebar bg-linear-to-b from-sidebar-row-active to-sidebar-row-active text-sidebar-foreground opacity-100 shadow-lg",
   );
@@ -1076,7 +1128,10 @@ const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThreadRowP
 
   const accessibility = resolveSidebarRowAccessibility({
     title: thread.title,
-    statusLabel: topStatus?.label ?? null,
+    statusLabel:
+      captainLine === null
+        ? (topStatus?.label ?? null)
+        : [topStatus?.label, captainLine].filter(Boolean).join(", "),
     projectDisplayName: props.projectDisplayName,
     isActive: props.isActive,
   });
@@ -1326,6 +1381,15 @@ const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThreadRowP
       </span>
     </div>
   );
+  const captainLineNode =
+    captainLine === null ? null : (
+      <div
+        className="mt-0.5 h-4 truncate text-sidebar-foreground/75 text-xs leading-4"
+        dir={textDirection(captainLine)}
+      >
+        {captainLine}
+      </div>
+    );
   const titleLineIcons = metaLineEmpty ? (
     <span aria-hidden className="inline-flex shrink-0 items-center gap-1">
       {remoteMachineIcon}
@@ -1346,7 +1410,13 @@ const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThreadRowP
         {...(fileDropHandlers ?? {})}
         className={cn(
           "list-none [content-visibility:auto] [contain-intrinsic-size:auto_--spacing(9)]",
-          metaLine !== null && multiline && "[contain-intrinsic-size:auto_--spacing(13.5)]",
+          multiline &&
+            (metaLine === null) !== (captainLineNode === null) &&
+            "[contain-intrinsic-size:auto_--spacing(13.5)]",
+          multiline &&
+            metaLine !== null &&
+            captainLineNode !== null &&
+            "[contain-intrinsic-size:auto_--spacing(18)]",
           sortable?.isDragging && "relative z-20",
         )}
       >
@@ -1394,7 +1464,9 @@ const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThreadRowP
                 </span>
               )}
               {draftIndicator}
+              {captainIcon}
               {title}
+              {captainBadge}
               {multiline ? titleLineIcons : null}
               {pinIndicator}
               {multiline ? null : terminalStatusIcon}
@@ -1535,6 +1607,7 @@ const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThreadRowP
               )}
               {props.sweepAction !== null ? dragDestination : null}
             </div>
+            {multiline ? captainLineNode : null}
             {multiline ? metaLine : null}
           </TooltipTrigger>
           {detailsTooltip}
@@ -1552,7 +1625,8 @@ const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThreadRowP
       // that have not rendered yet, so a hint off by a pixel lands it a pixel short per row above.
       className={cn(
         "list-none py-0.5 [content-visibility:auto] [contain-intrinsic-size:auto_78px]",
-        metaLineEmpty && "[contain-intrinsic-size:auto_60px]",
+        metaLineEmpty && captainLineNode === null && "[contain-intrinsic-size:auto_60px]",
+        !metaLineEmpty && captainLineNode !== null && "[contain-intrinsic-size:auto_96px]",
         sortable?.isDragging && "relative z-20",
       )}
     >
@@ -1580,7 +1654,7 @@ const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThreadRowP
           <div
             className={cn(
               "relative z-10 h-[4.875rem] px-(--sidebar-row-content-inset) py-(--sidebar-content-inset)",
-              metaLineEmpty && "h-auto",
+              (metaLineEmpty || captainLineNode !== null) && "h-auto",
             )}
           >
             <div className="flex h-5 min-w-0 items-center gap-1.5">
@@ -1658,7 +1732,10 @@ const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThreadRowP
                             <span aria-hidden>
                               <WorkingDuration
                                 environmentId={thread.environmentId}
-                                startedAt={resolveWorkingStartedAt(thread)}
+                                startedAt={
+                                  resolveWorkingStartedAt(thread) ??
+                                  captainWorkingSince(captainWorkers, captainNeeds)
+                                }
                               />
                             </span>
                           ) : status === "waiting" ? (
@@ -1741,7 +1818,9 @@ const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThreadRowP
               {props.sweepAction !== null ? dragDestination : null}
             </div>
             <div className="mt-1 flex min-w-0 items-center gap-1.5">
+              {captainIcon}
               {title}
+              {captainBadge}
               {isRegeneratingTitle ? (
                 <span role="status" className="sr-only">
                   <T>Regenerating title</T>
@@ -1749,6 +1828,7 @@ const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThreadRowP
               ) : null}
               {titleLineIcons}
             </div>
+            {captainLineNode}
             {metaLine}
           </div>
         </TooltipTrigger>
