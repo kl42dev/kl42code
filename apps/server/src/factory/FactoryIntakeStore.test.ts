@@ -784,6 +784,8 @@ it.effect("refuses other SQLite files without changing their schema or journal m
       ["DROP TABLE factory_intake_observation", "incomplete"],
       // The previous private v2 shape, before a person could Repeat or Leave an interrupted receipt.
       ["DROP TABLE factory_intake_interruption_decision", "incomplete"],
+      // The previous private v2 shape, before a person could cancel a saved waiting receipt.
+      ["DROP TABLE factory_intake_cancellation", "incomplete"],
       ["CREATE TABLE factory_intake_extra (id INTEGER PRIMARY KEY)", "incomplete"],
       [
         "CREATE TRIGGER factory_intake_extra AFTER INSERT ON factory_intake_stop BEGIN SELECT 1; END",
@@ -3362,6 +3364,7 @@ it.effect(
         "refused-unsupported",
         "refused-uncertain",
         "refused-admitted",
+        "cancelled",
       ] as const;
       type Expected = ReadonlyArray<readonly [Receipt, Custody, Refusal | null]>;
       const consistent = (states: Expected) => ({
@@ -4369,6 +4372,7 @@ it.effect(
         "refused-unsupported": 0,
         "refused-uncertain": 0,
         "refused-admitted": 0,
+        cancelled: 0,
       };
       const against = (receipt: Receipt, reason: Reason) => ({
         receiptId: receipt.receiptId,
@@ -5607,6 +5611,7 @@ it.effect("upgrades an authentic v1 copy into a new v2 file and refuses anything
       [],
     );
     assert.deepStrictEqual(readRows(target, "SELECT * FROM factory_intake_observation"), []);
+    assert.deepStrictEqual(readRows(target, "SELECT * FROM factory_intake_cancellation"), []);
 
     yield* Effect.scoped(
       Effect.gen(function* () {
@@ -6026,4 +6031,311 @@ it.effect("checks the account before a claim and writes nothing unless it claims
     assert.strictEqual((yield* store.claim(apart, owner, everyReceipt)).outcome, "claimed");
     assert.strictEqual(readRows(dbPath, "SELECT * FROM factory_intake_delivery").length, 2);
   }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+);
+
+it.effect(
+  "cancels a saved receipt only for a person and only before any claim, and the next moves up",
+  () =>
+    Effect.gen(function* () {
+      const { dbPath } = yield* fixture;
+      const i = "instance-1";
+      // oxlint-disable-next-line t3code/no-manual-effect-runtime-in-tests -- A cancel must commit inside the gate's synchronous eligibility read.
+      const run = Effect.runSyncWith(yield* Effect.context<never>());
+      const store = yield* FactoryIntakeStore.open(dbPath);
+      const other = yield* FactoryIntakeStore.open(dbPath);
+      const e1 = yield* store.adoptOwner(i, { epoch: "epoch-1", expectedOrdinal: 0 });
+      if (e1.outcome !== "adopted") return assert.fail(`unexpected ${e1.outcome}`);
+      const owner = e1.owner;
+      yield* ready(store, owner);
+      const r1 = yield* save(store, "r1");
+      const r2 = yield* save(store, "r2");
+      const foreign = yield* save(store, "foreign", { instanceId: "instance-2" });
+      const request = (receiptId: string, cancelId: string, authority: unknown, instanceId = i) =>
+        ({
+          instanceId,
+          cancelId,
+          receiptId,
+          authority,
+        }) as FactoryIntakeStore.FactoryCancelReceiptRequest;
+      const cancel = (receipt: Receipt, cancelId: string, authority: unknown = human) =>
+        store.cancelReceipt(request(receipt.receiptId, cancelId, authority));
+      const cancellation = (receipt: Receipt, cancelId: string) => ({
+        instanceId: i,
+        cancelId,
+        receiptId: receipt.receiptId,
+        sequence: receipt.sequence,
+        authority: human,
+      });
+      type State = FactoryIntakeStore.FactoryDeliveryDisposition["state"];
+      type Refusal = FactoryIntakeStore.FactoryDeliveryRefusal | null;
+      const disposition = (receipt: Receipt, state: State, refusal: Refusal = null) => ({
+        receiptId: receipt.receiptId,
+        sequence: receipt.sequence,
+        state,
+        refusal,
+      });
+      const head = (receipt: Receipt) => ({
+        receiptId: receipt.receiptId,
+        sequence: receipt.sequence,
+        state: "candidate" as const,
+        refusal: null,
+      });
+      const cancelled = () => readRows(dbPath, "SELECT * FROM factory_intake_cancellation").length;
+      const deliveries = () => readRows(dbPath, "SELECT * FROM factory_intake_delivery").length;
+
+      // Agents, schedules and blank identities cannot be expressed; nothing is written.
+      const before = everything(dbPath);
+      for (const authority of [
+        { kind: "agent", actorId: "agent-1", sessionId: "session-1" },
+        { kind: "schedule", actorId: "schedule-1", sessionId: "session-1" },
+        { ...human, actorId: "" },
+        { ...human, sessionId: "" },
+        { ...human, actorId: " " },
+      ]) {
+        const refused = yield* Effect.flip(cancel(r1, "cancel-1", authority));
+        assert.strictEqual(refused._tag, "FactoryIntakeStoreError", JSON.stringify(authority));
+      }
+      assert.deepStrictEqual(everything(dbPath), before);
+
+      // A person cancels the waiting head: it stays in history as cancelled and the next moves up.
+      assert.deepStrictEqual(yield* cancel(r1, "cancel-1"), {
+        outcome: "cancelled",
+        cancellation: cancellation(r1, "cancel-1"),
+      });
+      assert.deepStrictEqual(
+        (yield* store.inspect(i)).receipts.map((receipt) => receipt.receiptId),
+        [r1.receiptId, r2.receiptId],
+      );
+      assert.deepStrictEqual(yield* store.cancellations(i), [cancellation(r1, "cancel-1")]);
+      assert.deepStrictEqual(yield* store.lookup(at("r1")), {
+        outcome: "found",
+        disposition: disposition(r1, "cancelled"),
+      });
+      assert.deepStrictEqual(yield* store.deliveryHeads(i, owner, everyReceipt), {
+        outcome: "observed",
+        heads: [head(r2)],
+      });
+
+      // Only the exact retry replays; anything else under a used ID or for a cancelled receipt conflicts.
+      const settledBefore = everything(dbPath);
+      assert.deepStrictEqual(yield* cancel(r1, "cancel-1"), {
+        outcome: "replayed",
+        cancellation: cancellation(r1, "cancel-1"),
+      });
+      const rows: ReadonlyArray<
+        readonly [FactoryIntakeStore.FactoryCancelReceiptRequest, "conflict" | "unknown"]
+      > = [
+        [request(r2.receiptId, "cancel-1", human), "conflict"],
+        [request(r1.receiptId, "cancel-1", { ...human, actorId: "user-2" }), "conflict"],
+        [request(r1.receiptId, "cancel-1", { ...human, sessionId: "session-2" }), "conflict"],
+        [request(r1.receiptId, "cancel-2", human), "conflict"],
+        [request("receipt-missing", "cancel-3", human), "unknown"],
+        [request(foreign.receiptId, "cancel-3", human), "unknown"],
+        [request(r2.receiptId, "cancel-3", human, "instance-2"), "unknown"],
+      ];
+      for (const [input, outcome] of rows)
+        assert.deepStrictEqual(
+          yield* store.cancelReceipt(input),
+          { outcome },
+          JSON.stringify(input),
+        );
+      assert.deepStrictEqual(everything(dbPath), settledBefore);
+
+      // A cancelled receipt is never claimed or settled, and its original request only replays.
+      assert.deepStrictEqual(yield* store.claim(r1, owner, everyReceipt), { outcome: "cancelled" });
+      assert.deepStrictEqual(
+        yield* store.settle(r1, owner, delivered(r1, acceptedOf(r1, "delivery-1"))),
+        { outcome: "unclaimed" },
+      );
+      assert.deepStrictEqual(yield* store.accept(at("r1")), { outcome: "replayed", receipt: r1 });
+      assert.deepStrictEqual(everything(dbPath), settledBefore);
+
+      // Once a claim handed a receipt over, cancelling says so in every state and writes nothing.
+      assert.strictEqual((yield* store.claim(r2, owner, everyReceipt)).outcome, "claimed");
+      const handedOver = (receipt: Receipt, state: State, refusal: Refusal = null) =>
+        Effect.map(cancel(receipt, `cancel-${receipt.requestId}`), (result) =>
+          assert.deepStrictEqual(result, {
+            outcome: "already-handed-over",
+            disposition: disposition(receipt, state, refusal),
+          }),
+        );
+      yield* handedOver(r2, "claimed");
+      yield* store.settle(r2, owner, delivered(r2, acceptedOf(r2, "delivery-2")));
+      yield* handedOver(r2, "acknowledged");
+      const r3 = yield* save(store, "r3");
+      assert.strictEqual((yield* store.claim(r3, owner, everyReceipt)).outcome, "claimed");
+      yield* store.settle(
+        r3,
+        owner,
+        delivered(r3, { outcome: "refused", reason: "invalid-receipt" }),
+      );
+      yield* handedOver(r3, "refused", "invalid-receipt");
+      assert.deepStrictEqual([cancelled(), deliveries()], [1, 2]);
+
+      // A cancel committed while the claim reads eligibility wins: nothing is claimed, the next moves up.
+      const r4 = yield* save(store, "r4");
+      const r5 = yield* save(store, "r5");
+      const payer = { kind: "directApi", ref: "payer-1" } as const;
+      const gate = {
+        conversationIdle: true,
+        now: () => 1_000,
+        eligibility: () => {
+          const inside = run(other.cancelReceipt(request(r4.receiptId, "cancel-r4", human)));
+          assert.strictEqual(inside.outcome, "cancelled");
+          return {
+            kind: "eligible",
+            providerInstanceId: "provider-1",
+            routeId: "route-1",
+            payer,
+            grant: { ref: "grant-1", expiresAt: 100_000 },
+            generation: 0,
+            epoch: "epoch-1",
+          } as const;
+        },
+        expected: { payer, routeId: "route-1", providerInstanceId: "provider-1" },
+      } satisfies FactoryIntakeStore.FactoryClaimGate;
+      assert.deepStrictEqual(yield* store.claim(r4, owner, everyReceipt, gate), {
+        outcome: "cancelled",
+      });
+      assert.deepStrictEqual([cancelled(), deliveries()], [2, 2]);
+      assert.deepStrictEqual(yield* store.deliveryHeads(i, owner, everyReceipt), {
+        outcome: "observed",
+        heads: [head(r5)],
+      });
+      assert.strictEqual((yield* store.claim(r5, owner, everyReceipt)).outcome, "claimed");
+      assert.deepStrictEqual(yield* store.cancellations(i), [
+        cancellation(r1, "cancel-1"),
+        cancellation(r4, "cancel-r4"),
+      ]);
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+);
+
+it.effect(
+  "cancels behind a head, before an owner and under Stop, and counts it after a reopen",
+  () =>
+    Effect.gen(function* () {
+      const { dbPath } = yield* fixture;
+      const i = "instance-1";
+      const request = (receipt: Receipt, cancelId: string) => ({
+        instanceId: i,
+        cancelId,
+        receiptId: receipt.receiptId,
+        authority: human,
+      });
+      const cancellation = (receipt: Receipt, cancelId: string) => ({
+        instanceId: i,
+        cancelId,
+        receiptId: receipt.receiptId,
+        sequence: receipt.sequence,
+        authority: human,
+      });
+      const head = (receipt: Receipt) => ({
+        receiptId: receipt.receiptId,
+        sequence: receipt.sequence,
+        state: "candidate" as const,
+        refusal: null,
+      });
+      const found = (receipt: Receipt) => ({
+        outcome: "found" as const,
+        disposition: { ...head(receipt), state: "cancelled" as const },
+      });
+
+      // No owner yet, then an active Stop: cancelling prevents work, so neither waits for anything.
+      const [b1, b2, b3, b4] = yield* Effect.scoped(
+        Effect.gen(function* () {
+          const store = yield* FactoryIntakeStore.open(dbPath);
+          const b1 = yield* save(store, "b1");
+          const b2 = yield* save(store, "b2");
+          const b3 = yield* save(store, "b3");
+          assert.strictEqual(
+            (yield* store.cancelReceipt(request(b2, "cancel-b2"))).outcome,
+            "cancelled",
+          );
+          yield* store.stop(i, "stop-1", person);
+          const b4 = yield* save(store, "b4");
+          assert.strictEqual(b4.heldByGeneration, 1);
+          assert.strictEqual(
+            (yield* store.cancelReceipt(request(b4, "cancel-b4"))).outcome,
+            "cancelled",
+          );
+          return [b1, b2, b3, b4] as const;
+        }),
+      );
+
+      const store = yield* FactoryIntakeStore.open(dbPath);
+      const e1 = yield* store.adoptOwner(i, { epoch: "epoch-1", expectedOrdinal: 0 });
+      if (e1.outcome !== "adopted") return assert.fail(`unexpected ${e1.outcome}`);
+      const owner = e1.owner;
+      yield* store.resolveStop(i, absent(owner, "stop-1", 1), []);
+      yield* store.resume({
+        instanceId: i,
+        stopId: "stop-1",
+        generation: 1,
+        releaseId: "release-1",
+        authority: human,
+      });
+      assert.deepStrictEqual(yield* store.cancellations(i), [
+        cancellation(b2, "cancel-b2"),
+        cancellation(b4, "cancel-b4"),
+      ]);
+      assert.deepStrictEqual(yield* store.lookup(at("b2")), found(b2));
+      assert.deepStrictEqual(yield* store.lookup(at("b4")), found(b4));
+
+      // A catalog fact for a cancelled receipt is a delivery T3 never claimed.
+      const scope = { instanceId: i, storageId: "storage-1", owner, limits: everyReceipt };
+      assert.deepStrictEqual(
+        yield* store.deliveryCustody({
+          ...scope,
+          facts: [factOf(b2, "delivery-b2", "reserved", false)],
+        }),
+        {
+          outcome: "contradicted",
+          contradictions: [
+            { receiptId: b2.receiptId, sequence: b2.sequence, reason: "missing-claim" },
+          ],
+        },
+      );
+      const counts = {
+        fresh: 2,
+        unreserved: 0,
+        uncertain: 0,
+        recoverable: 0,
+        "pending-acknowledgement": 0,
+        acknowledged: 0,
+        refused: 0,
+        "refused-unsupported": 0,
+        "refused-uncertain": 0,
+        "refused-admitted": 0,
+        cancelled: 2,
+      };
+      assert.deepStrictEqual(yield* ready(store, owner), { outcome: "ready", counts, items: [] });
+
+      // Cancelled behind the unresolved head, b2 never marks it out of order; after it, b3 moves up.
+      const heads = () => store.deliveryHeads(i, owner, everyReceipt);
+      assert.deepStrictEqual(yield* heads(), { outcome: "observed", heads: [head(b1)] });
+      assert.strictEqual((yield* store.claim(b1, owner, everyReceipt)).outcome, "claimed");
+      yield* store.settle(b1, owner, delivered(b1, acceptedOf(b1, "delivery-1")));
+      assert.deepStrictEqual(yield* heads(), { outcome: "observed", heads: [head(b3)] });
+      assert.strictEqual(
+        (yield* store.cancelReceipt(request(b3, "cancel-b3"))).outcome,
+        "cancelled",
+      );
+      assert.deepStrictEqual(yield* heads(), { outcome: "clear" });
+
+      // A receipt both claimed and cancelled is no state this store writes; every read refuses it.
+      legacyClaim(dbPath, b2, owner.ordinal);
+      const operations: ReadonlyArray<Operation> = [
+        store.lookup(at("b2")),
+        heads(),
+        store.cancellations(i),
+        store.claim(b2, owner, everyReceipt),
+      ];
+      for (const operation of operations) {
+        const cause = yield* Effect.match(operation, {
+          onFailure: (error) => String(error.cause),
+          onSuccess: () => "succeeded",
+        });
+        assert.include(cause, "Inconsistent Factory cancellation");
+      }
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
 );

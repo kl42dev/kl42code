@@ -17,6 +17,7 @@ import {
   type FactoryDeliveryDisposition,
   type FactoryDeliveryRefusal,
   type FactoryIntakeReceipt,
+  type FactoryReceiptCancellation,
   type FactoryRelease,
   FactoryIntakeFileRefusal,
   fileIdentity,
@@ -82,6 +83,7 @@ export type {
   FactoryDeliveryDisposition,
   FactoryDeliveryRefusal,
   FactoryIntakeReceipt,
+  FactoryReceiptCancellation,
   FactoryRelease,
 } from "@t3tools/provider-pi-durable/factory-control";
 export { FactoryIntakeFileRefusal } from "@t3tools/provider-pi-durable/factory-control";
@@ -160,6 +162,24 @@ export type FactoryInterruptionDecisionResult =
   | { readonly outcome: "unknown" | "conflict" }
   | { readonly outcome: "refused"; readonly reason: "unsafe-context" };
 const decodeAdoption = Schema.decodeUnknownSync(Adoption);
+
+/** Only a verified person cancels; schedules and agents cannot be expressed. */
+const CancelReceiptRequest = Schema.Struct({
+  instanceId: Schema.String,
+  cancelId: Text,
+  receiptId: Text,
+  authority: ResumeAuthority,
+});
+export type FactoryCancelReceiptRequest = typeof CancelReceiptRequest.Type;
+const decodeCancel = Schema.decodeUnknownSync(CancelReceiptRequest);
+/** `already-handed-over`: a claim reached the receipt first, and nothing was written. */
+export type FactoryCancelReceiptResult =
+  | {
+      readonly outcome: "cancelled" | "replayed";
+      readonly cancellation: FactoryReceiptCancellation;
+    }
+  | { readonly outcome: "already-handed-over"; readonly disposition: FactoryDeliveryDisposition }
+  | { readonly outcome: "unknown" | "conflict" };
 
 export interface FactoryResolution {
   readonly instanceId: string;
@@ -276,8 +296,8 @@ const decodeOwner = Schema.decodeUnknownSync(OwnerProof);
 /**
  * `claimOwner` is the owner whose adoption froze the claim: private, and no authority to send.
  * `blocked`: not the earliest unresolved receipt of its target. `exhausted`: the instance's
- * receipts exceed the limits. `unready`: the current owner has no recorded comparison. None says
- * more, and none wrote anything.
+ * receipts exceed the limits. `unready`: the current owner has no recorded comparison. `cancelled`:
+ * a person cancelled it. None says more, and none wrote anything.
  */
 export type FactoryClaimResult =
   | {
@@ -287,7 +307,7 @@ export type FactoryClaimResult =
     }
   | { readonly outcome: "held"; readonly holdGeneration: number }
   | { readonly outcome: "stale"; readonly reason: "owner" }
-  | { readonly outcome: "blocked" | "exhausted" | "unready" }
+  | { readonly outcome: "blocked" | "exhausted" | "unready" | "cancelled" }
   | { readonly outcome: "busy" }
   | {
       readonly outcome: "waiting";
@@ -417,8 +437,9 @@ const RECEIPT_SIZES = `SELECT r.receipt_id, r.sequence,
     octet_length(r.receipt_id) + octet_length(r.environment_id) + octet_length(r.source_namespace)
     + octet_length(r.request_id) + octet_length(r.instance_id) + octet_length(r.fingerprint)
     + octet_length(r.envelope_json) + octet_length(r.body) + ifnull(octet_length(d.outcome_json), 0)
-    AS bytes
+    + ifnull(octet_length(c.cancel_id) + octet_length(c.authority_json), 0) AS bytes
   FROM factory_intake_receipt r LEFT JOIN factory_intake_delivery d USING (receipt_id)
+    LEFT JOIN factory_intake_cancellation c USING (receipt_id)
   WHERE r.instance_id = ? ORDER BY r.sequence LIMIT ?`;
 
 // The pinned writer refuses these before any storage use, so no claim of them can be admitted.
@@ -440,8 +461,8 @@ const passable = (receipt: FactoryIntakeReceipt, outcome: ReturnType<typeof outc
 };
 
 /**
- * One receipt against the catalog's delivery facts, from T3's side: `fresh` and `acknowledged` are
- * only counted. Observations, never authority to claim, send, retry, release or repair.
+ * One receipt against the catalog's delivery facts, from T3's side: `fresh`, `acknowledged` and
+ * `cancelled` are only counted. Observations, never authority to claim, send, retry, release or repair.
  */
 export type FactoryDeliveryCustody =
   | "fresh"
@@ -453,7 +474,8 @@ export type FactoryDeliveryCustody =
   | "refused"
   | "refused-unsupported"
   | "refused-uncertain"
-  | "refused-admitted";
+  | "refused-admitted"
+  | "cancelled";
 
 export interface FactoryCustodyItem {
   readonly receiptId: string;
@@ -532,6 +554,7 @@ const noCustody = (): Record<FactoryDeliveryCustody, number> => ({
   "refused-unsupported": 0,
   "refused-uncertain": 0,
   "refused-admitted": 0,
+  cancelled: 0,
 });
 const decodeFact = Schema.decodeUnknownSync(DeliveryFact, { onExcessProperty: "error" });
 const isPlain = (value: unknown) =>
@@ -774,8 +797,9 @@ export const open = Effect.fn("FactoryIntakeStore.open")(function* (dbPath: stri
     catch: (cause) => new FactoryIntakeStoreError({ operation: "open", cause }),
   });
 
-  const { controlOf, provenRelease, deliveryRow, dispositionOf, claimOf, verifiedReceiptOf } =
-    claimProof(db, storeIncarnation);
+  const proof = claimProof(db, storeIncarnation);
+  const { controlOf, provenRelease, deliveryRow, dispositionOf, claimOf } = proof;
+  const { verifiedReceiptOf, cancelledOf } = proof;
   const claimed = (
     outcome: "claimed" | "replayed",
     receipt: FactoryIntakeReceipt,
@@ -1337,6 +1361,60 @@ export const open = Effect.fn("FactoryIntakeStore.open")(function* (dbPath: stri
       "BEGIN",
     );
 
+  // A stored cancellation, proven against its own receipt, which no claim reached.
+  const cancelledIn = (row: Row) => {
+    const verified = verifiedReceiptOf(String(row.receipt_id));
+    const receipt = verified && receiptOf(verified.receipt);
+    const cancellation = receipt && cancelledOf(receipt, deliveryRow(receipt.receiptId));
+    if (cancellation === undefined) throw new Error("Inconsistent Factory cancellation");
+    return cancellation;
+  };
+
+  /** A person cancels a saved receipt no claim reached, held or not; a claim that won is reported. */
+  const cancelReceipt = (input: FactoryCancelReceiptRequest) =>
+    transaction("cancelReceipt", (): FactoryCancelReceiptResult => {
+      const { instanceId, cancelId, receiptId, authority } = decodeCancel(input);
+      requireIdentity(instanceId, cancelId, receiptId);
+      const authorityJson = JSON.stringify(authorityOf(authority));
+      const byId = db
+        .prepare(
+          "SELECT * FROM factory_intake_cancellation WHERE instance_id = ? AND cancel_id = ?",
+        )
+        .get(instanceId, cancelId);
+      if (byId !== undefined) {
+        const cancellation = cancelledIn(byId);
+        const same = cancellation.receiptId === receiptId && byId.authority_json === authorityJson;
+        return same ? { outcome: "replayed", cancellation } : { outcome: "conflict" };
+      }
+      const verified = verifiedReceiptOf(receiptId);
+      if (verified?.receipt.instance_id !== instanceId) return { outcome: "unknown" };
+      const receipt = receiptOf(verified.receipt);
+      const disposition = dispositionOf(receipt, verified.control, deliveryRow(receiptId));
+      if (disposition.state === "cancelled") return { outcome: "conflict" };
+      if (disposition.state !== "saved") return { outcome: "already-handed-over", disposition };
+      const insert = db.prepare("INSERT INTO factory_intake_cancellation VALUES (?, ?, ?, ?)");
+      insert.run(receiptId, instanceId, cancelId, authorityJson);
+      return { outcome: "cancelled", cancellation: cancelledOf(receipt, undefined)! };
+    });
+
+  /** Every cancellation of the instance, in the order of the receipts they cancelled. */
+  const cancellations = (instanceId: string) =>
+    transaction(
+      "cancellations",
+      (): ReadonlyArray<FactoryReceiptCancellation> => {
+        requireIdentity(instanceId);
+        controlOf(instanceId);
+        return db
+          .prepare(
+            `SELECT c.* FROM factory_intake_cancellation c JOIN factory_intake_receipt r USING (receipt_id)
+             WHERE c.instance_id = ? ORDER BY r.sequence`,
+          )
+          .all(instanceId)
+          .map(cancelledIn);
+      },
+      "BEGIN",
+    );
+
   const inspect = (instanceId: string) =>
     transaction(
       "inspect",
@@ -1406,6 +1484,7 @@ export const open = Effect.fn("FactoryIntakeStore.open")(function* (dbPath: stri
           if (!current) return { outcome: "stale", reason: "owner" } as const;
           const storageId = readinessOf(receipt.instanceId, control.ownerOrdinal);
           if (storageId === undefined) return { outcome: "unready" } as const;
+          if (cancelledOf(receipt, row) !== undefined) return { outcome: "cancelled" } as const;
           if (row !== undefined && row.state !== "claimed")
             return claimed("replayed", receipt, control, row);
           const hold = holdOf(control);
@@ -1440,6 +1519,7 @@ export const open = Effect.fn("FactoryIntakeStore.open")(function* (dbPath: stri
           if (readinessOf(receipt.instanceId, control.ownerOrdinal) !== proven.storageId)
             return { outcome: "unready" };
           if (row !== undefined) return claimed("replayed", receipt, control, row);
+          if (cancelledOf(receipt, row) !== undefined) return { outcome: "cancelled" };
           const hold = holdOf(control);
           if (hold !== null) return { outcome: "held", holdGeneration: hold };
           if (gate !== undefined && control.generation !== proven.generation)
@@ -1525,7 +1605,8 @@ export const open = Effect.fn("FactoryIntakeStore.open")(function* (dbPath: stri
         throw new Error("Inconsistent Factory receipt position");
       const receipt = receiptOf(verified.receipt);
       const row = deliveryRow(receiptId);
-      if (row === undefined) return { receipt, claim: undefined };
+      const cancelled = cancelledOf(receipt, row) !== undefined;
+      if (row === undefined) return { receipt, claim: undefined, cancelled };
       const { claimOwner } = claimOf(receipt, verified.control, row);
       if (row.outcome_json === null)
         return { receipt, claim: { claimOwner, outcome: null, settledBy: null } };
@@ -1555,7 +1636,7 @@ export const open = Effect.fn("FactoryIntakeStore.open")(function* (dbPath: stri
     // Nested by factory, then target, so no two targets can share a key.
     const targets = new Map<string, Map<string, number>>();
     for (const entry of receipts) {
-      const { receipt, claim } = entry;
+      const { receipt, claim, cancelled } = entry;
       const byTarget = targets.get(receipt.factoryId) ?? new Map<string, number>();
       targets.set(receipt.factoryId, byTarget);
       const { receiptId, sequence, targetReservation } = receipt;
@@ -1566,6 +1647,7 @@ export const open = Effect.fn("FactoryIntakeStore.open")(function* (dbPath: stri
           heads[earlier] = { ...first, state: "out-of-order", refusal: null };
         continue;
       }
+      if (cancelled) continue;
       const outcome = claim?.outcome ?? null;
       if (outcome !== null && passable(receipt, outcome)) continue;
       byTarget.set(targetReservation, heads.length);
@@ -1607,7 +1689,7 @@ export const open = Effect.fn("FactoryIntakeStore.open")(function* (dbPath: stri
     | { readonly custody: FactoryDeliveryCustody }
     | { readonly reason: FactoryCustodyContradiction["reason"] };
   const custodyOf = (
-    { receipt, claim }: NonNullable<ReturnType<typeof receiptsWithin>>[number],
+    { receipt, claim, cancelled }: NonNullable<ReturnType<typeof receiptsWithin>>[number],
     fact: FactoryCatalogDeliveryFact | undefined,
     ownerOrdinal: number,
     storageId: string,
@@ -1617,6 +1699,7 @@ export const open = Effect.fn("FactoryIntakeStore.open")(function* (dbPath: stri
     if (claim?.settledBy === ownerOrdinal) return { reason: "early-settlement" };
     if (fact !== undefined && !identifies(receipt, fact, storageId))
       return { reason: "foreign-delivery" };
+    if (cancelled === true && fact === undefined) return { custody: "cancelled" };
     if (claim === undefined)
       return fact === undefined ? { custody: "fresh" } : { reason: "missing-claim" };
     // The pinned writer refuses these before storage, so nothing of them can have been admitted.
@@ -1707,7 +1790,7 @@ export const open = Effect.fn("FactoryIntakeStore.open")(function* (dbPath: stri
       }
       const { custody } = verdict;
       counts[custody] += 1;
-      if (custody === "fresh" || custody === "acknowledged") continue;
+      if (custody === "fresh" || custody === "acknowledged" || custody === "cancelled") continue;
       const outcome = entry.claim?.outcome;
       const refusal = outcome?.kind === "refused" ? outcome.reason : null;
       items.push({ receiptId, sequence, custody, refusal });
@@ -1793,6 +1876,8 @@ export const open = Effect.fn("FactoryIntakeStore.open")(function* (dbPath: stri
     resume,
     decideInterrupted,
     interruptedDecisions,
+    cancelReceipt,
+    cancellations,
     inspect,
     interruptedRuns,
     replay,

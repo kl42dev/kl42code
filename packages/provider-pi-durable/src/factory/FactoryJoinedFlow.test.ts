@@ -71,7 +71,7 @@ const { decideFixedInstance } = (await import(ACCOUNTS.href)) as {
 // T3's own intake in this process: a claim gate carries the destination's readers, which cannot cross processes.
 type Outcome = { readonly outcome: string } & Record<string, unknown>;
 type Intake = Record<
-  "claim" | "deliveryHeads",
+  "claim" | "deliveryHeads" | "cancelReceipt",
   (...args: ReadonlyArray<unknown>) => Effect.Effect<Outcome, Error>
 >;
 const { open: openIntake } = (await import(INTAKE_STORE.href)) as {
@@ -1828,6 +1828,187 @@ it("keeps a refusal at dispatch after hand-over cautious and waiting for a perso
     released: ["released", "released"],
     // Neither refused call started; after the person's decisions nothing ran again by itself.
     starts: ["Z", "U", "Z2"],
+    unexpected: [],
+    rejections: [],
+  });
+});
+
+it("cancels a waiting receipt for a person so it never runs, and hands the next one over, across a restart", async () => {
+  const rejections: unknown[] = [];
+  const rejected = (reason: unknown) => rejections.push(reason);
+  process.on("unhandledRejection", rejected);
+  using _rejections = { [Symbol.dispose]: () => process.off("unhandledRejection", rejected) };
+  const starts: string[] = [];
+  const step: Step = async (transcript) => {
+    const last = sentUsers(transcript).at(-1)!;
+    starts.push(last);
+    return `answer ${last}`;
+  };
+  await using world = await makeWorld(Array.from({ length: 4 }, () => step));
+  let { session } = await world.openSession();
+  let catalog = world.catalog(session);
+  define(catalog, "factory-a");
+  const person = { kind: "person", actorId: "person-1", sessionId: "session-1" } as const;
+  const request = (receipt: FactorySavedInput, authority: object = person) => ({
+    instanceId,
+    cancelId: `cancel-${receipt.requestId}`,
+    receiptId: receipt.receiptId,
+    authority,
+  });
+  const cancel = (receipt: FactorySavedInput, authority?: object) =>
+    t3Call(world, "cancelReceipt", request(receipt, authority));
+  const claimOf = async (receipt: FactorySavedInput, change: Record<string, unknown> = {}) =>
+    gatedClaim(
+      world,
+      receipt,
+      world.claimGate({ conversationIdle: await idleOf(session, "factory-a"), ...change }),
+    );
+
+  // A1 waits on quota with A2 behind it. An agent cannot cancel it; a person can, and at the reset it never runs.
+  const a1 = await saveReceipt(world, "A1", "factory-a");
+  const a2 = await saveReceipt(world, "A2", "factory-a");
+  world.accounts.quota.set("factory-a", {
+    status: "exhausted",
+    resetAt: 5_000,
+    validUntil: 100_000,
+  });
+  const waited = await claimOf(a1);
+  const byAgent = await cancel(a1, { ...person, kind: "agent" });
+  const cancelledA1 = (await cancel(a1)).outcome;
+  world.tick(5_000);
+  world.accounts.quota.delete("factory-a");
+  const atReset = await claimOf(a1);
+  const movedUp = await headOf(world, a2);
+  const ranA2 = await handOver(world, catalog, a2, await claimOf(a2));
+  await session.waitForIdle();
+
+  // A claim that already handed A3 over wins: the person learns so, and A3 finishes.
+  const a3 = await saveReceipt(world, "A3", "factory-a");
+  const claimedA3 = await claimOf(a3);
+  const lateA3 = await cancel(a3);
+  const ranA3 = await handOver(world, catalog, a3, claimedA3);
+  await session.waitForIdle();
+
+  // A cancel committed while the claim asks Accounts wins: A4 is never claimed, and A5 moves up.
+  const a4 = await saveReceipt(world, "A4", "factory-a");
+  const a5 = await saveReceipt(world, "A5", "factory-a");
+  const inside: unknown[] = [];
+  const eligibility = (receipt: FactorySavedInput, at: number) => {
+    inside.push(
+      // oxlint-disable-next-line t3code/no-manual-effect-runtime-in-tests -- The cancel must commit inside the gate's synchronous eligibility read.
+      Effect.runSync(
+        Effect.scoped(
+          Effect.flatMap(openIntake(world.intake), (store) => store.cancelReceipt(request(a4))),
+        ),
+      ).outcome,
+    );
+    return world.preclaim(receipt, at);
+  };
+  const raced = await claimOf(a4, { eligibility });
+  const handedOver = deliveryRows(world);
+  const pastA4 = await headOf(world, a5);
+  const ranA5 = await handOver(world, catalog, a5, await claimOf(a5));
+  await session.waitForIdle();
+
+  // A full restart: the next owner's comparison counts both cancellations, which stay in history as the person's.
+  catalog.close();
+  await session.close();
+  await world.adopt(2, { ready: false });
+  ({ session } = await world.openSession());
+  const recovered = await session.recoverInterrupted();
+  catalog = world.catalog(session, 2);
+  const compared = await catalog.compareForCustody({ limit: LIMITS.maxReceipts });
+  if (compared.outcome !== "compared") throw new Error(`Uncompared fixture: ${compared.outcome}`);
+  const readiness = await t3Call(world, "recordDeliveryReadiness", {
+    instanceId,
+    storageId: STORAGE,
+    owner: ownerProof(world),
+    limits: LIMITS,
+    facts: compared.facts,
+  });
+  const history = await t3Call(world, "cancellations", instanceId);
+  const lookedUp = await t3Call(world, "lookup", envelope("A1", "factory-a"));
+
+  const head = (receipt: FactorySavedInput) => ({
+    receiptId: receipt.receiptId,
+    sequence: receipt.sequence,
+    state: "candidate",
+    refusal: null,
+  });
+  const cancellation = (receipt: FactorySavedInput) => ({
+    instanceId,
+    cancelId: `cancel-${receipt.requestId}`,
+    receiptId: receipt.receiptId,
+    sequence: receipt.sequence,
+    authority: person,
+  });
+  expect({
+    waited,
+    byAgent,
+    cancelledA1,
+    atReset,
+    movedUp,
+    ranA2,
+    lateA3,
+    ranA3,
+    inside,
+    raced,
+    handedOver,
+    pastA4,
+    ranA5,
+    recovered: [recovered.interrupted, recovered.parked],
+    readiness,
+    history,
+    lookedUp,
+    deliveries: deliveryRows(world),
+    starts,
+    attempts: world.attempts.map(({ label, reserved }) => [label, reserved]),
+    unexpected: world.unexpected,
+    rejections,
+  }).toEqual({
+    waited: waiting("quota", "quota-exhausted", 5_000),
+    byAgent: { outcome: "failed" },
+    cancelledA1: "cancelled",
+    atReset: { outcome: "cancelled" },
+    movedUp: head(a2),
+    ranA2: ["accepted", "settled"],
+    lateA3: {
+      outcome: "already-handed-over",
+      disposition: { ...head(a3), state: "claimed" },
+    },
+    ranA3: ["accepted", "settled"],
+    inside: ["cancelled"],
+    raced: { outcome: "cancelled" },
+    handedOver: 2,
+    pastA4: head(a5),
+    ranA5: ["accepted", "settled"],
+    recovered: [[], []],
+    readiness: {
+      outcome: "ready",
+      counts: {
+        fresh: 1,
+        unreserved: 0,
+        uncertain: 0,
+        recoverable: 0,
+        "pending-acknowledgement": 0,
+        acknowledged: 3,
+        refused: 0,
+        "refused-unsupported": 0,
+        "refused-uncertain": 0,
+        "refused-admitted": 0,
+        cancelled: 2,
+      },
+      items: [],
+    },
+    history: [cancellation(a1), cancellation(a4)],
+    lookedUp: { outcome: "found", disposition: { ...head(a1), state: "cancelled" } },
+    deliveries: 3,
+    starts: ["A2", "A3", "A5"],
+    attempts: [
+      ["A2", "reserved"],
+      ["A3", "reserved"],
+      ["A5", "reserved"],
+    ],
     unexpected: [],
     rejections: [],
   });

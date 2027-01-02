@@ -205,6 +205,13 @@ CREATE TABLE factory_intake_interruption_decision (
   CHECK ((choice = 'repeat') = (repeat_receipt_id IS NOT NULL)),
   UNIQUE (instance_id, decision_id)
 ) STRICT;
+CREATE TABLE factory_intake_cancellation (
+  receipt_id TEXT PRIMARY KEY NOT NULL REFERENCES factory_intake_receipt(receipt_id),
+  instance_id TEXT NOT NULL REFERENCES factory_intake_instance(instance_id),
+  cancel_id TEXT NOT NULL CHECK (length(cancel_id) > 0),
+  authority_json TEXT NOT NULL,
+  UNIQUE (instance_id, cancel_id)
+) STRICT;
 CREATE TABLE factory_accounting_attempt (
   attempt_id TEXT PRIMARY KEY,
   receipt_id TEXT NOT NULL REFERENCES factory_intake_receipt(receipt_id),
@@ -624,6 +631,7 @@ export function controlProof(db: NodeSqlite.DatabaseSync, storeIncarnation: stri
           "release",
           "readiness",
           "interruption_decision",
+          "cancellation",
         ]
           .map((table) => `EXISTS (SELECT 1 FROM factory_intake_${table} WHERE instance_id = ?1)`)
           .join(" OR ")}`,
@@ -1255,6 +1263,15 @@ export interface FactoryRelease {
   readonly sequence: number;
 }
 
+/** A verified person's cancellation of a receipt no claim ever reached. */
+export interface FactoryReceiptCancellation {
+  readonly instanceId: string;
+  readonly cancelId: string;
+  readonly receiptId: string;
+  readonly sequence: number;
+  readonly authority: typeof ResumeAuthority.Type;
+}
+
 /** The catalog's accepted delivery (F4b1 `FactoryDelivery`). Stored, never returned. */
 export const Delivery = Schema.Struct({
   deliveryId: Text,
@@ -1336,7 +1353,7 @@ export type FactoryDeliveryRefusal = Extract<
 export interface FactoryDeliveryDisposition {
   readonly receiptId: string;
   readonly sequence: number;
-  readonly state: "saved" | "claimed" | "acknowledged" | "refused";
+  readonly state: "saved" | "claimed" | "acknowledged" | "refused" | "cancelled";
   readonly refusal: FactoryDeliveryRefusal | null;
 }
 
@@ -1415,6 +1432,22 @@ export function claimProof(db: NodeSqlite.DatabaseSync, storeIncarnation: string
   const deliveryRow = (receiptId: string) =>
     get("SELECT * FROM factory_intake_delivery WHERE receipt_id = ?", receiptId);
 
+  /** The proven cancellation of `receipt`, if any; a claim and a cancellation exclude each other. */
+  const cancelledOf = (receipt: FactoryIntakeReceipt, claim: Row | undefined) => {
+    const { instanceId, receiptId, sequence } = receipt;
+    const row = get("SELECT * FROM factory_intake_cancellation WHERE receipt_id = ?", receiptId);
+    if (row === undefined) return undefined;
+    const authority = authorityOf(JSON.parse(String(row.authority_json)));
+    if (
+      claim !== undefined ||
+      row.instance_id !== instanceId ||
+      !isText(row.cancel_id) ||
+      JSON.stringify(authority) !== row.authority_json
+    )
+      throw new Error("Inconsistent Factory cancellation");
+    return { instanceId, cancelId: row.cancel_id, receiptId, sequence, authority };
+  };
+
   // A delivery row is authority only in the form claim and settle write, for this exact receipt.
   const dispositionOf = (
     receipt: FactoryIntakeReceipt,
@@ -1432,6 +1465,8 @@ export function claimProof(db: NodeSqlite.DatabaseSync, storeIncarnation: string
           heldByGeneration > control.generation))
     )
       throw new Error("Inconsistent Factory receipt position");
+    if (cancelledOf(receipt, row) !== undefined)
+      return { receiptId, sequence, state: "cancelled", refusal: null };
     if (row === undefined) return { receiptId, sequence, state: "saved", refusal: null };
     // controlOf already refuses any owner row beyond the current ordinal.
     const adopted = (ordinal: unknown) =>
@@ -1530,6 +1565,7 @@ export function claimProof(db: NodeSqlite.DatabaseSync, storeIncarnation: string
     controlOf,
     provenRelease,
     deliveryRow,
+    cancelledOf,
     dispositionOf,
     claimOf,
     claimOfSaved,

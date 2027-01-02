@@ -5620,17 +5620,17 @@ it("proves each placed input with keyed reads inside the native commit's existin
     own.filter((sql) => /factory_intake_(receipt|delivery)\b/.test(sql)).length;
   expect({
     // A's idle admission, then B's and C's placements: each read precedes the one COMMIT it admits. A claim costs
-    // thirteen statements and an acknowledgement fourteen on top of the placement verdict's thirteen; settlement
-    // reads no recorded comparison, so its verdict takes twelve.
+    // fourteen statements, its cancellation check included, and an acknowledgement fifteen on top of the placement
+    // verdict's thirteen; settlement reads no recorded comparison, so its verdict takes twelve.
     proving: proving.map(({ commit, lastOwn, own }) => [commit > lastOwn, own.length - 13]),
     plain: [...new Set(plain.map(({ own }) => own.length))],
     readsOutside: receiptReads - proving.reduce((n, { own }) => n + counted(own), 0),
     extra,
   }).toEqual({
     proving: [
-      [true, 13],
       [true, 14],
-      [true, 14],
+      [true, 15],
+      [true, 15],
     ],
     plain: [13, 12],
     readsOutside: 0,
@@ -5640,6 +5640,7 @@ it("proves each placed input with keyed reads inside the native commit's existin
         /^SELECT last_sequence, .* FROM factory_intake_instance WHERE instance_id = \?1 AND /,
       ),
       "SELECT * FROM factory_intake_delivery WHERE receipt_id = ?",
+      "SELECT * FROM factory_intake_cancellation WHERE receipt_id = ?",
       "SELECT ordinal, sequence FROM factory_intake_owner WHERE instance_id = ? AND sequence > ? ORDER BY sequence ASC LIMIT 1",
       "SELECT ordinal, sequence FROM factory_intake_owner WHERE instance_id = ? AND sequence < ? ORDER BY sequence DESC LIMIT 1",
     ],

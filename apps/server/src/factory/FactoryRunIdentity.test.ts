@@ -1803,6 +1803,7 @@ it.effect(
           "refused-unsupported": 0,
           "refused-uncertain": 0,
           "refused-admitted": 0,
+          cancelled: 0,
         },
         items: [
           {
