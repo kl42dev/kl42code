@@ -295,6 +295,35 @@ describe("ThreadPingService", () => {
     }).pipe(Effect.provide(layerDatabase));
   });
 
+  it.effect("wakes an idle thread when create runs inside an outer SQL transaction", () => {
+    const world = makeWorld();
+    return Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      yield* setClock;
+      yield* withPings(world, ({ pings, settle }) =>
+        Effect.gen(function* () {
+          const { ping } = yield* sql.withTransaction(
+            pings.create({
+              threadId: target,
+              sourceKind: "hook",
+              sourceId: "task-1",
+              who: "Alert",
+              why: "Check build",
+            }),
+          );
+          yield* settle;
+          assert.equal(world.sent.length, 1);
+          assert.equal(world.sent[0]!.threadId, target);
+          assert.include(world.sent[0]!.text, "Check build");
+          const [row] = yield* sql<{ readonly delivered_at: string | null }>`
+            SELECT delivered_at FROM thread_pings WHERE ping_id = ${ping.id}
+          `;
+          assert.isNotNull(row?.delivered_at);
+        }),
+      );
+    }).pipe(Effect.provide(layerDatabase));
+  });
+
   it.effect("refuses threads that cannot take a ping, and a full list", () => {
     const world = makeWorld();
     world.threads.set(ThreadId.make("thread:archived"), { archived: true });

@@ -499,7 +499,7 @@ const make = Effect.gen(function* () {
           message: `This thread already has ${THREAD_PING_MAX_OPEN} open pings.`,
         });
       }
-      if (!result.duplicate) yield* announce([result.ping]);
+      if (!result.duplicate) yield* sql.afterCommit(announce([result.ping]));
       return result;
     },
     mapStorage,
