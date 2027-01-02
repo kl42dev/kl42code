@@ -27,6 +27,7 @@ import {
   createTeamScopesAtom,
   followOpenedThread,
   keptTeamId,
+  requestTeamHostListing,
   resolveTeamScope,
   type TeamScopes,
 } from "./teamScope.ts";
@@ -246,12 +247,13 @@ describe("team scope", () => {
       const listing = yield* SubscriptionRef.make<TeamHostDirectory | null>(null);
       const calls = yield* Queue.unbounded<number>();
       let failures = 2;
+      let answer = directory;
       const list = Effect.gen(function* () {
         yield* Queue.offer(calls, registry.get(wsConnectMyTeamsAtom).value?.teams.length ?? 0);
         if (failures-- > 0)
           return yield* new ConnectionTransientError({ reason: "network", detail: "Offline." });
-        yield* SubscriptionRef.set(listing, directory);
-        return directory.targets;
+        yield* SubscriptionRef.set(listing, answer);
+        return answer.targets;
       });
       const runtime = Atom.runtime(
         Layer.mergeAll(
@@ -287,7 +289,17 @@ describe("team scope", () => {
       expect(yield* Queue.take(calls)).toBe(1);
       yield* TestClock.adjust("1 minute");
       yield* awaitTeams(1);
-      expect(yield* Queue.size(calls)).toBe(1);
+      expect(yield* Queue.take(calls)).toBe(1);
+
+      failures = 1;
+      answer = directoryOf([]);
+      requestTeamHostListing(registry, account.generation);
+      expect(yield* Queue.take(calls)).toBe(1);
+      expect(registry.get(scopesAtom).teams.map(({ id }) => id)).toEqual(["north"]);
+      yield* TestClock.adjust("1 minute");
+      yield* awaitTeams(0);
+      expect(yield* Queue.take(calls)).toBe(1);
+      expect(yield* Queue.size(calls)).toBe(0);
     }).pipe(Effect.scoped),
   );
 });

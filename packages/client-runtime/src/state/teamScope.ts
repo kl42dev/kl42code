@@ -3,7 +3,7 @@ import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Schedule from "effect/Schedule";
 import * as Stream from "effect/Stream";
-import { AsyncResult, Atom } from "effect/reactivity";
+import { AsyncResult, Atom, type AtomRegistry } from "effect/reactivity";
 
 import type { ConnectionCatalogEntry } from "../connection/catalog.ts";
 import {
@@ -234,6 +234,17 @@ export function followOpenedThread(input: {
   return { teamId, followed: { key: opened.key, request, done: true } };
 }
 
+const listingRequestAtom = Atom.make<{ readonly generation: object } | null>(null).pipe(
+  Atom.keepAlive,
+);
+
+const listedRequestAtom = Atom.make<object | null>(null).pipe(Atom.keepAlive);
+
+/** Relists for the account that changed what an environment shares. */
+export function requestTeamHostListing(registry: AtomRegistry.AtomRegistry, generation: object) {
+  registry.set(listingRequestAtom, { generation });
+}
+
 /** Lists the user's shared environments, and again after each failure that can pass. */
 const listTeamHosts = TeamHostConnections.use(({ list }) => list).pipe(
   Effect.retry({
@@ -277,15 +288,32 @@ export function createTeamScopesAtom<R, E>(
   }).pipe(Atom.keepAlive);
   const needsListingAtom = Atom.make((get) => {
     const account = get(accountValueAtom);
-    if (account.status !== "signed-in" || get(scopesAtom).status === "confirmed") return null;
-    return account.generation;
+    if (account.status !== "signed-in") return null;
+    const confirmed = get(scopesAtom).status === "confirmed";
+    const request = get(listingRequestAtom);
+    if (request?.generation === account.generation && get.once(listedRequestAtom) !== request) {
+      return request;
+    }
+    return confirmed ? null : account;
   });
-  const hasSavedShareAtom = Atom.make((get) => get(scopesAtom).shares.size > 0);
-  // The registry lists once itself for an account with a saved share, so this gives it a head start.
   const listingAtom = runtime.atom((get) =>
-    get(needsListingAtom) === null
-      ? Effect.void
-      : Effect.delay(listTeamHosts, get(hasSavedShareAtom) ? "5 seconds" : 0),
+    get.stream(needsListingAtom).pipe(
+      Stream.switchMap((needed) => {
+        if (needed === null) return Stream.empty;
+        // The registry lists first when this account has a saved share.
+        const list =
+          "status" in needed
+            ? Effect.delay(
+                listTeamHosts,
+                get.registry.get(scopesAtom).shares.size > 0 ? "5 seconds" : 0,
+              )
+            : listTeamHosts.pipe(
+                Effect.tap(() => Effect.sync(() => get.registry.set(listedRequestAtom, needed))),
+              );
+        return Stream.fromEffectDrain(Effect.ignore(list));
+      }),
+      Stream.runDrain,
+    ),
   );
 
   // Not kept alive, so the retries end with the last reader.
