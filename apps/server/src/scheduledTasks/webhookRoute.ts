@@ -131,6 +131,8 @@ export const layer = HttpApiBuilder.group(
           return json(401, { error: "invalid_signature" }, "rejected_signature");
         case "disabled":
           return json(409, { error: "hook_disabled" }, "disabled");
+        case "target_unavailable":
+          return json(409, { error: "target_unavailable" }, "target_unavailable");
         case "blocked_by_policy":
           return json(403, { error: "blocked_by_policy" }, "blocked_by_policy");
         case "rate_limited":

@@ -297,7 +297,13 @@ const make = Effect.gen(function* () {
         event.eventId,
         encodeEvent(event),
       );
-      if (!result.duplicate) added.push(result.ping);
+      // The event happened, so a one-shot watch stays spent: it could not fire for it later.
+      if (result === "full") {
+        yield* Effect.logWarning("A watch fired for a thread with no room for its ping", {
+          threadId: row.subscriber_thread_id,
+          event: event.event,
+        });
+      } else if (!result.duplicate) added.push(result.ping);
     }
     return added;
   });
@@ -309,7 +315,9 @@ const make = Effect.gen(function* () {
     const added = yield* Effect.forEach(rows, (row) =>
       insertPing(row, "Watch", `Watch ended: ${why}`, "ended"),
     );
-    yield* pings.announce(added.flatMap((result) => (result.duplicate ? [] : [result.ping])));
+    yield* pings.announce(
+      added.flatMap((result) => (result === "full" || result.duplicate ? [] : [result.ping])),
+    );
   });
 
   const endForTarget: ThreadEventSubscriptionReactor["Service"]["endForTarget"] = Effect.fn(

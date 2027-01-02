@@ -105,7 +105,10 @@ A ping can come from three places:
 - **A webhook task.** Choose **Create thread ping webhook** under **Ping sources** in
   the details panel, then send requests to its URL from another app. Each accepted
   request leaves one ping instead of starting a turn for itself. A request that
-  repeats a `webhook-id`, `X-GitHub-Delivery` or `Idempotency-Key` header is stored once.
+  repeats the task's duplicate request key is stored once. Without that key, the
+  `webhook-id`, `X-GitHub-Delivery` or `Idempotency-Key` header is used. Such a task
+  has no coalescing to set, because its pings already share one turn. While the thread
+  is archived the sender gets `409` with `target_unavailable`, and nothing is stored.
 
 When a ping arrives, T3 Code starts one turn to tell the agent, after a short pause
 so that several pings share it. It never interrupts a running turn: the agent is
@@ -113,7 +116,8 @@ told when that turn ends. Resolving a ping whose sender asked to know tells the
 sending thread. Only you can reopen a closed ping; closed pings are kept for 30 days.
 
 A thread takes at most 200 open pings. After that, senders are refused until some
-are resolved or dismissed.
+are resolved or dismissed. A watch that fires for a full thread leaves no ping, and
+a one-time watch is still used up.
 
 ### When pings start too many turns
 

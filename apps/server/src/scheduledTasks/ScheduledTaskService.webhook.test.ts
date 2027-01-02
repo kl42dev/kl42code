@@ -2208,6 +2208,7 @@ it.effect(
   () => {
     const created: Array<ThreadPings.PingInsert> = [];
     let full = false;
+    let gone = false;
     const key = new TextEncoder().encode("standard-webhooks-key");
     const sign = (id: string, seconds: number) => ({
       "content-type": "application/json",
@@ -2296,6 +2297,58 @@ it.effect(
           );
           assert.equal(created.length, 3);
           assert.equal(yield* Queue.size(launches), 0);
+          full = false;
+
+          // An archived thread takes no ping. The sender is told, and a relay may send it again.
+          gone = true;
+          const archived = requestFor(task, {
+            headers: sign("msg-4", 3600),
+            relayDeliveryId: "gone",
+          });
+          assert.equal((yield* service.triggerWebhook(archived))._tag, "target_unavailable");
+          const logged = (yield* service.listWebhookDeliveries({
+            id: task.id,
+            acceptAnyOutcome: true,
+          })).deliveries.map((delivery) => delivery.outcome);
+          assert.include(logged, "dispatch_failed");
+          gone = false;
+          const restored = yield* service.triggerWebhook(archived);
+          assert.deepEqual(
+            [restored._tag, "outcome" in restored && restored.outcome],
+            ["accepted", "accepted"],
+          );
+
+          // The task's own replay key names the event, whatever id each attempt carries.
+          const keyed = { ...ping.schedule, dedupe: { replayKey: "{{body.pull_request.url}}" } };
+          yield* service.upsert(
+            yield* webhookTaskInput({
+              schedule: keyed,
+              threadId: "thread-ping",
+              threadMode: "continue",
+            }),
+          );
+          const before = created.length;
+          for (const id of ["msg-5", "msg-6"]) {
+            yield* service.triggerWebhook(
+              requestFor(task, { headers: sign(id, 3600), relayDeliveryId: id }),
+            );
+          }
+          const keys = created.slice(before).map((stored) => stored.idempotencyKey);
+          assert.equal(keys.length, 2);
+          assert.equal(keys[0], keys[1]);
+          assert.notEqual(keys[0], "msg-5");
+
+          // Pings already share one wake, so a coalescing window would do nothing.
+          const coalescing = yield* service
+            .upsert(
+              yield* webhookTaskInput({
+                schedule: { ...keyed, dedupe: { coalesceKey: "{{body.pull_request.url}}" } },
+                threadId: "thread-ping",
+                threadMode: "continue",
+              }),
+            )
+            .pipe(Effect.flip);
+          assert.include(coalescing.message, "coalesc");
         }),
       {
         threadManagement: {
@@ -2315,6 +2368,11 @@ it.effect(
             if (full) {
               return Effect.fail(
                 new ThreadPingError({ reason: "limit_reached", message: "Too many open pings." }),
+              );
+            }
+            if (gone) {
+              return Effect.fail(
+                new ThreadPingError({ reason: "thread_missing", message: "It is archived." }),
               );
             }
             const duplicate = created.some((ping) => ping.idempotencyKey === input.idempotencyKey);

@@ -588,8 +588,9 @@ describe("OrchestrationEventSpine", () => {
     }).pipe(Effect.provide(layerStores));
   });
 
-  it.effect("pauses a thread's webhooks while it is archived", () => {
+  it.effect("pauses a thread's webhooks while it is archived, then sends it its pings", () => {
     const calls: Array<boolean> = [];
+    const flushed: Array<string> = [];
     return Effect.gen(function* () {
       yield* seed;
       yield* withSpine(
@@ -599,9 +600,12 @@ describe("OrchestrationEventSpine", () => {
           yield* write({ type: "thread.unarchived", payload: thread() });
           yield* drain;
           assert.deepStrictEqual(calls, [true, false]);
+          // Once, for the unarchive: an archived thread takes no wake.
+          assert.deepStrictEqual(flushed, [threadId]);
         }),
         {},
         { setThreadArchived: (_, archived) => Effect.sync(() => void calls.push(archived)) },
+        { runEnded: (id) => Effect.sync(() => void flushed.push(id)) },
       );
     }).pipe(Effect.provide(layerStores));
   });

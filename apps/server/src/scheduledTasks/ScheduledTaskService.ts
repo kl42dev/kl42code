@@ -72,6 +72,7 @@ import {
 } from "./webhookTemplate.ts";
 import {
   acceptWebhookDedupe,
+  webhookReplayKey,
   acceptImmediateWebhookDedupe,
   releaseWebhookReplay,
   decodePendingTask,
@@ -175,6 +176,7 @@ export type WebhookDeliveryOutcome =
   | "filtered"
   | "not_found"
   | "blocked_by_policy"
+  | "target_unavailable"
   | "error";
 
 export type WebhookTriggerResult =
@@ -186,6 +188,8 @@ export type WebhookTriggerResult =
   | { readonly _tag: "not_found" }
   | { readonly _tag: "rejected_signature" }
   | { readonly _tag: "disabled" }
+  /** The thread a ping webhook leaves its pings in is archived or gone. */
+  | { readonly _tag: "target_unavailable" }
   | { readonly _tag: "blocked_by_policy" }
   | {
       readonly _tag: "rate_limited";
@@ -1812,6 +1816,12 @@ export const layer = Layer.effect(
       // Keep the existing next_run_at when the schedule itself is untouched:
       // editing a title or prompt must not postpone (or resurrect) a due
       // run — only schedule/enabled changes restart the clock.
+      const deliversPing =
+        input.schedule.type === "webhook" &&
+        (input.schedule.deliver ??
+          (existingTask?.schedule.type === "webhook"
+            ? existingTask.schedule.deliver
+            : undefined)) === "ping";
       const schedule: ScheduledTask["schedule"] =
         input.schedule.type === "webhook"
           ? {
@@ -1828,7 +1838,14 @@ export const layer = Layer.effect(
               ...(input.schedule.dedupe === undefined
                 ? existingTask?.schedule.type === "webhook" &&
                   existingTask.schedule.dedupe !== undefined
-                  ? { dedupe: existingTask.schedule.dedupe }
+                  ? {
+                      // A task switched to pings keeps its replay key and drops its window.
+                      dedupe: deliversPing
+                        ? existingTask.schedule.dedupe.replayKey === undefined
+                          ? {}
+                          : { replayKey: existingTask.schedule.dedupe.replayKey }
+                        : existingTask.schedule.dedupe,
+                    }
                   : {}
                 : { dedupe: input.schedule.dedupe }),
               ...webhookFilters(
@@ -1840,16 +1857,23 @@ export const layer = Layer.effect(
                     : undefined),
               ),
               // Omitted keeps it too. `turn` is the default and is not stored.
-              ...((input.schedule.deliver ??
-                (existingTask?.schedule.type === "webhook"
-                  ? existingTask.schedule.deliver
-                  : undefined)) === "ping"
-                ? { deliver: "ping" as const }
-                : {}),
+              ...(deliversPing ? { deliver: "ping" as const } : {}),
             }
           : input.schedule.type === "once"
             ? { type: "once", runAt: iso(DateTime.makeUnsafe(input.schedule.runAt)) }
             : input.schedule;
+      if (
+        schedule.type === "webhook" &&
+        schedule.deliver === "ping" &&
+        input.schedule.type === "webhook" &&
+        (input.schedule.dedupe?.coalesceKey !== undefined ||
+          input.schedule.dedupe?.coalesceWindowSeconds !== undefined)
+      ) {
+        return yield* taskError(
+          "A webhook that leaves pings does not coalesce requests: its pings already share one wake.",
+          { taskId: id },
+        );
+      }
       if (
         schedule.type === "webhook" &&
         schedule.deliver === "ping" &&
@@ -2891,6 +2915,7 @@ export const layer = Layer.effect(
                 payload: request.bodyText,
                 payloadBytes: request.body.byteLength,
                 idempotencyKey:
+                  (webhookReplayKey(task, request) || undefined) ??
                   request.headers["webhook-id"] ??
                   request.headers["x-github-delivery"] ??
                   request.headers["idempotency-key"] ??
@@ -2920,18 +2945,19 @@ export const layer = Layer.effect(
                 renderedPrompt: rendered.prompt,
                 error: message,
               });
-            } else {
-              yield* log(created.success.duplicate ? "duplicate" : "accepted", {
-                signatureVerified: signature !== null,
-                missing: rendered.missing,
-                renderedPrompt: rendered.prompt,
-              });
+              yield* observe("target_unavailable");
+              // Unarchiving the thread makes it deliverable, so a relay may send it again.
+              return yield* releaseClaim({ _tag: "target_unavailable" } as const);
             }
-            const outcome =
-              created._tag === "Success" && created.success.duplicate
-                ? ("duplicate" as const)
-                : ("accepted" as const);
-            yield* observe(created._tag === "Failure" ? "error" : outcome);
+            const outcome = created.success.duplicate
+              ? ("duplicate" as const)
+              : ("accepted" as const);
+            yield* log(outcome, {
+              signatureVerified: signature !== null,
+              missing: rendered.missing,
+              renderedPrompt: rendered.prompt,
+            });
+            yield* observe(outcome);
             return { _tag: "accepted", deliveryId, outcome } as const;
           }
 

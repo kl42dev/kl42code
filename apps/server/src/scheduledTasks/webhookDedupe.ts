@@ -14,6 +14,10 @@ function key(template: string | undefined, request: WebhookRequest): string {
     : NodeCrypto.createHash("sha256").update(rendered.prompt).digest("hex");
 }
 
+/** The task's own name for an event, or "" when it has none or the request lacks the field. */
+export const webhookReplayKey = (task: ScheduledTask, request: WebhookRequest) =>
+  key(task.schedule.type === "webhook" ? task.schedule.dedupe?.replayKey : undefined, request);
+
 export const releaseWebhookReplay = Effect.fn("ScheduledTaskService.releaseWebhookReplay")(
   function* (deliveryId: string) {
     const sql = yield* SqlClient.SqlClient;

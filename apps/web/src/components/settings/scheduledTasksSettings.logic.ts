@@ -151,6 +151,8 @@ export interface DraftState {
   readonly replayKey: string;
   readonly coalesceKey: string;
   readonly coalesceWindowSeconds: string;
+  /** Leaves pings in its thread, which share one wake, so it has no coalescing to set. */
+  readonly leavesPings: boolean;
   readonly filters: ReadonlyArray<WebhookFilterDraft>;
   /** The filter rows the form opened with. */
   readonly savedFilters: ReadonlyArray<WebhookFilterDraft>;
@@ -264,10 +266,11 @@ export function scheduleFromDraft(draft: DraftState): ScheduledTaskUpsertSchedul
   if (draft.scheduleMode === "webhook") {
     const maxDeliveryAgeMinutes = parseMaxDeliveryAge(draft.maxDeliveryAgeMinutes);
     const replayKey = draft.replayKey.trim();
-    const coalesceKey = draft.coalesceKey.trim();
-    const coalesceWindowSeconds = draft.coalesceWindowSeconds.trim()
-      ? Number(draft.coalesceWindowSeconds)
-      : undefined;
+    const coalesceKey = draft.leavesPings ? "" : draft.coalesceKey.trim();
+    const coalesceWindowSeconds =
+      !draft.leavesPings && draft.coalesceWindowSeconds.trim()
+        ? Number(draft.coalesceWindowSeconds)
+        : undefined;
     if (maxDeliveryAgeMinutes === undefined) return null;
     const parsedFilters = parseWebhookFilterDrafts(draft.filters);
     if (!("filters" in parsedFilters)) return null;
@@ -363,6 +366,7 @@ export function taskToDraft(task: ScheduledTask): DraftState {
       schedule.type === "webhook" && schedule.dedupe?.coalesceWindowSeconds !== undefined
         ? String(schedule.dedupe.coalesceWindowSeconds)
         : "",
+    leavesPings: schedule.type === "webhook" && schedule.deliver === "ping",
     maxDeliveryAgeMinutes:
       schedule.type === "webhook" && schedule.maxDeliveryAgeMinutes != null
         ? String(schedule.maxDeliveryAgeMinutes)

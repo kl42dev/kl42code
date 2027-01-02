@@ -300,7 +300,7 @@ describe("ThreadPingService", () => {
     world.threads.set(ThreadId.make("thread:archived"), { archived: true });
     return Effect.gen(function* () {
       yield* setClock;
-      yield* withPings(world, ({ pings }) =>
+      yield* withPings(world, ({ pings, watches }) =>
         Effect.gen(function* () {
           const to = (threadId: string) =>
             reason(pings.create(fromSender("x", { threadId: ThreadId.make(threadId) })));
@@ -309,14 +309,45 @@ describe("ThreadPingService", () => {
           assert.equal(yield* to(child), "invalid_target");
           assert.equal(yield* to(sender), "invalid_target");
 
+          const closed = yield* pings.create(fromSender("Closed before it filled"));
+          yield* pings.update({
+            pingId: closed.ping.id,
+            action: "resolve",
+            actor: { type: "user" },
+          });
           yield* Effect.forEach(
             Array.from({ length: 200 }, (_, index) => index),
-            (index) => pings.insert(fromSender(`Ping ${index}`)),
+            (index) => pings.insert(fromSender(`Ping ${index}`, { idempotencyKey: `k${index}` })),
             { discard: true },
           );
           assert.equal(yield* reason(pings.create(fromSender("One too many"))), "limit_reached");
           const listed = yield* pings.listForAgent(target);
           assert.deepStrictEqual([listed.pings.length, listed.omittedCount], [20, 180]);
+
+          // A sender that retries a stored ping is answered, not refused.
+          const retried = yield* pings.create(fromSender("Ping 0", { idempotencyKey: "k0" }));
+          assert.isTrue(retried.duplicate);
+          // Nothing else gets past the limit either: a reopen, a watch, an answer to a ping.
+          assert.equal(
+            yield* reason(
+              pings.update({ pingId: closed.ping.id, action: "reopen", actor: { type: "user" } }),
+            ),
+            "limit_reached",
+          );
+          assert.equal(yield* pings.insert(fromSender("Unchecked")), "full");
+          yield* watches.add({
+            threadId: target,
+            target: { type: "thread", threadId: sender },
+            events: ["run.completed"],
+          });
+          const fired = yield* watches.match({
+            event: event("full", { threadId: sender }),
+            isSubagent: false,
+            automatic: false,
+          });
+          // The event happened, so the one-shot watch is spent even though its ping was dropped.
+          assert.deepStrictEqual([fired.length, (yield* watches.list(target)).length], [0, 0]);
+          assert.equal((yield* pings.listForAgent(target)).omittedCount, 180);
         }),
       );
     }).pipe(Effect.provide(layerDatabase));
@@ -338,6 +369,23 @@ describe("ThreadPingService", () => {
         Effect.gen(function* () {
           assert.equal((yield* pings.listClosed(target)).pings.length, 0);
           assert.equal((yield* pings.listForAgent(target)).pings.length, 1);
+
+          // A server that never restarts drops them too, and hides one that is due.
+          const sql = yield* SqlClient.SqlClient;
+          const closedRows = sql<{ readonly count: number }>`
+            SELECT COUNT(*) AS count FROM thread_pings WHERE status <> 'open'
+          `.pipe(Effect.map((rows) => rows[0]!.count));
+          const { ping } = yield* pings.create(fromSender("Closed while running"));
+          yield* pings.update({ pingId: ping.id, action: "dismiss", actor: { type: "user" } });
+          yield* TestClock.adjust("30 days");
+          yield* TestClock.adjust("30 minutes");
+          assert.deepStrictEqual(
+            [(yield* pings.listClosed(target)).pings.length, yield* closedRows],
+            [0, 1],
+          );
+          yield* TestClock.adjust("1 hour");
+          yield* pings.drain;
+          assert.equal(yield* closedRows, 0);
         }),
       );
     }).pipe(Effect.provide(layerDatabase));

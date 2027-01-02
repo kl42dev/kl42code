@@ -132,8 +132,13 @@ export class ThreadPingService extends Context.Service<
   {
     /** Refuses a thread that cannot take one, stores the ping and wakes the thread for it. */
     readonly create: (input: PingInsert) => Effect.Effect<PingCreateResult, ThreadPingError>;
-    /** Stores a ping with no checks, in the caller's transaction. Call `announce` after it. */
-    readonly insert: (input: PingInsert) => Effect.Effect<PingCreateResult, SqlError.SqlError>;
+    /**
+     * Stores a ping without checking its target, in the caller's transaction. `full` means the
+     * thread has its limit of open pings and nothing was stored. Call `announce` after it.
+     */
+    readonly insert: (
+      input: PingInsert,
+    ) => Effect.Effect<PingCreateResult | "full", SqlError.SqlError>;
     readonly announce: (pings: ReadonlyArray<ThreadPing>) => Effect.Effect<void>;
     readonly update: (input: {
       readonly pingId: ThreadPingId;
@@ -207,8 +212,30 @@ const make = Effect.gen(function* () {
     return row ?? (yield* notFound());
   }, mapStorage);
 
+  const closedCutoff = Effect.map(DateTime.now, (now) =>
+    DateTime.formatIso(DateTime.subtract(now, { days: CLOSED_KEPT_DAYS })),
+  );
+
+  const isFull = Effect.fn("ThreadPingService.isFull")(function* (threadId: ThreadId) {
+    const [open] = yield* sql<{ readonly count: number }>`
+      SELECT COUNT(*) AS count FROM thread_pings
+      WHERE target_thread_id = ${threadId} AND status = 'open'
+    `;
+    return (open?.count ?? 0) >= THREAD_PING_MAX_OPEN;
+  });
+
   const insert: ThreadPingService["Service"]["insert"] = Effect.fn("ThreadPingService.insert")(
     function* (input) {
+      const existing = sql<PingRow>`
+        SELECT * FROM thread_pings
+        WHERE target_thread_id = ${input.threadId} AND source_kind = ${input.sourceKind}
+          AND source_id = ${input.sourceId}
+          AND idempotency_key = ${input.idempotencyKey?.slice(0, 200) ?? null}
+      `;
+      // A retry of a stored ping is answered even when the thread is full.
+      const [stored] = input.idempotencyKey === undefined ? [] : yield* existing;
+      if (stored !== undefined) return { ping: pingOf(stored), duplicate: true };
+      if (yield* isFull(input.threadId)) return "full";
       const now = yield* nowIso;
       const payload = input.payload?.slice(0, THREAD_PING_PAYLOAD_MAX_LENGTH).toWellFormed();
       const [added] = yield* sql<PingRow>`
@@ -230,13 +257,10 @@ const make = Effect.gen(function* () {
         ON CONFLICT DO NOTHING RETURNING *
       `;
       if (added !== undefined) return { ping: pingOf(added), duplicate: false };
-      const [existing] = yield* sql<PingRow>`
-        SELECT * FROM thread_pings
-        WHERE target_thread_id = ${input.threadId} AND source_kind = ${input.sourceKind}
-          AND source_id = ${input.sourceId} AND idempotency_key = ${input.idempotencyKey ?? null}
-      `;
-      return { ping: pingOf(existing!), duplicate: true };
+      return { ping: pingOf((yield* existing)[0]!), duplicate: true };
     },
+    // The count and the insert are one step, so two senders cannot both take the last place.
+    (effect) => sql.withTransaction(effect),
   );
 
   const readPause = Effect.fn("ThreadPingService.readPause")(function* (threadId: ThreadId) {
@@ -468,21 +492,13 @@ const make = Effect.gen(function* () {
           message: "A thread cannot ping itself.",
         });
       }
-      const result = yield* sql.withTransaction(
-        Effect.gen(function* () {
-          const [open] = yield* sql<{ readonly count: number }>`
-            SELECT COUNT(*) AS count FROM thread_pings
-            WHERE target_thread_id = ${input.threadId} AND status = 'open'
-          `;
-          if ((open?.count ?? 0) >= THREAD_PING_MAX_OPEN) {
-            return yield* new ThreadPingError({
-              reason: "limit_reached",
-              message: `This thread already has ${THREAD_PING_MAX_OPEN} open pings.`,
-            });
-          }
-          return yield* insert(input);
-        }),
-      );
+      const result = yield* insert(input);
+      if (result === "full") {
+        return yield* new ThreadPingError({
+          reason: "limit_reached",
+          message: `This thread already has ${THREAD_PING_MAX_OPEN} open pings.`,
+        });
+      }
       if (!result.duplicate) yield* announce([result.ping]);
       return result;
     },
@@ -503,6 +519,12 @@ const make = Effect.gen(function* () {
       why: `Your ping "${oneLine(row.why, 80)}" was ${row.status}${note}`,
       idempotencyKey: `resolved:${row.ping_id}`,
     });
+    if (added === "full") {
+      yield* Effect.logWarning("A ping's sender has no room to be told how it ended", {
+        threadId: sender.id,
+      });
+      return [];
+    }
     return added.duplicate ? [] : [added.ping];
   });
 
@@ -533,11 +555,25 @@ const make = Effect.gen(function* () {
       }
       if (action === "reopen") {
         // Its digest is forgotten with it, so the thread is woken for it again.
-        const [row] = yield* sql<PingRow>`
-          UPDATE thread_pings SET status = 'open', digest_id = NULL, delivered_at = NULL,
-            resolved_at = NULL, resolved_by = NULL, resolution_note = NULL, updated_at = ${now}
-          WHERE ping_id = ${pingId} AND status <> 'open' RETURNING *
-        `;
+        const row = yield* sql.withTransaction(
+          Effect.gen(function* () {
+            if (
+              current.status !== "open" &&
+              (yield* isFull(ThreadId.make(current.target_thread_id)))
+            ) {
+              return yield* new ThreadPingError({
+                reason: "limit_reached",
+                message: `This thread already has ${THREAD_PING_MAX_OPEN} open pings.`,
+              });
+            }
+            const rows = yield* sql<PingRow>`
+              UPDATE thread_pings SET status = 'open', digest_id = NULL, delivered_at = NULL,
+                resolved_at = NULL, resolved_by = NULL, resolution_note = NULL, updated_at = ${now}
+              WHERE ping_id = ${pingId} AND status <> 'open' RETURNING *
+            `;
+            return rows[0];
+          }),
+        );
         if (row !== undefined) yield* announce([pingOf(row)]);
         return pingOf(row ?? current);
       }
@@ -637,13 +673,16 @@ const make = Effect.gen(function* () {
     } satisfies ThreadPingsEvent;
   }, mapStorage);
 
-  const prepare = Effect.fn("ThreadPingService.prepare")(function* () {
-    const now = yield* DateTime.now;
+  const dropOldClosed = Effect.gen(function* () {
     yield* sql`
-      DELETE FROM thread_pings
-      WHERE status <> 'open'
-        AND resolved_at < ${DateTime.formatIso(DateTime.subtract(now, { days: CLOSED_KEPT_DAYS }))}
+      DELETE FROM thread_pings WHERE status <> 'open' AND resolved_at < ${yield* closedCutoff}
     `;
+  }).pipe(
+    Effect.catchCause((cause) => Effect.logWarning("Dropping old closed pings failed", { cause })),
+  );
+
+  const prepare = Effect.fn("ThreadPingService.prepare")(function* () {
+    yield* dropOldClosed;
     const owed = yield* sql<{ readonly target_thread_id: ThreadId }>`
       SELECT DISTINCT target_thread_id FROM thread_pings
       WHERE status = 'open' AND delivered_at IS NULL
@@ -670,7 +709,9 @@ const make = Effect.gen(function* () {
     }),
     listClosed: Effect.fn("ThreadPingService.listClosed")(function* (threadId) {
       const rows = yield* sql<PingRow>`
-        SELECT * FROM thread_pings WHERE target_thread_id = ${threadId} AND status <> 'open'
+        SELECT * FROM thread_pings
+        WHERE target_thread_id = ${threadId} AND status <> 'open'
+          AND resolved_at >= ${yield* closedCutoff}
         ORDER BY resolved_at DESC, ping_id DESC LIMIT ${CLOSED_LISTED}
       `;
       return { pings: rows.map((row) => pingOf(row)) };
@@ -701,6 +742,13 @@ const make = Effect.gen(function* () {
         prepare().pipe(
           Effect.catchCause((cause) => Effect.logWarning("Preparing pings failed", { cause })),
           Effect.ensuring(Deferred.succeed(prepared, undefined)),
+        ),
+      );
+      // A server can run for months, so startup alone would keep closed pings past their time.
+      yield* forkParked(
+        Effect.sleep("1 hour").pipe(
+          Effect.andThen(FiberSet.run(work, dropOldClosed)),
+          Effect.forever,
         ),
       );
     }),

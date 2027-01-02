@@ -292,6 +292,17 @@ describe("webhook scheduled tasks", () => {
     for (const coalesceWindowSeconds of ["9", "3601", "1.5", "abc"]) {
       expect(scheduleFromDraft({ ...draft, coalesceWindowSeconds })).toBeNull();
     }
+    // A webhook that leaves pings does not coalesce, so a stored window is dropped on save.
+    const pingDraft = taskToDraft({
+      ...webhookTask,
+      schedule: { type: "webhook", signature: null, dedupe, deliver: "ping" },
+    });
+    expect(scheduleFromDraft(pingDraft)).toMatchObject({
+      dedupe: { replayKey: dedupe.replayKey },
+    });
+    expect(scheduleFromDraft(pingDraft)).not.toMatchObject({
+      dedupe: { coalesceKey: dedupe.coalesceKey },
+    });
   });
 
   it("keeps a stored secret when the secret field is left blank", () => {

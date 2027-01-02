@@ -508,6 +508,8 @@ const make = Effect.gen(function* () {
           );
       }
       yield* commit([], sequence, sequence);
+      // Pings that arrived while it was archived, or busy just before, were held for this.
+      if (event.type === "thread.unarchived") yield* pings.runEnded(event.threadId);
       return;
     }
     // A thread that cannot be read must not stop every other thread's events.
