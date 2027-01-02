@@ -40,8 +40,14 @@ import { EnvironmentRegistry } from "../connection/registry.ts";
 import { EnvironmentSupervisor } from "../connection/supervisor.ts";
 import { waitingForConnect } from "../connection/teamHostAuthorization.ts";
 import { mapTeamHostError } from "../connection/teamHostProtocol.ts";
+import {
+  TeamHostConnections,
+  type TeamHostDirectory,
+  type TeamHostTarget,
+} from "../connection/teamHostConnections.ts";
 import { layerRemoteHttpClient } from "../rpc/http.ts";
 import type { RpcSession } from "../rpc/session.ts";
+import { createTeamScopesAtom, keptTeamId, resolveTeamScope } from "../state/teamScope.ts";
 import { managedRelaySessionAtom, type ManagedRelaySession } from "./managedRelayState.ts";
 import {
   canFinishStopping,
@@ -447,9 +453,65 @@ const setup = Effect.fn("TestSharing.setup")(function* (options: { readonly url?
     retryNow: Effect.void,
   });
   const connected = Layer.succeed(EnvironmentSupervisor, supervisor);
+  const session = {
+    kind: "ws-connect",
+    accountId: "owner",
+    registryOrigin: RELAY,
+    readAccessToken: () => Effect.succeed("relay-token"),
+    onUnauthorized: () => {},
+    relayData: {
+      capabilities: async () => ({ teamHostLinksV1: true }),
+      listMyTeams: async () => ({ teams }),
+      invalidateDiscovery: () => {},
+      refreshTeamAccess: async () => null,
+    },
+  } satisfies ManagedRelaySession;
+  const directory = yield* SubscriptionRef.make<TeamHostDirectory>({
+    accountId: session.accountId,
+    relayOrigin: RELAY,
+    confirmed: true,
+    targets: [],
+  });
+  let listings = 0;
+  const teamHosts = Layer.succeed(TeamHostConnections, {
+    account: Stream.succeed({
+      status: "signed-in" as const,
+      relayOrigin: RELAY,
+      accountId: session.accountId,
+      generation: session,
+    }),
+    directory: SubscriptionRef.changes(directory),
+    list: Effect.gen(function* () {
+      listings += 1;
+      const targets: TeamHostTarget[] = [];
+      if (relay?.active) {
+        for (const { teamId, approvalId } of relay.links) {
+          const grant = grants.get(`${teamId} ${session.accountId}`);
+          if (!grant?.enabled) continue;
+          targets.push({
+            teamId,
+            teamName: teams.find(({ id }) => id === teamId)!.name,
+            multiTeam: true,
+            environmentId: studio,
+            enrollmentId: relay.id,
+            approvalId,
+            origins: [hostUrl],
+            grantId: `grant-${grant.accountId}`,
+            grantVersion: grant.version,
+            profile: "trusted-operator",
+            permissions,
+          });
+        }
+      }
+      yield* SubscriptionRef.update(directory, (current) => ({ ...current, targets }));
+      return targets;
+    }),
+    open: () => Effect.die("unused"),
+  });
   const runtime = Atom.runtime(
     Layer.mergeAll(
       layerRemoteHttpClient(fetch),
+      teamHosts,
       // Hermes and a page on plain HTTP have no SubtleCrypto.
       WebCrypto.layer({} as Crypto),
       Layer.mock(EnvironmentRegistry)({
@@ -470,41 +532,30 @@ const setup = Effect.fn("TestSharing.setup")(function* (options: { readonly url?
     ...registry.get(wsConnectAccountAtom),
     account: { userId: "owner", username: "owner", role: "admin" },
   });
-  registry.set(managedRelaySessionAtom, {
-    kind: "ws-connect",
-    accountId: "owner",
-    registryOrigin: RELAY,
-    readAccessToken: () => Effect.succeed("relay-token"),
-    onUnauthorized: () => {},
-    relayData: {
-      capabilities: async () => ({ teamHostLinksV1: true }),
-      listMyTeams: async () => ({ teams }),
-      invalidateDiscovery: () => {},
-      refreshTeamAccess: async () => null,
-    },
-  } satisfies ManagedRelaySession);
+  registry.set(managedRelaySessionAtom, session);
+  const catalogAtom = Atom.make({
+    isReady: true,
+    entries: new Map([
+      [
+        studio,
+        {
+          target,
+          profile: Option.some(
+            new BearerConnectionProfile({
+              connectionId: "bearer:studio",
+              environmentId: studio,
+              label: "studio",
+              httpBaseUrl: hostUrl,
+              wsBaseUrl: hostUrl.replace("http", "ws"),
+            }),
+          ),
+          enabled: true,
+        },
+      ],
+    ]),
+  });
   const sharing = createTeamHostSharing(runtime, {
-    catalogAtom: Atom.make({
-      isReady: true,
-      entries: new Map([
-        [
-          studio,
-          {
-            target,
-            profile: Option.some(
-              new BearerConnectionProfile({
-                connectionId: "bearer:studio",
-                environmentId: studio,
-                label: "studio",
-                httpBaseUrl: hostUrl,
-                wsBaseUrl: hostUrl.replace("http", "ws"),
-              }),
-            ),
-            enabled: true,
-          },
-        ],
-      ]),
-    }),
+    catalogAtom,
     configAtom: () => Atom.make(null),
   });
   yield* AtomRegistry.mount(registry, sharing.environment(studio));
@@ -533,6 +584,8 @@ const setup = Effect.fn("TestSharing.setup")(function* (options: { readonly url?
     registry,
     requests,
     confirmed,
+    scopes: createTeamScopesAtom(runtime, catalogAtom),
+    listings: () => listings,
     share,
     when,
     view: () => registry.get(sharing.environment(studio)),
@@ -773,6 +826,62 @@ describe("sharing an environment with a team", () => {
       expect(canFinishStopping(failure!)).toBe(again);
       refuse(null);
       expect(yield* stop).toBeNull();
+    }),
+  );
+
+  it.effect("refreshes confirmed team scopes after sharing changes, including lost replies", () =>
+    Effect.gen(function* () {
+      const fixture = yield* setup();
+      const { registry, scopes, share, sharing, when, loseReply, view, listings } = fixture;
+      yield* AtomRegistry.mount(registry, scopes);
+      yield* AtomRegistry.toStream(registry, scopes).pipe(
+        Stream.filter(({ status }) => status === "confirmed"),
+        Stream.runHead,
+      );
+      yield* when(({ status }) => status === "ready");
+      const expectTeams = (expected: string[], count: number) => {
+        expect(registry.get(scopes).teams.map(({ id }) => id)).toEqual(expected);
+        expect(listings()).toBe(count);
+      };
+      expectTeams([], 0);
+
+      expect(yield* share(DESIGN, ["owner"])).toBeNull();
+      expectTeams([DESIGN], 1);
+      expect(resolveTeamScope(registry.get(scopes), DESIGN).includes(studio)).toBe(true);
+
+      loseReply("/confirm");
+      expect(yield* share(PLATFORM, ["owner"])).toMatchObject({ step: "confirm" });
+      expectTeams([DESIGN, PLATFORM], 2);
+
+      const design = view()!.shares.find(({ teamId }) => teamId === DESIGN)!;
+      expect(
+        yield* Effect.promise(() =>
+          sharing.save(registry, {
+            environmentId: studio,
+            teamId: DESIGN,
+            share: design,
+            addresses: "",
+            chosen: new Set(),
+          }),
+        ),
+      ).toBeNull();
+      expectTeams([PLATFORM], 3);
+      expect(keptTeamId(registry.get(scopes), DESIGN)).toBeNull();
+
+      const platform = view()!.shares.find(({ teamId }) => teamId === PLATFORM)!;
+      loseReply("/link");
+      expect(yield* Effect.promise(() => sharing.stop(registry, platform))).toMatchObject({
+        step: "unlist",
+      });
+      expectTeams([], 4);
+      expect(resolveTeamScope(registry.get(scopes), PLATFORM).team).toBeNull();
+
+      expect(yield* share(DESIGN, ["owner"])).toBeNull();
+      expectTeams([DESIGN], 5);
+      const restored = view()!.shares.find(({ teamId }) => teamId === DESIGN)!;
+      expect(yield* Effect.promise(() => sharing.stop(registry, restored))).toBeNull();
+      expectTeams([], 6);
+      expect(keptTeamId(registry.get(scopes), DESIGN)).toBeNull();
     }),
   );
 

@@ -21,6 +21,7 @@ import {
   runAtomCommand,
 } from "../state/runtime.ts";
 import { createEnvironmentSessionAtoms } from "../state/session.ts";
+import { requestTeamHostListing } from "../state/teamScope.ts";
 import { PersonalHostError, type PersonalHostAccount } from "./personalHostClient.ts";
 import {
   accountAtom,
@@ -374,6 +375,7 @@ export function createTeamHostSharing<R, E>(
     operation: (
       account: PersonalHostAccount,
     ) => Effect.Effect<A, PersonalHostError, EnvironmentRegistry | HttpClient.HttpClient>,
+    { changesSharing = false } = {},
   ): Promise<{ readonly value: A } | { readonly error: PersonalHostError }> => {
     const account = registry.get(accountAtom);
     if (account === null) return { error: new PersonalHostError({ reason: "signed-out" }) };
@@ -392,6 +394,8 @@ export function createTeamHostSharing<R, E>(
       { reportFailure: false },
     );
     if (registry.get(accountAtom) !== account) return { error: sessionChanged() };
+    // A failed operation may have changed a grant before it got its error.
+    if (changesSharing) requestTeamHostListing(registry, account.session);
     if (result._tag === "Success" && value) return value;
     const error = result._tag === "Failure" ? commandFailure(result) : unexpected();
     if (error.reason === "installation-admin-required") {
@@ -428,10 +432,14 @@ export function createTeamHostSharing<R, E>(
     ) => Effect.Effect<void, PersonalHostError, EnvironmentRegistry | HttpClient.HttpClient>,
   ): Promise<SharingFailure | null> => {
     let step: SharingStep = "check";
-    const result = await run(registry, environmentId, (account) =>
-      operation(account, (next) => {
-        step = next;
-      }),
+    const result = await run(
+      registry,
+      environmentId,
+      (account) =>
+        operation(account, (next) => {
+          step = next;
+        }),
+      { changesSharing: true },
     );
     await refresh(registry, environmentId);
     return "error" in result ? { step, error: result.error } : null;
@@ -529,8 +537,11 @@ export function createTeamHostSharing<R, E>(
       registry: AtomRegistry.AtomRegistry,
       { environmentId, enrollmentId }: Pick<SharedEnvironment, "environmentId" | "enrollmentId">,
     ) => {
-      const result = await run(registry, environmentId, (account) =>
-        disableSharedHost(account, enrollmentId),
+      const result = await run(
+        registry,
+        environmentId,
+        (account) => disableSharedHost(account, enrollmentId),
+        { changesSharing: true },
       );
       registry.refresh(directoryAtom);
       return settingsResult(result);
