@@ -163,8 +163,8 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("MCP server secre
           },
         },
       });
-      const val = (entry: ServerSettings["mcpServers"][string] | undefined) =>
-        entry?.transport.type === "http" ? entry.transport.headers[0]?.value : undefined;
+      const val = (entry: { readonly transport?: McpServerTransport } | undefined) =>
+        entry?.transport?.type === "http" ? entry.transport.headers[0]?.value : undefined;
       assert.equal(val(written.mcpServers["linear-ws1"]), "ws1-secret");
       assert.equal(val(written.mcpServers["linear-ws2"]), "ws2-secret");
       assert.equal(
