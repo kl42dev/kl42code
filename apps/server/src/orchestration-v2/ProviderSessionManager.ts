@@ -1000,15 +1000,13 @@ export const layerWithOptions = (
                   };
                 }).pipe(
                   // A failed read must not hand a captain every tool.
-                  Effect.catchIf(
-                    (cause) =>
-                      existing !== undefined || cause._tag === "ProjectionStoreThreadNotFoundError",
-                    () =>
+                  Effect.catchTags({
+                    ProjectionStoreThreadNotFoundError: () =>
                       Effect.succeed({
                         subagent: resolved?.thread.subagent === true,
                         captain: isCaptainSession(existing),
                       }),
-                  ),
+                  }),
                 );
                 const browserToolsAvailable = !captain && availability.browserToolsAvailable;
                 const deviceToolsAvailable = !captain && availability.deviceToolsAvailable;

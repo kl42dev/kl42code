@@ -53,7 +53,8 @@ export const captainStory = <A, E, R>(
         driver,
         yield* Queue.unbounded<ProviderAdapter.ProviderAdapterV2Event>(),
       );
-      return yield* makeStory(name, cwd, provider).pipe(
+      const detachRequests: DetachRequest[] = [];
+      return yield* makeStory(name, cwd, provider, detachRequests).pipe(
         Effect.flatMap(body),
         Effect.provide(
           ProviderReplayHarness.layerWithRegistry(
@@ -62,6 +63,25 @@ export const captainStory = <A, E, R>(
             {
               runEffectWorker: false,
               runContinuationWorker: true,
+              wrapEffectOutbox: (outbox) => ({
+                ...outbox,
+                enqueue: (effects) => {
+                  for (const effect of effects) {
+                    if (effect.request.type === "provider-session.detach") {
+                      detachRequests.push({
+                        threadId: effect.threadId,
+                        ...(effect.request.detail === undefined
+                          ? {}
+                          : { detail: effect.request.detail }),
+                        ...(effect.request.revokeMcpCredential === undefined
+                          ? {}
+                          : { revokeMcpCredential: effect.request.revokeMcpCredential }),
+                      });
+                    }
+                  }
+                  return outbox.enqueue(effects);
+                },
+              }),
               serverSettings: {
                 ...settings,
                 providerInstances: { [provider.instanceId]: { driver, enabled: true } },
@@ -187,12 +207,19 @@ const makeProvider = (
   return { adapter, instanceId, driver, started, steered, unloaded, events, terminal };
 };
 
+type DetachRequest = {
+  readonly threadId: ThreadId;
+  readonly detail?: string;
+  readonly revokeMcpCredential?: boolean;
+};
+
 type CaptainStory = Effect.Success<ReturnType<typeof makeStory>>;
 
 const makeStory = Effect.fn("CaptainStory.make")(function* (
   name: string,
   cwd: string,
   provider: ReturnType<typeof makeProvider>,
+  detachRequests: ReadonlyArray<DetachRequest>,
 ) {
   const orchestrator = yield* Orchestrator.OrchestratorV2;
   const projections = yield* ProjectionStore.ProjectionStoreV2;
@@ -338,6 +365,8 @@ const makeStory = Effect.fn("CaptainStory.make")(function* (
     projections,
     history,
     unloaded,
+    detachEffects: (threadId: ThreadId) =>
+      Effect.sync(() => detachRequests.filter((effect) => effect.threadId === threadId)),
     until,
     drain,
     dispatch,
