@@ -142,8 +142,6 @@ const runtime = await offlineRuntime(
     const reply = helpers.reply(
       toolCalling.has(label) ? helpers.call("fixture", { tag: label }) : `${label} answer`,
     );
-    if (retryable.has(label))
-      return { ...reply, stopReason: "error" as const, errorMessage: "503 overloaded" };
     return failing.has(label)
       ? { ...reply, stopReason: "error" as const, errorMessage: "synthetic failure" }
       : reply;
@@ -167,7 +165,6 @@ provider.streamSimple = (model, transcript, options) => {
   signals.set(transcript, signal);
   return streamSimple(model, transcript, options);
 };
-let retryable = new Set<string>();
 let refusals = 0;
 // Every compaction task this process saw, by ID, as its latest commit left it.
 const compactions = new Map<
@@ -240,7 +237,6 @@ const handlers: Record<string, (command: Command) => unknown> = {
     failing = new Set(command.failing as string[]);
     toolCalling = new Set((command.tools ?? []) as string[]);
     toolGated = new Set((command.toolGated ?? []) as string[]);
-    retryable = new Set((command.retryable ?? []) as string[]);
     if (command.signal !== undefined) signalMode = command.signal as "honor" | "ignore";
     if (command.afterRun)
       runtime.options.registry.install({
