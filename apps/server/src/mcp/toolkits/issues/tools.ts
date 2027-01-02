@@ -240,7 +240,7 @@ export type ListThreadIssuesResult = typeof ListThreadIssuesResult.Type;
 
 const ListIssuesTool = Tool.make("list_issues", {
   description:
-    "List issues in a project's tracker, newest updated first. Pass the returned nextCursors as cursors for the next page.",
+    "List issues in a project's tracker, newest updated first. When the user chose a main tracker for the project, only its issues are listed unless allTrackers is true. Pass the returned nextCursors as cursors for the next page.",
   parameters: Schema.Struct({
     projectId: Schema.optional(
       ProjectId.annotate({ description: "Defaults to this thread's project." }),
@@ -253,6 +253,11 @@ const ListIssuesTool = Tool.make("list_issues", {
     ),
     limit: Schema.optional(Schema.Int.check(Schema.isBetween({ minimum: 1, maximum: 100 }))),
     cursors: Schema.optional(Schema.Record(Schema.String, Schema.String)),
+    allTrackers: Schema.optional(
+      Schema.Boolean.annotate({
+        description: "Also list the project's other trackers. Defaults to false.",
+      }),
+    ),
   }),
   success: ListIssuesResult,
   failure: IssueToolError,
@@ -286,7 +291,8 @@ const CreateIssueTool = Tool.make("create_issue", {
     ),
     scope: Schema.optional(
       TrimmedNonEmptyString.annotate({
-        description: "A bound team or repository, such as OPS. Defaults to the project's first.",
+        description:
+          "A bound team or repository, such as OPS. Defaults to the project's main tracker.",
       }),
     ),
     title: TrimmedNonEmptyString.check(Schema.isMaxLength(1024)),

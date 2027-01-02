@@ -1092,6 +1092,9 @@ export class ServerSettingsService extends Context.Service<
 
     readonly getSettings: Effect.Effect<ServerSettings, ServerSettingsError>;
 
+    /** Fails where `getSettings` answers with defaults for a file it could not fully read. */
+    readonly getCompleteSettings: Effect.Effect<ServerSettings, ServerSettingsError>;
+
     readonly getProjectHarnessPins: (
       input: GetProjectHarnessPinsInput,
     ) => Effect.Effect<ProjectHarnessPinsView, ProjectHarnessPinsError>;
@@ -1338,6 +1341,7 @@ const makeTest = Effect.fn("serverSettings.makeTest")(function* (
     start: Effect.void,
     ready: Effect.void,
     getSettings,
+    getCompleteSettings: getSettings,
     getProjectHarnessPins: (input) =>
       writeSemaphore.withPermits(1)(
         Effect.gen(function* () {
@@ -2207,6 +2211,19 @@ const make = Effect.gen(function* () {
       );
     });
   const getMaterializedSettings = getSettingsFromCache.pipe(Effect.flatMap(materializeEffective));
+  const getCompleteSettings = Cache.get(settingsCache, cacheKey).pipe(
+    Effect.flatMap(({ settings, parseFailure }) =>
+      Option.isNone(parseFailure)
+        ? materializeEffective(settings)
+        : Effect.fail(
+            new ServerSettingsError({
+              settingsPath,
+              operation: "read-file",
+              cause: parseFailure.value,
+            }),
+          ),
+    ),
+  );
 
   const readConfiguredRescueGenerator = Effect.fn("ServerSettings.readConfiguredRescueGenerator")(
     function* (input: RescueGeneratorSelectionInput) {
@@ -2978,6 +2995,7 @@ const make = Effect.gen(function* () {
     start,
     ready: Deferred.await(startedDeferred),
     getSettings: getMaterializedSettings,
+    getCompleteSettings,
     getProjectHarnessPins,
     setProjectHarnessPins,
     sweepDeletedProjectSettingsOverrides,

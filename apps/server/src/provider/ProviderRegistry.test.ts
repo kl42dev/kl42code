@@ -440,6 +440,7 @@ function makeMutableServerSettingsService(
       start: Effect.void,
       ready: Effect.void,
       getWsConnectClientConfig: Effect.succeed({ wsConnectUrl: null }),
+      getCompleteSettings: Effect.die("Unexpected complete settings read"),
       getSettings: Ref.get(settingsRef),
       peekAgentToolSettings: () => Effect.undefined,
       peekHasProjectContextPolicy: () => Effect.undefined,

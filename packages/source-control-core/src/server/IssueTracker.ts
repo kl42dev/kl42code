@@ -83,6 +83,8 @@ export interface TrackerIssuePage {
 
 export interface TrackerIssueDetail extends TrackerIssueSummary {
   readonly body: string;
+  /** The tracker's own branch name for the issue, where it links a branch that uses it. */
+  readonly branchName?: string | undefined;
   readonly viewer: string | null;
   readonly viewerPermissions: IssueViewerPermissions;
   /** Every state the issue can be in, in workflow order; `setState` is asked for one by name. */

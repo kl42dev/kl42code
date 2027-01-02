@@ -9,6 +9,8 @@ import {
   issueTrackerDisconnectMessage,
   issueTrackerScopeOptions,
   issueTrackerSummary,
+  mainIssueTrackerChoice,
+  usableIssueTrackers,
 } from "@t3tools/client-runtime/state/issue-trackers";
 import { squashAtomCommandFailure } from "@t3tools/client-runtime/state/runtime";
 import { T, useGT, useMessages } from "gt-react";
@@ -22,6 +24,7 @@ import type {
 } from "@t3tools/contracts";
 
 import { ensureLocalApi } from "../../localApi";
+import type { SidebarProjectGroupMember } from "../../sidebarProjectGrouping";
 import { useEnvironmentQuery } from "../../state/query";
 import { issueTrackerEnvironment } from "../../state/issueTrackers";
 import { useProjects, useServerConfigs } from "../../state/entities";
@@ -38,6 +41,11 @@ import { Skeleton } from "../ui/skeleton";
 import { SecretInput } from "./SecretInput";
 import { SettingsRow, SettingsSection } from "./settingsLayout";
 import { useSearchableSetting } from "./settingsSearch";
+import {
+  useScopedSettings,
+  useScopedSettingsMixed,
+  useUpdateScopedSettings,
+} from "./useScopedSettings";
 
 type TrackerIcon = ElementType<{ className?: string }>;
 
@@ -112,6 +120,128 @@ export function IssueTrackerSettings({ environmentId }: { readonly environmentId
       })}
     </SettingsSection>
   );
+}
+
+const NO_MAIN_TRACKER = "";
+
+/**
+ * One project's trackers: which one is its main one, and the standalone scopes each checkout
+ * reads. Absent while no standalone tracker is connected, as there is nothing to choose.
+ */
+export function ProjectIssueTrackerSettings({
+  members,
+}: {
+  readonly members: ReadonlyArray<SidebarProjectGroupMember>;
+}) {
+  const gt = useGT();
+  const lists = useAtomValue(
+    issueTrackerEnvironment.connectionLists(members.map((member) => member.environmentId)),
+  );
+  const choice = mainIssueTrackerChoice(members, useServerConfigs(), lists, useMessages());
+  const teams = members.filter(
+    (member) => usableIssueTrackers(lists.get(member.environmentId)).length > 0,
+  );
+  if (choice === null && teams.length === 0) return null;
+  return (
+    <SettingsSection id="project-issue-trackers" title={gt("Issue trackers")}>
+      {choice === null ? null : <MainIssueTrackerRow choice={choice} />}
+      {teams.map((member) => (
+        <CheckoutTrackerBindings
+          key={member.physicalProjectKey}
+          member={member}
+          showEnvironment={members.length > 1}
+        />
+      ))}
+    </SettingsSection>
+  );
+}
+
+function MainIssueTrackerRow({
+  choice: { options, unavailable, description },
+}: {
+  readonly choice: NonNullable<ReturnType<typeof mainIssueTrackerChoice>>;
+}) {
+  const gt = useGT();
+  const searchableSetting = useSearchableSetting();
+  const value = useScopedSettings((settings) => settings.defaultIssueTracker);
+  const mixed = useScopedSettingsMixed(["defaultIssueTracker"]);
+  const updateSettings = useUpdateScopedSettings();
+  const label = options?.find((option) => option.value === value)?.label ?? (value && unavailable);
+  return (
+    <SettingsRow
+      // Bound to the setting, the row would offer to reset every checkout it offers no choice for.
+      {...(options === null
+        ? {}
+        : { serverScoped: true, settingKeys: ["defaultIssueTracker"] as const, mixed })}
+      {...searchableSetting("main-issue-tracker")}
+      description={description}
+      control={
+        options === null ? null : (
+          <Select
+            value={mixed ? null : (value ?? NO_MAIN_TRACKER)}
+            onValueChange={(next) =>
+              updateSettings({
+                defaultIssueTracker: options.find((option) => option.value === next)?.value ?? null,
+              })
+            }
+          >
+            <SelectTrigger size="sm" aria-label={gt("Main issue tracker")}>
+              <SelectValue>
+                {mixed
+                  ? gt("Mixed", { $context: "values differ across targets" })
+                  : (label ?? gt("Not set"))}
+              </SelectValue>
+            </SelectTrigger>
+            <SelectPopup align="end" alignItemWithTrigger={false}>
+              <SelectItem value={NO_MAIN_TRACKER}>{gt("Not set")}</SelectItem>
+              {options.map((option) => (
+                <SelectItem key={option.value} value={option.value}>
+                  {option.label}
+                </SelectItem>
+              ))}
+            </SelectPopup>
+          </Select>
+        )
+      }
+    />
+  );
+}
+
+function CheckoutTrackerBindings({
+  member,
+  showEnvironment,
+}: {
+  readonly member: SidebarProjectGroupMember;
+  readonly showEnvironment: boolean;
+}) {
+  const { environmentId } = member;
+  const query = useEnvironmentQuery(
+    issueTrackerEnvironment.connections({ environmentId, input: {} }),
+  );
+  const canEdit = useAtomValue(issueTrackerEnvironment.bindProject.permissionAtom(environmentId));
+  const connections = [...(query.data?.trackers ?? []), ...(query.data?.accounts ?? [])];
+  return usableIssueTrackers(query.data).map((tracker) => (
+    <ProjectBindings
+      key={`${tracker.tracker}-${tracker.accountId ?? ""}`}
+      environmentId={environmentId}
+      tracker={tracker}
+      connections={connections}
+      bindings={issueTrackerBindings(query.data)}
+      refreshing={query.isPending}
+      refreshFailed={query.error !== null}
+      checkout={{
+        projectId: member.id,
+        label: [
+          tracker.displayName,
+          tracker.workspace,
+          showEnvironment ? (member.environmentLabel ?? environmentId) : null,
+        ]
+          .filter(Boolean)
+          .join(" · "),
+        disabled: !canEdit,
+      }}
+    />
+  ));
 }
 
 function TrackerRow({
@@ -297,7 +427,10 @@ function TrackerRow({
   );
 }
 
-/** One picker per project of this environment: which of the tracker's scopes it reads, if any. */
+/**
+ * One picker per project of this environment: which of the tracker's scopes it reads, if any.
+ * `checkout` narrows it to one project's picker, named after the tracker.
+ */
 function ProjectBindings({
   environmentId,
   tracker,
@@ -305,6 +438,7 @@ function ProjectBindings({
   bindings,
   refreshing,
   refreshFailed,
+  checkout,
 }: {
   readonly environmentId: EnvironmentId;
   readonly tracker: IssueTrackerConnection;
@@ -312,9 +446,18 @@ function ProjectBindings({
   readonly bindings: IssueTrackerConnectionList["bindings"];
   readonly refreshing: boolean;
   readonly refreshFailed: boolean;
+  readonly checkout?: {
+    readonly projectId: ProjectId;
+    readonly label: string;
+    readonly disabled: boolean;
+  };
 }) {
   const gt = useGT();
-  const projects = useProjects().filter((project) => project.environmentId === environmentId);
+  const projects = useProjects().filter(
+    (project) =>
+      project.environmentId === environmentId &&
+      (checkout === undefined || project.id === checkout.projectId),
+  );
   const bind = useAtomCommand(issueTrackerEnvironment.bindProject, {
     label: `bind project to ${tracker.displayName}`,
   });
@@ -346,25 +489,27 @@ function ProjectBindings({
 
   return (
     <>
-      <SettingsRow
-        title={gt("Projects")}
-        description={gt(
-          "Pick one or more {tracker} {scope}s for each project. Their issues list beside the repository's own, and agents file new issues in the first one unless asked for another.",
-          { tracker: tracker.displayName, scope: tracker.scopeNoun },
-        )}
-      />
+      {checkout === undefined ? (
+        <SettingsRow
+          title={gt("Projects")}
+          description={gt(
+            "Pick one or more {tracker} {scope}s for each project. Their issues list beside the repository's own. When agents file in {tracker}, they use the first one unless asked for another.",
+            { tracker: tracker.displayName, scope: tracker.scopeNoun },
+          )}
+        />
+      ) : null}
       {projects.map((project) => {
         const value = bound(project.id);
         const options = issueTrackerScopeOptions(tracker, value);
         return (
           <SettingsRow
             key={project.id}
-            title={project.title}
+            title={checkout?.label ?? project.title}
             control={
               <Select
                 multiple
                 value={[...value]}
-                disabled={busy}
+                disabled={busy || checkout?.disabled}
                 onValueChange={(next) => void change(project.id, next)}
               >
                 <SelectTrigger

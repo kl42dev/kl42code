@@ -50,6 +50,7 @@ import { leaveSettingsPage } from "./settings-navigation";
 import { workspaceHasColumns } from "../layout/workspace/workspace-selection-store";
 import { DEFAULT_SETTINGS_PAGE } from "../layout/workspace/workspace-tab-navigation";
 import { readUnloadedThreadCount } from "../../state/olderSettledShelf";
+import { ProjectIssueTrackerSection } from "./components/IssueTrackerSection";
 import { ProjectCapabilities } from "./components/ProjectCapabilities";
 import { ProjectSetupAssistant } from "./components/ProjectSetupAssistant";
 import { mobileSidebarProjectScopesAtom } from "../../state/sidebar-group-preferences";
@@ -602,6 +603,7 @@ function ProjectOverviewContent(props: {
           />
         );
       })}
+      <ProjectIssueTrackerSection members={props.members} environments={props.environments} />
       <SettingsSection
         title={gt("Danger", { $context: "section heading for destructive actions" })}
       >

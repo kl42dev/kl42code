@@ -548,6 +548,7 @@ const fixture = Effect.fn("fixture")(function* (
         start: Effect.void,
         ready: Effect.void,
         getWsConnectClientConfig: Effect.succeed({ wsConnectUrl: null }),
+        getCompleteSettings: Effect.die("Unexpected complete settings read"),
         getSettings: Ref.get(settings),
         getProjectHarnessPins: () => Effect.die("Unexpected project harness pins read"),
         setProjectHarnessPins: () => Effect.die("Unexpected project harness pins write"),
