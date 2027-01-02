@@ -200,7 +200,8 @@ describe("moveThreadsWithOneUndo", () => {
     expect(notices.map(({ action }) => action)).toEqual(["RemovedFromCaptain"]);
     sent.length = 0;
     notices[0]!.claim.finish();
-    await notices[0]!.undo();
+    expect(notices[0]!.count).toBe(2);
+    expect(await notices[0]!.undo()).toBe(2);
     expect(sent).toEqual([
       ["one", { to: captainThreadId }],
       ["two", { to: captainThreadId }],

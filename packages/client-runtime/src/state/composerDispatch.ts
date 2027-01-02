@@ -9,6 +9,7 @@ import type {
 import {
   isClearComposerCommand,
   isSlashCommand,
+  parseCaptainCommand,
   parseSideChatCommand,
 } from "@t3tools/shared/composerTrigger";
 import { modelSelectionsEqual } from "@t3tools/shared/model";
@@ -278,8 +279,10 @@ export function composerRunsDraftLocally(input: {
   readonly usageLimits: boolean;
   readonly codexFeedback: boolean;
   readonly freshSession: boolean;
+  readonly captain?: boolean;
 }): boolean {
   if (input.sideChat && parseSideChatCommand(input.text) !== null) return true;
+  if (input.captain && parseCaptainCommand(input.text) !== null) return true;
   if (!input.holdsOnlyText) return false;
   return (
     (input.usageLimits && isUsageLimitsCommand(input.text)) ||
