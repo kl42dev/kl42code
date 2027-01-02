@@ -14,6 +14,8 @@ export const PI_T3_MCP_EXTENSION_FILENAME = "pi-t3-mcp-extension.ts";
 
 export const T3_MCP_URL_ENV = "T3_MCP_URL";
 export const T3_MCP_BEARER_ENV = "T3_MCP_BEARER_TOKEN";
+/** JSON `[{ name, url }]`: the user's MCP servers as addresses on T3, reached with the bearer above. */
+export const T3_MCP_USER_SERVERS_ENV = "T3_MCP_USER_SERVERS";
 export const T3_PI_RUNTIME_MODE_ENV = "T3_PI_RUNTIME_MODE";
 export const T3_PI_MCP_EXTENSION_PATH_ENV = "T3_PI_MCP_EXTENSION_PATH";
 export const PI_T3_SERVICE_TIER_COMMAND = "t3-service-tier";
@@ -31,6 +33,7 @@ import { Type } from "typebox";
 
 const URL_ENV = ${JSON.stringify(T3_MCP_URL_ENV)};
 const TOKEN_ENV = ${JSON.stringify(T3_MCP_BEARER_ENV)};
+const USER_SERVERS_ENV = ${JSON.stringify(T3_MCP_USER_SERVERS_ENV)};
 const RUNTIME_MODE_ENV = ${JSON.stringify(T3_PI_RUNTIME_MODE_ENV)};
 const EXTENSION_PATH_ENV = ${JSON.stringify(T3_PI_MCP_EXTENSION_PATH_ENV)};
 const ORCHESTRATION_INSTRUCTIONS = ${JSON.stringify(t3ExtensionSystemPrompt(T3_INSTRUCTION_DRIVERS.pi, false))};
@@ -448,6 +451,66 @@ export default async function t3McpExtension(pi: ExtensionAPI) {
   const client = createMcpClient(endpoint, token);
   let started: Promise<void> | undefined;
 
+  // The user's MCP servers: each is an address on T3, reached with the same credential.
+  const userServers: Array<{ name: string; url: string }> = (() => {
+    try {
+      const parsed = JSON.parse(env(USER_SERVERS_ENV) ?? "[]");
+      return Array.isArray(parsed)
+        ? parsed.filter((server) => typeof server?.name === "string" && typeof server?.url === "string")
+        : [];
+    } catch {
+      return [];
+    }
+  })();
+  const userCatalogs = new Map<string, { client: ReturnType<typeof createMcpClient>; tools: McpTool[] }>();
+  // A tool without readOnlyHint is a write: only an explicit true skips approval.
+  const registerUserTools = () => {
+    for (const [server, entry] of userCatalogs) {
+      for (const tool of entry.tools) {
+        const toolName = \`mcp__\${server}__\${tool.name}\`;
+        if (tool.annotations?.readOnlyHint === true) readOnlyMcpTools.add(toolName);
+        pi.registerTool({
+          name: toolName,
+          label: tool.name,
+          description: tool.description ?? tool.name,
+          parameters: jsonSchemaToTypebox(tool.inputSchema),
+          outputSchema: mcpOutputSchema(tool),
+          exposure: deferOptionalTools ? "deferred" : "direct",
+          async execute(_toolCallId, params, signal) {
+            const result = await entry.client.callTool(tool.name, (params ?? {}) as Record<string, unknown>, signal);
+            const content = mcpModelContent(result);
+            if (isMcpToolError(result) && !content.some((part) => part.type === "text" && part.text.length > 0)) {
+              content.push({ type: "text", text: "MCP tool " + server + "/" + tool.name + " returned an error" });
+            }
+            return {
+              content,
+              structuredContent: mcpScriptResult(result),
+              details: { server, tool: tool.name },
+              ...(isMcpToolError(result) ? { isError: true } : {}),
+            };
+          },
+        });
+      }
+    }
+  };
+  // Resolves to the servers that did not answer, so session_start can name them and retry.
+  const startUserServers = async () => {
+    const failed: string[] = [];
+    await Promise.all(userServers.map(async (server) => {
+      if (userCatalogs.has(server.name)) return;
+      try {
+        const userClient = createMcpClient(server.url, token);
+        const signal = AbortSignal.timeout(10_000);
+        await userClient.connect(signal);
+        userCatalogs.set(server.name, { client: userClient, tools: await userClient.listTools(signal) });
+      } catch {
+        failed.push(server.name);
+      }
+    }));
+    registerUserTools();
+    return failed;
+  };
+
   const registerTools = () => {
     // Preserve public names for saved loadouts and tool selectors. The alias,
     // Pi's own MCP name for T3, reserves it against Pi's configured MCP servers.
@@ -496,6 +559,7 @@ export default async function t3McpExtension(pi: ExtensionAPI) {
         });
       }
     }
+    registerUserTools();
   };
 
   const ensureStarted = () => {
@@ -517,6 +581,8 @@ export default async function t3McpExtension(pi: ExtensionAPI) {
   // of a tool name. Register now so the bridge owns the T3 namespace even when
   // mcp.json configures it; retry a failed connection at session_start.
   await ensureStarted().catch(() => undefined);
+  // Tool exposure is what lets a server's tools stay out of the prompt until searched for.
+  if (supportsExposure) await startUserServers();
 
   const reconcileDiscovery = (ctx: Pick<ExtensionContext, "model">) => {
     if (!supportsExposure) return;
@@ -558,6 +624,13 @@ export default async function t3McpExtension(pi: ExtensionAPI) {
       const message = error instanceof Error ? error.message : String(error);
       ctx.ui.notify(\`t3-code MCP unavailable: \${message}\`, "warning");
     }
+    if (userServers.length === 0) return;
+    if (!supportsExposure) {
+      ctx.ui.notify("MCP servers from T3 Code settings need Pi 0.99 or newer.", "warning");
+      return;
+    }
+    const failed = await startUserServers();
+    if (failed.length > 0) ctx.ui.notify(\`MCP servers unavailable: \${failed.join(", ")}\`, "warning");
   });
 
   // Keep guidance in the system prompt so leading slash commands still expand.

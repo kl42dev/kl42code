@@ -1825,6 +1825,12 @@ function codexThreadRuntimeParams(input: {
               ]),
             ),
           }),
+      ...Object.fromEntries(
+        McpProviderSession.userMcpServers(mcpSession).map((server) => [
+          `mcp_servers.${server.name}`,
+          { url: server.url, http_headers: { Authorization: server.authorizationHeader } },
+        ]),
+      ),
       ...(t3Server === undefined
         ? {}
         : {

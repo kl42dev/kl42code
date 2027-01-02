@@ -4,6 +4,7 @@ import * as FileSystem from "effect/FileSystem";
 
 import {
   T3_LINKED_ENVIRONMENTS_ENV,
+  userMcpServers,
   type McpProviderSessionConfig,
 } from "@t3tools/provider-core/server/mcpSession";
 import {
@@ -11,6 +12,7 @@ import {
   PI_T3_MCP_EXTENSION_SOURCE,
   T3_MCP_BEARER_ENV,
   T3_MCP_URL_ENV,
+  T3_MCP_USER_SERVERS_ENV,
   T3_PI_RUNTIME_MODE_ENV,
   T3_PI_MCP_EXTENSION_PATH_ENV,
 } from "./mcpExtensionSource.ts";
@@ -300,6 +302,7 @@ export function buildPiRpcLaunch(input: {
   delete environment[T3_LINKED_ENVIRONMENTS_ENV];
   delete environment[T3_MCP_URL_ENV];
   delete environment[T3_MCP_BEARER_ENV];
+  delete environment[T3_MCP_USER_SERVERS_ENV];
   delete environment[T3_PI_MCP_EXTENSION_PATH_ENV];
 
   return {
@@ -324,6 +327,13 @@ export function buildPiRpcLaunch(input: {
             [T3_MCP_BEARER_ENV]: bearerTokenFromAuthorizationHeader(
               input.mcpSession.authorizationHeader,
             ),
+            ...(userMcpServers(input.mcpSession).length === 0
+              ? {}
+              : {
+                  [T3_MCP_USER_SERVERS_ENV]: JSON.stringify(
+                    userMcpServers(input.mcpSession).map(({ name, url }) => ({ name, url })),
+                  ),
+                }),
           }
         : {}),
     },

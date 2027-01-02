@@ -70,6 +70,7 @@ import * as ProjectService from "../project/ProjectService.ts";
 import * as LibrarySessionPreparation from "../library/LibrarySessionPreparation.ts";
 import * as McpProviderSession from "@t3tools/provider-core/server/mcpSession";
 import * as McpProviderSessions from "@t3tools/provider-core/server/McpProviderSessions";
+import * as McpGateway from "../mcp/McpGateway.ts";
 import * as McpSessionRegistry from "../mcp/McpSessionRegistry.ts";
 import { isLiveCallerShell } from "../mcp/threadAccess.ts";
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
@@ -8123,6 +8124,92 @@ it.effect(
             capabilities: ExclusiveCapabilities,
             serverSettingsLayer: Layer.succeed(ServerSettings.ServerSettingsService, settings),
           }),
+        ),
+      );
+    }),
+);
+
+it.effect(
+  "gives a session the MCP servers T3 routes, reopens an idle exclusive runtime when they change, and fails on a Library name conflict",
+  () =>
+    Effect.gen(function* () {
+      const state = yield* Ref.make(emptyState);
+      const routed = yield* Ref.make<"first" | "second" | "conflict">("first");
+      const layerGateway = Layer.mock(McpGateway.McpGateway)({
+        prepare: ({ session }) =>
+          Ref.get(routed).pipe(
+            Effect.flatMap((fingerprint) =>
+              fingerprint === "conflict"
+                ? Effect.fail(new McpGateway.McpServerNameConflictError({ names: ["docs"] }))
+                : Effect.succeed({
+                    fingerprint,
+                    servers: [
+                      {
+                        name: "docs",
+                        url: `${session.endpoint}/up/docs`,
+                        authorizationHeader: session.authorizationHeader,
+                      },
+                    ],
+                  }),
+            ),
+          ),
+        fingerprint: () => Ref.get(routed),
+        revokeCredential: () => Effect.void,
+      });
+      yield* Effect.gen(function* () {
+        const eventSink = yield* EventSink.EventSinkV2;
+        const idAllocator = yield* IdAllocator.IdAllocatorV2;
+        const manager = yield* ProviderSessionManager.ProviderSessionManagerV2;
+        const configs = yield* McpProviderSessions.McpProviderSessions;
+        const threadId = ThreadId.make("thread:user-mcp");
+        const providerSessionId = yield* idAllocator.allocate.providerSession({
+          providerInstanceId: modelSelection.instanceId,
+          threadId,
+        });
+        yield* eventSink.write({
+          events: [
+            yield* makeThreadCreatedEvent({ idAllocator, threadId, now: yield* DateTime.now }),
+          ],
+        });
+        const open = manager.open({ threadId, providerSessionId, modelSelection, runtimePolicy });
+
+        yield* open;
+        const first = yield* configs.read(threadId, modelSelection.instanceId);
+        assert.deepEqual(first?.userMcp, {
+          fingerprint: "first",
+          servers: [
+            {
+              name: "docs",
+              url: `${first?.endpoint}/up/docs`,
+              authorizationHeader: first?.authorizationHeader ?? "",
+            },
+          ],
+        });
+        // Unchanged servers keep the process.
+        yield* open;
+        assert.equal((yield* Ref.get(state)).openCount, 1);
+
+        yield* Ref.set(routed, "second");
+        yield* open;
+        assert.equal((yield* Ref.get(state)).openCount, 2);
+        assert.equal((yield* Ref.get(state)).closeCount, 1);
+        assert.equal(
+          (yield* configs.read(threadId, modelSelection.instanceId))?.userMcp?.fingerprint,
+          "second",
+        );
+
+        yield* Ref.set(routed, "conflict");
+        const error = yield* open.pipe(Effect.flip);
+        assert.equal(error._tag, "ProviderSessionOpenError");
+        assert.match(
+          makeProviderFailure({ cause: Cause.fail(error) }).message,
+          /"docs" is defined both in the project's Library and in settings/,
+        );
+      }).pipe(
+        Effect.provide(
+          layerTest({ state, idleTimeoutMs: 1000, capabilities: ExclusiveCapabilities }).pipe(
+            Layer.provide(layerGateway),
+          ),
         ),
       );
     }),

@@ -357,7 +357,7 @@ export const make = Effect.gen(function* () {
       threadInstructionsRead: true,
       threadContextFilesList: true,
       // Settings are saved, but provider sessions don't get these servers yet.
-      mcpServers: false,
+      mcpServers: true,
       threadAutoSettlementScope: true,
       threadRestartContinuation: true,
       projectSettingsOverrides: true,

@@ -122,6 +122,11 @@ it("preserves actionable T3 errors wrapped by turn startup", () => {
       operation: "runtime",
       detail: "Codex 0.144.3 does not work with this T3 Code release.",
     }),
+    {
+      _tag: "McpServerNameConflictError",
+      message:
+        'Cannot start the session: MCP server "docs" is defined both in the project\'s Library and in settings. Rename one of them, or switch one off.',
+    },
   ]) {
     const cause = new ProviderAdapter.ProviderAdapterTurnStartError({
       driver: ProviderDriverKind.make("codex"),
@@ -191,6 +196,37 @@ it("tells the user to sign in only when an ACP agent answers auth_required", () 
     "The provider needs you to sign in. Sign in from its provider settings or with its own CLI or app, then retry the turn.",
   );
   assert.isUndefined(knownProviderFailureMessage(sessionOpenFailure(-32603)));
+});
+
+it("explains a session an ACP agent refuses because it was sent MCP servers", () => {
+  const messageFor = (error: { code: number; errorMessage: string; data?: unknown }) =>
+    makeProviderFailure({
+      cause: new ProviderAdapter.ProviderAdapterOpenSessionError({
+        driver: ProviderDriverKind.make("acpRegistry"),
+        providerSessionId: ProviderSessionId.make("provider-session:mcp-refused"),
+        cause: { _tag: "AcpRequestError", method: "session/new", ...error },
+      }),
+    }).message;
+
+  for (const refusal of [
+    {
+      code: -32602,
+      errorMessage: "Invalid params: session-level mcpServers declarations are not supported",
+    },
+    {
+      code: -32603,
+      errorMessage: "Internal error",
+      data: { details: "ACP bridge mode does not support per-session MCP servers. Private hint." },
+    },
+  ]) {
+    const message = messageFor(refusal);
+    assert.match(message, /does not accept the MCP servers/u);
+    assert.notMatch(message, /session-level|Private hint/u);
+  }
+  assert.notMatch(
+    messageFor({ code: -32602, errorMessage: "Invalid params: cwd is not supported" }),
+    /MCP/u,
+  );
 });
 
 it("keeps unrecognized reasons and provider text out of category messages", () => {

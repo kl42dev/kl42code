@@ -53,6 +53,17 @@ export const AgentScope = Context.Reference<AgentScopeShape>("@t3tools/shared/Ag
   }),
 });
 
+// Effect reports a signal exit only as this message.
+const SIGNAL_EXIT = /receipt of signal: '(SIG[A-Z0-9]+)'/;
+
+/** Signal name from an Effect ChildProcess `exitCode` failure, if reported. */
+export function exitSignalFromCause(error: unknown): NodeJS.Signals | undefined {
+  const inner =
+    typeof error === "object" && error !== null && "cause" in error ? error.cause : error;
+  if (!(inner instanceof Error)) return undefined;
+  return SIGNAL_EXIT.exec(inner.message)?.[1] as NodeJS.Signals | undefined;
+}
+
 export const AgentScopeThreadId = Context.Reference<string | undefined>(
   "@t3tools/shared/AgentScope/ThreadId",
   { defaultValue: () => undefined },

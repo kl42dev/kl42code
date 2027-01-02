@@ -404,6 +404,16 @@ describe("MuseAdapterV2", () => {
         endpoint: "http://127.0.0.1:43210/mcp",
         authorizationHeader: "Bearer thread-scoped-test-token",
         browserToolsAvailable: true,
+        userMcp: {
+          fingerprint: "f",
+          servers: [
+            {
+              name: "docs",
+              url: "http://127.0.0.1:43210/mcp/up/docs",
+              authorizationHeader: "Bearer thread-scoped-test-token",
+            },
+          ],
+        },
       });
       for (const nativeId of [undefined, "saved-native-session"]) {
         const fake = yield* makeFakeMuse();
@@ -412,6 +422,13 @@ describe("MuseAdapterV2", () => {
         const call = yield* fake.takeCall(nativeId ? "session/resume" : "session/start");
         assert.deepStrictEqual(call.params.config, {
           mcpServers: {
+            // A server from settings: an address on T3 with this session's T3 credential.
+            docs: {
+              transport: "streamableHttp",
+              mode: "optional",
+              url: "http://127.0.0.1:43210/mcp/up/docs",
+              headers: { Authorization: "Bearer thread-scoped-test-token" },
+            },
             "t3-code": {
               transport: "streamableHttp",
               mode: "optional",

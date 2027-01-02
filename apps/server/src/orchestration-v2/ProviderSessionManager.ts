@@ -68,6 +68,8 @@ import type { T3InstructionOverrides } from "@t3tools/provider-core/server/orche
 import * as McpProviderSessions from "@t3tools/provider-core/server/McpProviderSessions";
 import type { McpProviderSessionConfig } from "@t3tools/provider-core/server/mcpSession";
 import * as ServerSettings from "../serverSettings.ts";
+import * as HostProcess from "@t3tools/shared/HostProcess";
+import * as McpGateway from "../mcp/McpGateway.ts";
 import * as McpSessionRegistry from "../mcp/McpSessionRegistry.ts";
 import * as EffectOutbox from "./EffectOutbox.ts";
 import { matchesProviderContinuationDriver } from "./NotificationMailbox.ts";
@@ -99,6 +101,17 @@ import { stripProviderSessionImageBytes } from "./toolOutputImageBytes.ts";
 import { makePersistIdleNativeIdentity } from "./wsIdleNativeIdentity.ts";
 
 const DEFAULT_IDLE_TIMEOUT_MS = 30 * 60 * 1000;
+
+/** Providers that have no way to take MCP servers, with what the user is told. */
+const hasMcpServers = (settings: EffectiveServerSettings) =>
+  Object.keys(settings.mcpServers).length > 0 ||
+  Object.values(settings.projectSettingsOverrides).some(
+    (project) => Object.keys(project.mcpServers ?? {}).length > 0,
+  );
+
+const PROVIDERS_WITHOUT_USER_MCP: ReadonlyMap<string, string> = new Map([
+  ["piDurable", "Pi Durable does not support MCP servers from settings."],
+]);
 const DEFAULT_MAX_IDLE_PIN_MS = 4 * 60 * 60 * 1000;
 const RELEASE_SCOPE_CLOSE_TIMEOUT_MS = 30 * 1000;
 /** Past adapters' own 10 s stop fallbacks, so they settle first when the provider answers at all. */
@@ -323,6 +336,8 @@ type ThreadToolsAttachment =
       readonly evidenceCredentialId: string | undefined;
       readonly capabilities: McpProviderSessionConfig["capabilities"];
       readonly facts: ProviderAdapter.ProviderThreadToolsFacts | undefined;
+      /** Names of the user's MCP servers this session was given through T3, or was refused. */
+      readonly userMcp?: { readonly names: ReadonlyArray<string>; readonly delivered: boolean };
     };
 
 /** Tasks addresses one loaded app/provider thread in one hosted session. */
@@ -639,6 +654,9 @@ export const layerWithOptions = (
       const fileSystem = yield* FileSystem.FileSystem;
       const mcpSessionRegistry = yield* McpSessionRegistry.McpSessionRegistry;
       const mcpSessions = yield* McpProviderSessions.McpProviderSessions;
+      /** Absent where nothing serves the user's MCP servers; sessions then get T3's own tools only. */
+      const mcpGateway = yield* Effect.serviceOption(McpGateway.McpGateway);
+      const hostWorkingDirectory = yield* HostProcess.WorkingDirectory;
       /** Unreadable settings must preserve explicit browser-access opt-outs. */
       const serverSettings = yield* Effect.serviceOption(ServerSettings.ServerSettingsService);
       const projectService = yield* Effect.serviceOption(ProjectService.ProjectService);
@@ -911,6 +929,11 @@ export const layerWithOptions = (
       ) =>
         mcpSessionRegistry.revokeProviderSession(mcpCredentialId).pipe(
           Effect.andThen(
+            Option.isSome(mcpGateway)
+              ? mcpGateway.value.revokeCredential(mcpCredentialId)
+              : Effect.void,
+          ),
+          Effect.andThen(
             mcpSessions.clear(threadId, {
               providerInstanceId,
               providerSessionId: mcpCredentialId,
@@ -918,6 +941,86 @@ export const layerWithOptions = (
           ),
           Effect.uninterruptible,
         );
+      /** Where the thread's command MCP servers run, and the servers its Library already gives it. */
+      const userMcpContext = Effect.fn("ProviderSessionManagerV2.userMcpContext")(function* (
+        threadId: ThreadId,
+        admission: ProviderAdapter.ProviderAdapterThreadAdmission | undefined,
+      ) {
+        const thread = yield* projectionStore
+          .getThread(threadId)
+          .pipe(Effect.orElseSucceed(() => undefined));
+        if (thread === undefined) return undefined;
+        const cwd =
+          admission?.cwd ??
+          thread.worktreePath ??
+          (Option.isNone(projectService)
+            ? undefined
+            : Option.getOrUndefined(
+                yield* projectService.value
+                  .getById(thread.projectId)
+                  .pipe(Effect.orElseSucceed(() => Option.none())),
+              )?.workspaceRoot) ??
+          hostWorkingDirectory;
+        const library = admission?.library;
+        const libraryServers = new Set(
+          library === undefined
+            ? []
+            : library.harness === "codex"
+              ? library.threadMcpServers.map((server) => server.name)
+              : library.harness === "claudeAgent"
+                ? library.mcpServers.map((server) => server.name)
+                : [],
+        );
+        return {
+          thread: { projectId: thread.projectId, toolOverrides: thread.toolOverrides },
+          cwd,
+          libraryServers,
+        };
+      });
+      const prepareUserMcp = Effect.fn("ProviderSessionManagerV2.prepareUserMcp")(function* (
+        session: McpProviderSessionConfig,
+        driver: ProviderDriverKind,
+        admission: ProviderAdapter.ProviderAdapterThreadAdmission | undefined,
+      ) {
+        if (Option.isNone(mcpGateway)) return undefined;
+        const context = yield* userMcpContext(session.threadId, admission);
+        if (context === undefined) return undefined;
+        return yield* mcpGateway.value.prepare({
+          session,
+          ...context,
+          unsupported: PROVIDERS_WITHOUT_USER_MCP.get(driver),
+        });
+      });
+      /** Gives a live credential the servers settings name now. Call with the credential lock held. */
+      const rerouteUserMcp = Effect.fn("ProviderSessionManagerV2.rerouteUserMcp")(function* (
+        existing: McpProviderSessionConfig,
+        driver: ProviderDriverKind,
+        admission: ProviderAdapter.ProviderAdapterThreadAdmission | undefined,
+      ) {
+        const { userMcp: _previous, ...kept } = existing;
+        const userMcp = yield* prepareUserMcp(existing, driver, admission);
+        const refreshed = { ...kept, ...(userMcp === undefined ? {} : { userMcp }) };
+        yield* mcpSessions.set(refreshed);
+        return refreshed;
+      });
+      /** Whether settings now give the thread other MCP servers than its live session was opened with. */
+      const userMcpChanged = Effect.fn("ProviderSessionManagerV2.userMcpChanged")(function* (
+        threadId: ThreadId,
+        providerInstanceId: ProviderInstanceId,
+      ) {
+        if (Option.isNone(mcpGateway)) return false;
+        const live = yield* mcpSessions.read(threadId, providerInstanceId);
+        if (live === undefined) return false;
+        // Runs on every resume: with no server configured anywhere there is nothing to look up.
+        if (live.userMcp === undefined && Option.isSome(serverSettings)) {
+          const settings = yield* serverSettings.value.getSettings.pipe(Effect.option);
+          if (Option.isSome(settings) && !hasMcpServers(settings.value)) return false;
+        }
+        const context = yield* userMcpContext(threadId, undefined);
+        if (context === undefined) return false;
+        const current = yield* mcpGateway.value.fingerprint(context.thread);
+        return current !== (live.userMcp?.fingerprint ?? "");
+      });
       const revokeUnusedMcpCredential = (
         threadId: ThreadId,
         providerInstanceId: ProviderInstanceId,
@@ -958,7 +1061,8 @@ export const layerWithOptions = (
         threadId: ThreadId,
         providerInstanceId: ProviderInstanceId,
         driver: ProviderDriverKind,
-      ): Effect.Effect<string | undefined, never, Scope.Scope> =>
+        admission: ProviderAdapter.ProviderAdapterThreadAdmission | undefined,
+      ): Effect.Effect<string | undefined, McpGateway.McpServerNameConflictError, Scope.Scope> =>
         options.configureMcp === false
           ? mcpSessions.clear(threadId).pipe(Effect.as(undefined))
           : mcpCredentialLock.withLock(
@@ -1003,7 +1107,13 @@ export const layerWithOptions = (
                     // A credential issued while the lineage read failed is replaced once it works.
                     (resolved.thread.subagent === true) === subagent
                   ) {
-                    reusedCredentials.add(existing);
+                    // A live process keeps the credential it holds. Its routes follow settings, so
+                    // a removed server is refused at once and the rest keep working.
+                    reusedCredentials.add(
+                      (yield* userMcpChanged(threadId, providerInstanceId))
+                        ? yield* rerouteUserMcp(existing, driver, admission)
+                        : existing,
+                    );
                     return yield* reserveMcpCredential(
                       threadId,
                       providerInstanceId,
@@ -1032,8 +1142,10 @@ export const layerWithOptions = (
                       providerInstanceId,
                       credential.config.providerSessionId,
                     );
+                    const userMcp = yield* prepareUserMcp(credential.config, driver, admission);
                     yield* mcpSessions.set({
                       ...credential.config,
+                      ...(userMcp === undefined ? {} : { userMcp }),
                       linkedEnvironmentsEnabled,
                       hasPendingWake: projectionStore
                         .getThreadRecords(threadId, ["runs", "subagents"])
@@ -2383,6 +2495,11 @@ export const layerWithOptions = (
                       threadId,
                       runtime.instanceId,
                       runtime.driver,
+                      (yield* Ref.get(sessions)).get(key)?.libraryByThread.byThread.get(threadId),
+                    ).pipe(
+                      Effect.mapError(
+                        (cause) => new ProviderSessionActivityError({ providerSessionId, cause }),
+                      ),
                     );
                     const entry = (yield* Ref.get(sessions)).get(key);
                     if (entry?.runtime !== runtime || !entry.attachedThreadIds.has(threadId)) {
@@ -2731,7 +2848,10 @@ export const layerWithOptions = (
         },
       );
 
-      /** A shared runtime reloads only this idle thread so the others keep their processes. */
+      /**
+       * A shared runtime reloads only this idle thread so the others keep their processes: when
+       * linked environments were switched, or settings now give the thread other MCP servers.
+       */
       const unloadForLinkedEnvironments = Effect.fn(
         "ProviderSessionManager.unloadForLinkedEnvironments",
       )(function* (input: {
@@ -2747,13 +2867,17 @@ export const layerWithOptions = (
           entry === undefined ||
           !entry.supportsMultipleProviderThreads ||
           unloadThread === undefined ||
-          loadedWith === undefined ||
           input.providerThread.nativeThreadRef === null
         ) {
           return;
         }
-        const linkedEnvironments = yield* readLinkedEnvironments;
-        if (typeof linkedEnvironments !== "boolean" || linkedEnvironments === loadedWith) return;
+        const linkedEnvironments =
+          loadedWith === undefined ? undefined : yield* readLinkedEnvironments;
+        const linksChanged =
+          typeof linkedEnvironments === "boolean" && linkedEnvironments !== loadedWith;
+        const mcpChanged =
+          !linksChanged && (yield* userMcpChanged(input.threadId, entry.runtime.instanceId));
+        if (!linksChanged && !mcpChanged) return;
         yield* threadAttachment.withLock(
           threadAttachmentKey(input),
           Effect.gen(function* () {
@@ -2798,6 +2922,26 @@ export const layerWithOptions = (
                   linkedEnvironmentsByThread.delete(input.threadId);
                   return new Map(current).set(key, { ...latest, linkedEnvironmentsByThread });
                 }),
+              ),
+              Effect.andThen(
+                mcpChanged
+                  ? mcpCredentialLock.withLock(
+                      input.threadId,
+                      mcpSessions
+                        .read(input.threadId, entry.runtime.instanceId)
+                        .pipe(
+                          Effect.flatMap((existing) =>
+                            existing === undefined
+                              ? Effect.void
+                              : rerouteUserMcp(
+                                  existing,
+                                  entry.runtime.driver,
+                                  entry.libraryByThread.byThread.get(input.threadId),
+                                ),
+                          ),
+                        ),
+                    )
+                  : Effect.void,
               ),
               Effect.catchCause((cause) =>
                 Effect.logWarning("orchestration-v2.driver-session.links-unload-failed", {
@@ -2898,6 +3042,25 @@ export const layerWithOptions = (
           "Linked environments changed; reopening the provider session.",
           { checkContextPolicyIdle: incomingPolicy !== undefined },
         );
+      });
+
+      /** A runtime that takes MCP servers at open reopens with the new ones once nothing would be lost. */
+      const releaseForUserMcp = Effect.fn("ProviderSessionManager.releaseForUserMcp")(function* (
+        entry: LiveSessionEntry,
+        threadId: ThreadId,
+        incomingPolicy: ContextPolicySnapshot | undefined,
+      ) {
+        if (
+          entry.supportsMultipleProviderThreads ||
+          entry.runtime.canResumeAfterRestart === false ||
+          entry.busyTurns.size > 0 ||
+          !entry.attachedThreadIds.has(threadId) ||
+          !(yield* userMcpChanged(threadId, entry.runtime.instanceId))
+        )
+          return;
+        yield* releaseForIdleReopen(entry, "MCP servers changed; reopening the provider session.", {
+          checkContextPolicyIdle: incomingPolicy !== undefined,
+        });
       });
 
       const releaseForContextPolicy = Effect.fn("ProviderSessionManager.releaseForContextPolicy")(
@@ -4379,6 +4542,17 @@ export const layerWithOptions = (
                 : undefined,
             capabilities: ownConfig?.capabilities,
             facts: matched ? sample?.facts : undefined,
+            ...(ownConfig?.userMcp === undefined
+              ? {}
+              : {
+                  userMcp:
+                    ownConfig.userMcp.unavailable === undefined
+                      ? {
+                          names: ownConfig.userMcp.servers.map((server) => server.name),
+                          delivered: true,
+                        }
+                      : { names: ownConfig.userMcp.unavailable.names, delivered: false },
+                }),
           };
         });
 
@@ -4416,6 +4590,10 @@ export const layerWithOptions = (
                   const live = (yield* Ref.get(sessions)).get(key);
                   if (live !== undefined && !(yield* releaseForContextPolicy(live, input))) {
                     yield* releaseForLinkedEnvironments(live, input.contextPolicy);
+                    const current = (yield* Ref.get(sessions)).get(key);
+                    if (current === live) {
+                      yield* releaseForUserMcp(live, input.threadId, input.contextPolicy);
+                    }
                   }
                   const existing = (yield* Ref.get(sessions)).get(key);
                   if (existing !== undefined) {
@@ -4503,6 +4681,16 @@ export const layerWithOptions = (
                     input.threadId,
                     input.modelSelection.instanceId,
                     adapter.driver,
+                    admission,
+                  ).pipe(
+                    Effect.mapError(
+                      (cause) =>
+                        new ProviderSessionOpenError({
+                          instanceId: input.modelSelection.instanceId,
+                          providerSessionId: input.providerSessionId,
+                          cause,
+                        }),
+                    ),
                   );
                   let published = false;
                   const sessionScope = yield* Effect.acquireRelease(

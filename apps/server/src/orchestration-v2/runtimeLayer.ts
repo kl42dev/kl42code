@@ -73,6 +73,8 @@ import * as ThreadManagementService from "./ThreadManagementService.ts";
 import * as ThreadLaunchService from "./ThreadLaunchService.ts";
 import * as ThreadContextFiles from "./ThreadContextFiles.ts";
 import * as AgentTools from "../mcp/resolveAgentTools.ts";
+import * as CommandRelay from "../mcp/CommandRelay.ts";
+import * as McpGateway from "../mcp/McpGateway.ts";
 import * as ThreadInstructions from "./ThreadInstructions.ts";
 import * as ThreadForkService from "./ThreadForkService.ts";
 import * as ThreadTaskStopService from "./ThreadTaskStopService.ts";
@@ -188,9 +190,20 @@ const layerCommandOutputHubProvided = CommandOutputHub.layer.pipe(
   Layer.provide(Layer.merge(layerEventSink, ProjectionStore.layer)),
 );
 
+export const layerAgentTools = AgentTools.layer.pipe(
+  Layer.provide(Layer.merge(ProjectionStore.layer, TeamHostEnrollments.layer)),
+);
+
+// One gateway for the session manager and the HTTP route: layers memoize by reference.
+export const layerMcpGateway = McpGateway.layer.pipe(
+  Layer.provide(CommandRelay.layer),
+  Layer.provide(layerAgentTools),
+);
+
 const layerProviderSessionManagerProvided = ProviderSessionManager.layer.pipe(
   Layer.provide(
     Layer.mergeAll(
+      layerMcpGateway,
       LibrarySessionPreparation.layer.pipe(Layer.provide(LibraryCheckoutSelection.layer)),
       layerCommandOutputHubProvided,
       ProviderAdapterRegistry.layerFromProviderInstanceRegistry,
@@ -534,9 +547,7 @@ export const layerProduction = Layer.mergeAll(
   ThreadContextFiles.layer.pipe(
     Layer.provide(Layer.merge(ProjectionStore.layer, ProjectStore.layer)),
   ),
-  AgentTools.layer.pipe(
-    Layer.provide(Layer.merge(ProjectionStore.layer, TeamHostEnrollments.layer)),
-  ),
+  layerAgentTools,
   ThreadInstructions.layer.pipe(
     Layer.provide(
       Layer.mergeAll(

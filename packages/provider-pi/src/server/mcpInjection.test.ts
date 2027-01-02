@@ -3,6 +3,7 @@ import { EnvironmentId, ProviderInstanceId, ThreadId } from "@t3tools/contracts"
 
 import {
   T3_MCP_BEARER_ENV,
+  T3_MCP_USER_SERVERS_ENV,
   T3_MCP_URL_ENV,
   T3_PI_RUNTIME_MODE_ENV,
   T3_PI_MCP_EXTENSION_PATH_ENV,
@@ -41,11 +42,28 @@ describe("pi T3 MCP injection", () => {
     if (!resolvedArgs.ok) return;
     const launch = buildPiRpcLaunch({
       launchArgs: resolvedArgs.args,
-      environment: { PATH: "/usr/bin" },
-      mcpSession,
+      environment: { PATH: "/usr/bin", [T3_MCP_USER_SERVERS_ENV]: "inherited" },
+      mcpSession: {
+        ...mcpSession,
+        userMcp: {
+          fingerprint: "f",
+          servers: [
+            {
+              name: "docs",
+              url: "http://127.0.0.1:43123/mcp/up/docs",
+              authorizationHeader: mcpSession.authorizationHeader,
+            },
+          ],
+        },
+      },
       extensionPath: "/tmp/cache/pi-t3-mcp-extension.ts",
       runtimeMode: "approval-required",
     });
+    // Servers from settings: names and T3 addresses only, reached with the bearer above.
+    assert.equal(
+      launch.env[T3_MCP_USER_SERVERS_ENV],
+      JSON.stringify([{ name: "docs", url: "http://127.0.0.1:43123/mcp/up/docs" }]),
+    );
     assert.deepEqual(launch.args, [
       "--mode",
       "rpc",

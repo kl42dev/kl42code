@@ -3109,6 +3109,16 @@ export function claudeMcpQueryOverrides(input: {
     allowedTools: Array.from(new Set([...(input.allowedTools ?? []), ...mcpAllowedTools])),
     mcpServers: {
       ...input.libraryServers,
+      ...Object.fromEntries(
+        McpProviderSession.userMcpServers(session).map((server) => [
+          server.name,
+          {
+            type: "http" as const,
+            url: server.url,
+            headers: { Authorization: server.authorizationHeader },
+          },
+        ]),
+      ),
       "t3-code": {
         type: "http",
         url: session.endpoint,

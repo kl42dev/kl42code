@@ -782,6 +782,32 @@ describe("ClaudeAdapterV2 MCP query overrides", () => {
       mcpServers: T3_MCP_SERVERS,
     });
     assert.isFalse(overrides.allowedTools?.includes(ClaudeAdapterV2.CLAUDE_T3_MCP_TOOL_WILDCARD));
+
+    // A server from settings is an address on T3 with this session's T3 credential, nothing else.
+    const withUserServer = ClaudeAdapterV2.claudeMcpQueryOverrides({
+      mcpSession: {
+        ...mcpSession,
+        userMcp: {
+          fingerprint: "f",
+          servers: [
+            {
+              name: "docs",
+              url: `${mcpSession.endpoint}/up/docs`,
+              authorizationHeader: mcpSession.authorizationHeader,
+            },
+          ],
+        },
+      },
+      readOnlySandbox: true,
+    });
+    assert.deepEqual(withUserServer.mcpServers, {
+      docs: {
+        type: "http",
+        url: `${mcpSession.endpoint}/up/docs`,
+        headers: { Authorization: mcpSession.authorizationHeader },
+      },
+      ...T3_MCP_SERVERS,
+    });
   });
 
   it("invalidates live-query reuse when MCP credentials rotate or tracked folders change", () => {

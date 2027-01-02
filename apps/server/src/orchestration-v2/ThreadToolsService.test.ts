@@ -2493,3 +2493,26 @@ it.effect.each(["opencode2", "opencode1"] as const)(
       }).pipe(Effect.provide(fullLayer));
     }),
 );
+
+it("lists at most 32 routed MCP servers by name and state, within the snapshot's size limit", () => {
+  const names = Array.from({ length: 40 }, (_, index) => `server-${"x".repeat(38)}-${index}`);
+  const delivered = ThreadToolsService.routedMcpServers({
+    names: [...names.slice(0, 5), "not a server name!", ...names.slice(5)],
+    delivered: true,
+  });
+  expect(delivered.servers).toHaveLength(32);
+  expect(delivered.truncated).toBe(true);
+  expect(delivered.servers[0]).toEqual({ ordinal: 1, name: names[0], state: "configured" });
+  // A name the snapshot cannot carry keeps its row without it.
+  expect(delivered.servers[5]).toEqual({ ordinal: 6, state: "configured" });
+  expect(new Set(delivered.servers.flatMap((row) => Object.keys(row)))).toEqual(
+    new Set(["ordinal", "name", "state"]),
+  );
+  expect(Buffer.byteLength(JSON.stringify(delivered))).toBeLessThan(4 * 1024);
+
+  const refused = ThreadToolsService.routedMcpServers({ names: ["docs"], delivered: false });
+  expect(refused).toEqual({
+    coverage: "configured",
+    servers: [{ ordinal: 1, name: "docs", state: "failed" }],
+  });
+});
