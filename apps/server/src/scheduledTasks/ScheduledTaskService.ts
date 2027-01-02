@@ -7,6 +7,7 @@ import {
   ScheduledTaskError,
   ScheduledTaskId,
   ThreadId,
+  ThreadPingError,
   ScheduledTaskWebhookDeliveryId,
   type ScheduledTaskDeleteInput,
   type ScheduledTaskDeleteResult,
@@ -72,6 +73,7 @@ import {
 } from "./webhookTemplate.ts";
 import {
   acceptWebhookDedupe,
+  claimWebhookReplayKey,
   webhookReplayKey,
   acceptImmediateWebhookDedupe,
   releaseWebhookReplay,
@@ -2905,22 +2907,51 @@ export const layer = Layer.effect(
             }
             // The wake frames what senders wrote, so the text is stored as it came.
             const rendered = renderWebhookPrompt(task.prompt, request, "", true);
-            const created = yield* pingIntake
-              .create({
-                threadId: task.threadId,
-                sourceKind: "hook",
-                sourceId: task.id,
-                who: task.title,
-                why: rendered.prompt,
-                payload: request.bodyText,
-                payloadBytes: request.body.byteLength,
-                idempotencyKey:
-                  (webhookReplayKey(task, request) || undefined) ??
-                  request.headers["webhook-id"] ??
-                  request.headers["x-github-delivery"] ??
-                  request.headers["idempotency-key"] ??
-                  request.relayDeliveryId,
-              })
+            const configuredReplayKey = webhookReplayKey(task, request);
+            const transportIdempotencyKey =
+              request.headers["webhook-id"] ??
+              request.headers["x-github-delivery"] ??
+              request.headers["idempotency-key"] ??
+              request.relayDeliveryId;
+            const createPing = pingIntake.create({
+              threadId: task.threadId,
+              sourceKind: "hook",
+              sourceId: task.id,
+              who: task.title,
+              why: rendered.prompt,
+              payload: request.bodyText,
+              payloadBytes: request.body.byteLength,
+              ...(transportIdempotencyKey === undefined
+                ? {}
+                : { idempotencyKey: transportIdempotencyKey }),
+            });
+            const created = yield* (
+              configuredReplayKey === ""
+                ? createPing
+                : sql.withTransaction(
+                    Effect.gen(function* () {
+                      const claimed = yield* claimWebhookReplayKey(
+                        task.id,
+                        configuredReplayKey,
+                        deliveryId,
+                        DateTime.toEpochMillis(now),
+                      ).pipe(
+                        Effect.provideService(SqlClient.SqlClient, sql),
+                        Effect.mapError(
+                          (cause) =>
+                            new ThreadPingError({
+                              reason: "storage",
+                              message: "Could not persist webhook replay state.",
+                              cause,
+                            }),
+                        ),
+                      );
+                      if (!claimed) return { duplicate: true as const };
+                      return yield* createPing;
+                    }),
+                  )
+            )
+              // Keep Effect.result outside the transaction so refusals roll back the claim.
               .pipe(Effect.result);
             yield* refundRejectionSlot;
             if (created._tag === "Failure") {

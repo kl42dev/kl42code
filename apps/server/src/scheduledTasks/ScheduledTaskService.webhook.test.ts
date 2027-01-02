@@ -2210,17 +2210,18 @@ it.effect(
     let full = false;
     let gone = false;
     const key = new TextEncoder().encode("standard-webhooks-key");
-    const sign = (id: string, seconds: number) => ({
+    const signBody = (id: string, seconds: number, body: string | Uint8Array) => ({
       "content-type": "application/json",
       "webhook-id": id,
       "webhook-timestamp": String(seconds),
       "webhook-signature": `v1,${NodeCrypto.createHmac("sha256", key)
         .update(`${id}.${seconds}.`)
-        .update(pullRequestBody)
+        .update(body)
         .digest("base64")}`,
     });
+    const sign = (id: string, seconds: number) => signBody(id, seconds, pullRequestBody);
     return withService(
-      ({ service, launches }) =>
+      ({ service, launches, sql }) =>
         Effect.gen(function* () {
           const ping = {
             schedule: {
@@ -2318,7 +2319,8 @@ it.effect(
             ["accepted", "accepted"],
           );
 
-          // The task's own replay key names the event, whatever id each attempt carries.
+          // The task's own replay key suppresses repeats for 7 days and expires after that, even
+          // while the earlier ping is still stored; failed admissions leave the key retryable.
           const keyed = { ...ping.schedule, dedupe: { replayKey: "{{body.pull_request.url}}" } };
           yield* service.upsert(
             yield* webhookTaskInput({
@@ -2328,15 +2330,66 @@ it.effect(
             }),
           );
           const before = created.length;
-          for (const id of ["msg-5", "msg-6"]) {
-            yield* service.triggerWebhook(
-              requestFor(task, { headers: sign(id, 3600), relayDeliveryId: id }),
-            );
-          }
-          const keys = created.slice(before).map((stored) => stored.idempotencyKey);
-          assert.equal(keys.length, 2);
-          assert.equal(keys[0], keys[1]);
-          assert.notEqual(keys[0], "msg-5");
+          const firstKeyed = yield* service.triggerWebhook(
+            requestFor(task, { headers: sign("msg-5", 3600), relayDeliveryId: "msg-5" }),
+          );
+          const repeatKeyed = yield* service.triggerWebhook(
+            requestFor(task, { headers: sign("msg-6", 3600), relayDeliveryId: "msg-6" }),
+          );
+          assert.deepEqual(
+            [firstKeyed._tag, "outcome" in firstKeyed && firstKeyed.outcome],
+            ["accepted", "accepted"],
+          );
+          assert.deepEqual(
+            [repeatKeyed._tag, "outcome" in repeatKeyed && repeatKeyed.outcome],
+            ["accepted", "duplicate"],
+          );
+          assert.equal(created.length, before + 1);
+
+          yield* TestClock.adjust("7 days");
+          const afterCutoff = yield* service.triggerWebhook(
+            requestFor(task, {
+              headers: sign("msg-7", 3600 + 7 * 86_400),
+              relayDeliveryId: "msg-7",
+            }),
+          );
+          assert.deepEqual(
+            [afterCutoff._tag, "outcome" in afterCutoff && afterCutoff.outcome],
+            ["accepted", "accepted"],
+          );
+          assert.equal(created.length, before + 2);
+
+          const retryBody = JSON.stringify({
+            pull_request: {
+              html_url: "https://github.com/org/repo/pull/99",
+              url: "https://api.github.com/repos/org/repo/pulls/99",
+            },
+          });
+          const retryRequest = (id: string) =>
+            requestFor(task, {
+              bodyText: retryBody,
+              body: new TextEncoder().encode(retryBody),
+              headers: signBody(id, 3600 + 7 * 86_400, retryBody),
+              relayDeliveryId: id,
+            });
+          full = true;
+          const fullKeyed = yield* service.triggerWebhook(retryRequest("msg-8"));
+          assert.equal(fullKeyed._tag, "rate_limited");
+          full = false;
+          gone = true;
+          const goneKeyed = yield* service.triggerWebhook(retryRequest("msg-9"));
+          assert.equal(goneKeyed._tag, "target_unavailable");
+          gone = false;
+          const admittedKeyed = yield* service.triggerWebhook(retryRequest("msg-10"));
+          assert.deepEqual(
+            [admittedKeyed._tag, "outcome" in admittedKeyed && admittedKeyed.outcome],
+            ["accepted", "accepted"],
+          );
+          assert.equal(
+            (yield* sql`SELECT 1 FROM scheduled_task_webhook_replay_keys WHERE task_id = ${task.id}`)
+              .length,
+            2,
+          );
 
           // Pings already share one wake, so a coalescing window would do nothing.
           const coalescing = yield* service
