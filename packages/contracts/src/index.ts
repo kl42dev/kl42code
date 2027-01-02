@@ -82,6 +82,7 @@ export * from "./scheduledTask.ts";
 export * from "./orchestrationEvents.ts";
 export * from "./outboundWebhook.ts";
 export * from "./outboundWebhookNetwork.ts";
+export * from "./threadPing.ts";
 export * from "./worktreeMcp.ts";
 export * from "./resourceTelemetry.ts";
 export * from "./rpc.ts";

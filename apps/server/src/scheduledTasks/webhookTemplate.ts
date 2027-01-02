@@ -51,6 +51,9 @@ const PLACEHOLDER = /\{\{([^{}]*)\}\}/g;
 // Checked with Claude Code 2.1.296, Codex 0.162.1, Pi 1.2.0 and dsh 0.2.0-rc.2; others may parse more.
 const MENTION = /[\p{Sc}@]|(?<=^|\s)\/(?=[^\s/]+(?:\s|$))|t3-context(?=:)|webhook(?=-data)/giu;
 
+/** Text from outside, with its mentions broken, for a message the server writes to an agent. */
+export const breakMentions = (text: string) => text.replace(MENTION, "$&\u2060");
+
 function parseBody(request: WebhookRequest): unknown {
   const contentType = (request.headers["content-type"] ?? "").toLowerCase();
   if (contentType.includes("application/x-www-form-urlencoded")) {
@@ -167,7 +170,7 @@ export function renderWebhookPrompt(
     if (text === "") return "";
     if (raw) return text;
     framed = true;
-    return `<${tag}>${text.replace(MENTION, "$&\u2060")}</${tag}>`;
+    return `<${tag}>${breakMentions(text)}</${tag}>`;
   });
   if (!framed) return { prompt, missing };
   return {

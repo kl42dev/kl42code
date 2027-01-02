@@ -119,6 +119,7 @@ class WorktreeDirectoryReadError extends Schema.TaggedError<WorktreeDirectoryRea
 }
 
 const DAY_MS = 86_400_000;
+const WAITS_FOR_WAKE = "thread has a ping it was not told of, or a watch";
 // Give settle scripts time to open terminals that protect the worktree.
 const SETTLE_SCRIPT_GRACE_MS = 60_000;
 // Worktree creation can precede its thread row, including review-guide checkouts.
@@ -1406,6 +1407,17 @@ const make = Effect.gen(function* () {
     const scratchRoot = yield* fs
       .realPath(scratchFolderRoot(config.baseDir, path))
       .pipe(Effect.orElseSucceed(() => null));
+    // A wake for a ping or a watch starts a turn in the thread's folder, so the folder must be there.
+    const waitsForWake = Effect.fn("StorageCleanup.waitsForWake")(function* (
+      threadIds: ReadonlyArray<string>,
+    ) {
+      const waiting = yield* sql<{ threadId: string }>`
+        SELECT target_thread_id AS "threadId" FROM thread_pings
+        WHERE status = 'open' AND delivered_at IS NULL
+        UNION SELECT subscriber_thread_id FROM thread_event_subscriptions
+      `.pipe(NodeSqliteClient.readOnly);
+      return waiting.some((row) => threadIds.includes(row.threadId));
+    });
     // Nothing can bring a scratch folder's files back, so these hold whatever the retention says.
     const scratchKeepReason = Effect.fn("StorageCleanup.scratchKeepReason")(function* (
       folder: string,
@@ -1427,6 +1439,7 @@ const make = Effect.gen(function* () {
       `.pipe(NodeSqliteClient.readOnly);
       if (scheduled.some((task) => threadIds.includes(task.threadId)))
         return "thread has a scheduled task";
+      if (yield* waitsForWake(threadIds)) return WAITS_FOR_WAKE;
       return null;
     });
     const worktreePathReason = Effect.fn("StorageCleanup.worktreePathReason")(function* (
@@ -1719,6 +1732,7 @@ const make = Effect.gen(function* () {
           const latestElsewhere = yield* threadsElsewhereInFolder(bindingKeys);
           if (latestElsewhere > 0) return `shared by ${members.length + latestElsewhere} threads`;
           if (yield* hasTerminal(guardedPaths)) return waitForStop("open terminal");
+          if (yield* waitsForWake(latest.map((entry) => entry.threadId))) return WAITS_FOR_WAKE;
           if (deleted) {
             if (
               !resolveWorktreeCleanup(yield* settingsService.getSettings, thread.projectId)

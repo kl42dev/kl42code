@@ -557,6 +557,20 @@ import {
 } from "./outboundWebhook.ts";
 import { SecretRequestAnswerInput, SecretRequestError } from "./secretRequest.ts";
 import {
+  ThreadEventSubscriptionIdInput,
+  ThreadEventSubscriptionListResult,
+  ThreadPingError,
+  ThreadPingIdInput,
+  ThreadPingListResult,
+  ThreadPingMutationResult,
+  ThreadPingReadResult,
+  ThreadPingsEvent,
+  ThreadPingThreadInput,
+  ThreadPingUpdateInput,
+  ThreadWakesSetPausedInput,
+  ThreadWakesSetPausedResult,
+} from "./threadPing.ts";
+import {
   ProjectCloneActionInput,
   ProjectCloneActionResult,
   ProjectCloneListEvent,
@@ -810,6 +824,14 @@ export const WS_METHODS = {
   outboundWebhooksDelete: "outboundWebhooks.delete",
   outboundWebhooksRotateSecret: "outboundWebhooks.rotateSecret",
   outboundWebhooksTest: "outboundWebhooks.test",
+
+  threadPingsSubscribe: "threadPings.subscribe",
+  threadPingsRead: "threadPings.read",
+  threadPingsListClosed: "threadPings.listClosed",
+  threadPingsUpdate: "threadPings.update",
+  threadPingsSetWakesPaused: "threadPings.setWakesPaused",
+  threadEventSubscriptionsList: "threadEventSubscriptions.list",
+  threadEventSubscriptionsDelete: "threadEventSubscriptions.delete",
 
   cloudGetRelayClientStatus: "cloud.getRelayClientStatus",
   cloudInstallRelayClient: "cloud.installRelayClient",
@@ -2967,6 +2989,51 @@ const WsOutboundWebhooksTestRpc = Rpc.make(WS_METHODS.outboundWebhooksTest, {
   error: Schema.Union([OutboundWebhookError, EnvironmentAuthorizationError]),
 });
 
+const threadPingErrors = Schema.Union([ThreadPingError, EnvironmentAuthorizationError]);
+
+const WsThreadPingsSubscribeRpc = Rpc.make(WS_METHODS.threadPingsSubscribe, {
+  payload: Schema.Struct({}),
+  success: ThreadPingsEvent,
+  error: threadPingErrors,
+  stream: true,
+});
+
+const WsThreadPingsReadRpc = Rpc.make(WS_METHODS.threadPingsRead, {
+  payload: ThreadPingIdInput,
+  success: ThreadPingReadResult,
+  error: threadPingErrors,
+});
+
+const WsThreadPingsListClosedRpc = Rpc.make(WS_METHODS.threadPingsListClosed, {
+  payload: ThreadPingThreadInput,
+  success: ThreadPingListResult,
+  error: threadPingErrors,
+});
+
+const WsThreadPingsUpdateRpc = Rpc.make(WS_METHODS.threadPingsUpdate, {
+  payload: ThreadPingUpdateInput,
+  success: ThreadPingMutationResult,
+  error: threadPingErrors,
+});
+
+const WsThreadPingsSetWakesPausedRpc = Rpc.make(WS_METHODS.threadPingsSetWakesPaused, {
+  payload: ThreadWakesSetPausedInput,
+  success: ThreadWakesSetPausedResult,
+  error: threadPingErrors,
+});
+
+const WsThreadEventSubscriptionsListRpc = Rpc.make(WS_METHODS.threadEventSubscriptionsList, {
+  payload: ThreadPingThreadInput,
+  success: ThreadEventSubscriptionListResult,
+  error: threadPingErrors,
+});
+
+const WsThreadEventSubscriptionsDeleteRpc = Rpc.make(WS_METHODS.threadEventSubscriptionsDelete, {
+  payload: ThreadEventSubscriptionIdInput,
+  success: ThreadEventSubscriptionIdInput,
+  error: threadPingErrors,
+});
+
 const WsSubscribeAuthAccessRpc = Rpc.make(WS_METHODS.subscribeAuthAccess, {
   payload: Schema.Struct({}),
   success: AuthAccessStreamEvent,
@@ -3096,6 +3163,13 @@ export const WsRpcGroup = RpcGroup.make(
   WsOutboundWebhooksDeleteRpc,
   WsOutboundWebhooksRotateSecretRpc,
   WsOutboundWebhooksTestRpc,
+  WsThreadPingsSubscribeRpc,
+  WsThreadPingsReadRpc,
+  WsThreadPingsListClosedRpc,
+  WsThreadPingsUpdateRpc,
+  WsThreadPingsSetWakesPausedRpc,
+  WsThreadEventSubscriptionsListRpc,
+  WsThreadEventSubscriptionsDeleteRpc,
   WsServerReportClientActivityRpc,
   WsCloudGetRelayClientStatusRpc,
   WsCloudInstallRelayClientRpc,

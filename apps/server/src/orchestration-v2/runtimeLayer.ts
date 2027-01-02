@@ -80,6 +80,8 @@ import * as RemoteComposerStopWorker from "./RemoteComposerStopWorker.ts";
 import { ThreadTaskStopStore } from "./ThreadTaskStopStore.ts";
 import * as TurnItemPositionStore from "./TurnItemPositionStore.ts";
 import * as ScheduledTaskService from "../scheduledTasks/ScheduledTaskService.ts";
+import * as ThreadEventWatches from "../threadPings/ThreadEventSubscriptionReactor.ts";
+import * as ThreadPings from "../threadPings/ThreadPingService.ts";
 import * as SecretRequests from "../secrets/SecretRequests.ts";
 import * as WorkspaceFolders from "../workspace/WorkspaceFolders.ts";
 import * as TaskFolderStore from "../workspace/TaskFolderStore.ts";
@@ -376,9 +378,14 @@ const layerThreadLaunchProvided = ThreadLaunchService.layer.pipe(
 const layerSecretRequestsProvided = SecretRequests.layer.pipe(
   Layer.provide(layerThreadManagementProvided),
 );
+const layerThreadPings = ThreadPings.layer.pipe(Layer.provide(layerThreadManagementProvided));
+const layerThreadEventWatches = ThreadEventWatches.layer.pipe(
+  Layer.provide(Layer.merge(layerThreadPings, layerThreadManagementProvided)),
+);
 const layerScheduledTaskProvided = ScheduledTaskService.layer.pipe(
   Layer.provide(
     Layer.mergeAll(
+      ThreadPings.layerIntake.pipe(Layer.provide(layerThreadPings)),
       layerThreadLaunchProvided,
       layerThreadManagementProvided,
       layerManagedProjectFoldersProvided,
@@ -554,6 +561,8 @@ export const layerProduction = Layer.mergeAll(
   layerManagedProjectFoldersProvided,
   layerThreadLaunchProvided,
   layerScheduledTaskProvided,
+  layerThreadPings,
+  layerThreadEventWatches,
   layerScratchThreadPromotionProvided,
   layerSecretRequestsProvided,
   GuestShareService.layer.pipe(
@@ -573,7 +582,13 @@ export const layerProduction = Layer.mergeAll(
   layerAgentSessionImporterProvided,
   EffectOutbox.layerPruneWorker.pipe(Layer.provide(EffectOutbox.layer)),
 ).pipe(
-  Layer.provide(ResourceCleanupService.layer.pipe(Layer.provide(layerScheduledTaskProvided))),
+  Layer.provide(
+    ResourceCleanupService.layer.pipe(
+      Layer.provide(
+        Layer.mergeAll(layerScheduledTaskProvided, layerThreadPings, layerThreadEventWatches),
+      ),
+    ),
+  ),
   Layer.provideMerge(layerActivePrompts),
   Layer.provideMerge(layerProjectService),
   Layer.provide(Scheduler.layer),

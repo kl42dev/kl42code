@@ -106,6 +106,12 @@ const resetDatabaseIdentity = Effect.fn("BackupDatabase.resetIdentity")(function
       yield* sql`UPDATE outbound_webhooks SET enabled = 0, disabled_reason = 'restored'`;
       yield* sql`DELETE FROM outbound_webhook_deliveries WHERE state = 'pending'`;
       yield* sql`DELETE FROM orchestration_event_spine`;
+      // The original host still wakes these threads; a copy that did too would repeat their work.
+      yield* sql`DELETE FROM thread_event_subscriptions`;
+      yield* sql`
+        UPDATE thread_pings SET delivered_at = updated_at, digest_id = NULL
+        WHERE status = 'open' AND delivered_at IS NULL
+      `;
       const hooks = yield* sql<{ readonly task_id: string }>`
         SELECT task_id FROM scheduled_tasks WHERE webhook_token IS NOT NULL
       `;

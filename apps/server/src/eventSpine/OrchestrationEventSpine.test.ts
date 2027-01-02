@@ -33,6 +33,8 @@ import * as EventStore from "../orchestration-v2/EventStore.ts";
 import * as Orchestrator from "../orchestration-v2/Orchestrator.ts";
 import * as ProjectionStore from "../orchestration-v2/ProjectionStore.ts";
 import * as OutboundWebhooks from "../outboundWebhooks/OutboundWebhookService.ts";
+import * as ThreadEventWatches from "../threadPings/ThreadEventSubscriptionReactor.ts";
+import * as ThreadPings from "../threadPings/ThreadPingService.ts";
 import * as OrchestrationEventStore from "../persistence/OrchestrationEventStore.ts";
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
 import * as ServerSettings from "../serverSettings.ts";
@@ -65,6 +67,8 @@ const layerSpine = (
   sent: Array<Sent>,
   orchestrator: Partial<Orchestrator.OrchestratorV2["Service"]> = {},
   webhooks: Partial<OutboundWebhooks.OutboundWebhookService["Service"]> = {},
+  pings: Partial<ThreadPings.ThreadPingService["Service"]> = {},
+  watches: Partial<ThreadEventWatches.ThreadEventSubscriptionReactor["Service"]> = {},
 ) =>
   Spine.layer.pipe(
     Layer.provide(
@@ -82,6 +86,17 @@ const layerSpine = (
           wake: Effect.void,
           removeOrphanedSecrets: Effect.void,
           ...webhooks,
+        }),
+        Layer.mock(ThreadPings.ThreadPingService)({
+          announce: () => Effect.void,
+          runEnded: () => Effect.void,
+          nextWakePause: Effect.never,
+          ...pings,
+        }),
+        Layer.mock(ThreadEventWatches.ThreadEventSubscriptionReactor)({
+          match: () => Effect.succeed([]),
+          endForTarget: () => Effect.void,
+          ...watches,
         }),
         ServerSettings.layerTest(),
         Layer.succeed(ServerEnvironment.ServerEnvironmentIdentity, {
@@ -293,7 +308,12 @@ describe("OrchestrationEventSpine", () => {
       { createdBy: "agent" as const },
       fired("1767355200000:scheduled"),
       fired("webhook:delivery-1"),
+      { id: MessageId.make("message:thread-ping:auto:dig_1"), createdBy: "agent" as const },
+      { id: MessageId.make("message:thread-ping:ask:dig_2"), createdBy: "agent" as const },
     ];
+    // Only a wake for pings no person or agent wrote may not feed a lasting watch again.
+    const automatic: Array<boolean> = [];
+    const ended: Array<ThreadId> = [];
     return Effect.gen(function* () {
       yield* write({ type: "thread.created", payload: thread() });
       yield* withSpine(
@@ -306,12 +326,24 @@ describe("OrchestrationEventSpine", () => {
             updated(index + 1, "completed", { userMessageId }),
           ).pipe(Effect.andThen(drain));
         }),
+        {},
+        {},
+        { runEnded: (id) => Effect.sync(() => void ended.push(id)) },
+        {
+          match: (input) =>
+            Effect.sync(() => {
+              if (input.event.event === "run.completed") automatic.push(input.automatic);
+              return [];
+            }),
+        },
       );
+      assert.deepStrictEqual(automatic, [false, false, false, false, true, false]);
+      assert.equal(ended.length, starts.length);
       assert.deepStrictEqual(
         sent
           .filter(({ event }) => event.event === "run.completed")
           .map(({ event }) => event.trigger),
-        ["user", "agent", "schedule", "webhook"],
+        ["user", "agent", "schedule", "webhook", "ping", "ping"],
       );
     }).pipe(Effect.provide(layerStores));
   });

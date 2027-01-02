@@ -2565,6 +2565,14 @@ it.layer(fixtureLayer)("EnvironmentBackup", (it) => {
                 '2026-09-01T01:00:00.000Z', '2026-09-01T00:00:00.000Z');
             INSERT INTO orchestration_event_spine (id, sequence, updated_at)
               VALUES (1, 7, '2026-09-01T00:00:00.000Z');
+            INSERT INTO thread_pings (ping_id, target_thread_id, source_kind, who, why, created_at,
+                updated_at)
+              VALUES ('png_fixture', 'thread-fixture', 'hook', 'CI', 'Build failed',
+                '2026-09-01T00:00:00.000Z', '2026-09-01T00:00:00.000Z');
+            INSERT INTO thread_event_subscriptions (subscription_id, subscriber_thread_id,
+                target_thread_id, events_json, created_at, expires_at)
+              VALUES ('evw_fixture', 'thread-fixture', 'thread-other', '["thread.idle"]',
+                '2026-09-01T00:00:00.000Z', '2099-09-01T00:00:00.000Z');
             INSERT INTO scheduled_tasks (task_id, title, prompt, enabled, schedule_json, project_id,
                 workspace_strategy_json, model_selection_json, runtime_mode, interaction_mode,
                 created_by, creation_source, created_at, updated_at, last_run_status, run_count,
@@ -2684,6 +2692,7 @@ it.layer(fixtureLayer)("EnvironmentBackup", (it) => {
           ["peer_environment_links", 1],
           ["outbound_webhook_deliveries", 1],
           ["orchestration_event_spine", 1],
+          ["thread_event_subscriptions", 1],
         ] as const) {
           expect
             .soft(db.prepare(`SELECT count(*) AS rows FROM ${table}`).get()?.rows, table)
@@ -2699,6 +2708,12 @@ it.layer(fixtureLayer)("EnvironmentBackup", (it) => {
               ? { enabled: 0, disabled_reason: "restored" }
               : { enabled: 1, disabled_reason: null },
           );
+        expect
+          .soft(
+            db.prepare("SELECT delivered_at FROM thread_pings").get()?.delivered_at,
+            "a clone keeps a ping and does not wake its thread for it",
+          )
+          .toBe(clone ? "2026-09-01T00:00:00.000Z" : null);
         const webhook = db
           .prepare("SELECT webhook_token, webhook_secret FROM scheduled_tasks WHERE task_id = ?")
           .get("task-fixture");

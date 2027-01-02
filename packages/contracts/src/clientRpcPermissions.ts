@@ -157,6 +157,10 @@ export const CLIENT_GUARDED_RPC_SCOPES = {
   [WS_METHODS.outboundWebhooksDelete]: AuthAccessWriteScope,
   [WS_METHODS.outboundWebhooksRotateSecret]: AuthAccessWriteScope,
   [WS_METHODS.outboundWebhooksTest]: AuthAccessWriteScope,
+  // Reopening a ping, or resuming wakes, can start a turn in the thread.
+  [WS_METHODS.threadPingsUpdate]: AuthOrchestrationOperateScope,
+  [WS_METHODS.threadPingsSetWakesPaused]: AuthOrchestrationOperateScope,
+  [WS_METHODS.threadEventSubscriptionsDelete]: AuthOrchestrationOperateScope,
   // clientRpcRequiredScopes overrides this with every standard-client scope.
   [WS_METHODS.peerLinksExportTransfer]: AuthAccessWriteScope,
   [WS_METHODS.peerLinksLink]: AuthAccessWriteScope,

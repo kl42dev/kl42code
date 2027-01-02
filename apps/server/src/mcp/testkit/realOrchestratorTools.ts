@@ -42,6 +42,8 @@ import * as PeerForwarding from "../../peer/PeerForwarding.ts";
 import * as ThreadSearch from "../../orchestration-v2/ThreadSearch.ts";
 import * as PeerLinkRequests from "../../peer/PeerLinkRequests.ts";
 import * as PeerLinks from "../../peer/PeerLinks.ts";
+import * as ThreadEventWatches from "../../threadPings/ThreadEventSubscriptionReactor.ts";
+import * as ThreadPings from "../../threadPings/ThreadPingService.ts";
 
 export const instanceId = ProviderInstanceId.make("codex");
 export const projectId = ProjectId.make("project:mcp-tools");
@@ -139,11 +141,17 @@ const layerTools = (doubles: ToolDoubles) =>
   Layer.mergeAll(
     McpHttpServer.layerOrchestratorToolkit,
     McpHttpServer.layerThreadToolkit,
+    McpHttpServer.layerThreadPingToolkit,
     McpHttpServer.layerProjectRegistration,
   ).pipe(
     Layer.provide(DocumentText.layer.pipe(Layer.provideMerge(NodeServices.layer))),
     Layer.provideMerge(McpHttpServer.layerInProcessMcpServer),
-    Layer.provide(layerLaunches),
+    Layer.provide(
+      Layer.merge(
+        layerLaunches,
+        ThreadEventWatches.layer.pipe(Layer.provideMerge(ThreadPings.layer)),
+      ),
+    ),
     Layer.provide(NodeCrypto.layer),
     Layer.provide(
       Layer.mock(ProviderRegistry.ProviderRegistry)({

@@ -10,6 +10,8 @@ import type {
   ServerSettingsError,
   SpineRunTrigger,
   ThreadId,
+  ThreadPing,
+  ThreadWakePause,
 } from "@t3tools/contracts";
 import {
   backgroundWorkHoldsCompletion,
@@ -40,6 +42,8 @@ import { limitRecoveryCommand } from "../orchestration-v2/UsageLimitRecoveryWork
 import * as OutboundWebhooks from "../outboundWebhooks/OutboundWebhookService.ts";
 import { forkParked } from "../serverActivation.ts";
 import * as ServerSettings from "../serverSettings.ts";
+import * as ThreadEventSubscriptions from "../threadPings/ThreadEventSubscriptionReactor.ts";
+import * as ThreadPings from "../threadPings/ThreadPingService.ts";
 
 const SNIPPET_MAX_LENGTH = 500;
 const SEEN_DAYS = 30;
@@ -56,12 +60,14 @@ type Work =
 interface Derived {
   readonly key: string;
   readonly isSubagent: boolean;
+  /** Its run was started by a wake for pings that only the server made. */
+  readonly automatic: boolean;
   readonly event: Omit<SpineEvent, "eventId" | "sequence" | "environmentId">;
 }
 
 /**
  * Turns committed orchestration events into the few thread events that someone outside a thread
- * acts on, and hands them to webhooks. Its cursor is saved with what it hands over, so a restart
+ * acts on, and hands them to webhooks and to the threads that watch for them. Its cursor is saved with what it hands over, so a restart
  * neither loses a thread event nor repeats one.
  */
 export class OrchestrationEventSpine extends Context.Service<
@@ -128,6 +134,8 @@ const make = Effect.gen(function* () {
   const settings = yield* ServerSettings.ServerSettingsService;
   const identity = yield* ServerEnvironment.ServerEnvironmentIdentity;
   const webhooks = yield* OutboundWebhooks.OutboundWebhookService;
+  const pings = yield* ThreadPings.ThreadPingService;
+  const watches = yield* ThreadEventSubscriptions.ThreadEventSubscriptionReactor;
   const digest = yield* Digest.Digest;
 
   const continuations = yield* FiberSet.make<unknown, never>();
@@ -139,17 +147,26 @@ const make = Effect.gen(function* () {
   let handledSequence = -1;
   let savedSequence = -1;
 
-  const readTrigger = Effect.fn("OrchestrationEventSpine.readTrigger")(function* (
+  const readStart = Effect.fn("OrchestrationEventSpine.readStart")(function* (
     threadId: ThreadId,
     runId: RunId,
-  ): Effect.fn.Return<SpineRunTrigger, ProjectionStore.ProjectionStoreV2Error> {
+  ): Effect.fn.Return<
+    { readonly trigger: SpineRunTrigger; readonly automatic: boolean },
+    ProjectionStore.ProjectionStoreV2Error
+  > {
     const message = yield* projections.getRunMessage(threadId, runId);
+    const automatic =
+      message?.id.startsWith(ThreadEventSubscriptions.AUTOMATIC_WAKE_MESSAGE_PREFIX) === true;
     if (message?.scheduledTaskId !== undefined) {
-      return message.id.startsWith(`scheduled-task-message:${message.scheduledTaskId}:webhook:`)
-        ? "webhook"
-        : "schedule";
+      const webhook = message.id.startsWith(
+        `scheduled-task-message:${message.scheduledTaskId}:webhook:`,
+      );
+      return { trigger: webhook ? "webhook" : "schedule", automatic };
     }
-    return message?.createdBy === "user" ? "user" : "agent";
+    if (message?.id.startsWith("message:thread-ping:") === true) {
+      return { trigger: "ping", automatic };
+    }
+    return { trigger: message?.createdBy === "user" ? "user" : "agent", automatic };
   });
 
   const deriveRunEnd = Effect.fn("OrchestrationEventSpine.deriveRunEnd")(function* (
@@ -162,10 +179,12 @@ const make = Effect.gen(function* () {
     if (thread === null || thread.deletedAt !== null) return [];
     const shell = outcome === "failed" ? yield* projections.getThreadShell(thread.id) : null;
     const errorClass = shell?.latestRunId === run.id ? shell.lastErrorClass : undefined;
+    const start = yield* readStart(thread.id, run.id);
     return [
       {
         key: `run:${run.id}:${endOf(run)}`,
         isSubagent: isSubagent(thread),
+        automatic: start.automatic,
         event: {
           event: `run.${outcome}`,
           occurredAt: DateTime.formatIso(run.completedAt ?? event.occurredAt),
@@ -174,7 +193,7 @@ const make = Effect.gen(function* () {
           parentThreadId: thread.lineage.parentThreadId,
           runId: run.id,
           title: thread.title,
-          trigger: yield* readTrigger(thread.id, run.id),
+          trigger: start.trigger,
           outcome,
           ...(errorClass == null ? {} : { errorClass }),
         },
@@ -233,10 +252,12 @@ const make = Effect.gen(function* () {
     }
     held.delete(threadId);
     const errorClass = shell.latestRunId === run.id ? shell.lastErrorClass : undefined;
+    const start = yield* readStart(threadId, run.id);
     return [
       {
         key: `idle:${run.id}:${endOf(run)}`,
         isSubagent: isSubagent(shell),
+        automatic: start.automatic,
         event: {
           event: "thread.idle",
           occurredAt: DateTime.formatIso(
@@ -247,7 +268,7 @@ const make = Effect.gen(function* () {
           parentThreadId: shell.lineage.parentThreadId,
           runId: run.id,
           title: shell.title,
-          trigger: yield* readTrigger(threadId, run.id),
+          trigger: start.trigger,
           outcome,
           ...(outcome === "failed" && errorClass != null ? { errorClass } : {}),
           ...(outcome === "completed" && shell.hasActionableProposedPlan
@@ -293,10 +314,12 @@ const make = Effect.gen(function* () {
       if (continues) return [];
     }
     const runId = event.runId ?? null;
+    const start = runId === null ? undefined : yield* readStart(thread.id, runId);
     return [
       {
         key: `request:${request.id}:${opened ? "opened" : "resolved"}`,
         isSubagent: isSubagent(thread),
+        automatic: start?.automatic ?? false,
         event: {
           event: opened ? "thread.needs_input" : "thread.input_resolved",
           occurredAt: DateTime.formatIso(event.occurredAt),
@@ -305,7 +328,7 @@ const make = Effect.gen(function* () {
           parentThreadId: thread.lineage.parentThreadId,
           runId,
           title: thread.title,
-          trigger: runId === null ? "agent" : yield* readTrigger(thread.id, runId),
+          trigger: start?.trigger ?? "agent",
           requestId: request.id,
           requestKind,
         },
@@ -405,9 +428,10 @@ const make = Effect.gen(function* () {
       ),
     );
     const now = DateTime.formatIso(yield* DateTime.now);
-    yield* sql.withTransaction(
+    const watched = yield* sql.withTransaction(
       Effect.gen(function* () {
-        for (const { event, isSubagent } of events) {
+        const watched: Array<ThreadPing> = [];
+        for (const { event, isSubagent, automatic } of events) {
           const added = yield* sql`
             INSERT OR IGNORE INTO orchestration_event_spine_seen (event_id, seen_at)
             VALUES (${event.eventId}, ${now}) RETURNING event_id
@@ -421,11 +445,16 @@ const make = Effect.gen(function* () {
                 ? Effect.undefined
                 : readSnippet(event.threadId, event.runId),
           });
+          if (event.event !== "thread.wakes_paused") {
+            watched.push(...(yield* watches.match({ event, isSubagent, automatic })));
+          }
         }
         if (cursor !== undefined) yield* saveCursor(cursor);
+        return watched;
       }),
     );
     if (events.length > 0) yield* webhooks.wake;
+    yield* pings.announce(watched);
   });
 
   /** The cheap first look at every event, without reading anything. */
@@ -461,6 +490,15 @@ const make = Effect.gen(function* () {
     yield* Effect.annotateCurrentSpan({ "event.type": event.type, "event.sequence": sequence });
     if (event.type === "thread.archived" || event.type === "thread.unarchived") {
       yield* webhooks.setThreadArchived(event.threadId, event.type === "thread.archived");
+      if (event.type === "thread.archived") {
+        yield* watches
+          .endForTarget(event.threadId)
+          .pipe(
+            Effect.catchCause((cause) =>
+              Effect.logWarning("Ending the watches of an archived thread failed", { cause }),
+            ),
+          );
+      }
       yield* commit([], sequence, sequence);
       return;
     }
@@ -498,6 +536,10 @@ const make = Effect.gen(function* () {
     if (matters(event)) {
       yield* handleEvent(work.stored);
       savedSequence = sequence;
+      // Its pings waited for the turn to end. A waiting run's turn is over too.
+      if (event.type === "run.updated") yield* pings.runEnded(event.threadId);
+    } else if (event.type === "run.updated" && event.payload.status === "waiting") {
+      yield* pings.runEnded(event.threadId);
     } else if (sequence - savedSequence >= CURSOR_SAVE_INTERVAL) {
       yield* saveCursor(sequence);
       savedSequence = sequence;
@@ -551,6 +593,44 @@ const make = Effect.gen(function* () {
     Effect.forever,
   );
 
+  /** The circuit breaker stopped waking a thread; tell whoever listens outside. */
+  const reportWakePause = Effect.fn("OrchestrationEventSpine.reportWakePause")(
+    function* (pause: ThreadWakePause) {
+      const shell = yield* projections.getThreadShell(pause.threadId);
+      if (shell === null || shell.deletedAt !== null) return;
+      yield* commit(
+        [
+          {
+            key: `wakes-paused:${pause.threadId}:${pause.pausedAt}`,
+            isSubagent: isSubagent(shell),
+            automatic: false,
+            event: {
+              event: "thread.wakes_paused",
+              occurredAt: pause.pausedAt,
+              projectId: shell.projectId,
+              threadId: pause.threadId,
+              parentThreadId: shell.lineage.parentThreadId,
+              runId: null,
+              title: shell.title,
+              trigger: "ping",
+            },
+          },
+        ],
+        Math.max(handledSequence, 0),
+        undefined,
+      );
+    },
+    (effect, pause) =>
+      effect.pipe(
+        Effect.catchCause((cause) =>
+          Effect.logWarning("Reporting a paused thread failed", {
+            threadId: pause.threadId,
+            cause,
+          }),
+        ),
+      ),
+  );
+
   /** A project's webhooks go in the transaction that deletes it. Their secrets are files. */
   const followProjectDeletions = applicationEvents.latestApplicationSequence.pipe(
     Effect.flatMap((afterSequence) =>
@@ -581,6 +661,7 @@ const make = Effect.gen(function* () {
         ),
       );
       yield* forkParked(followProjectDeletions);
+      yield* forkParked(Effect.forever(Effect.flatMap(pings.nextWakePause, reportWakePause)));
     }),
     drain: Effect.gen(function* () {
       const sequence = yield* eventSink.latestSequence();

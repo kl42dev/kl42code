@@ -191,6 +191,8 @@ import * as RepositoryIdentityResolver from "./project/RepositoryIdentityResolve
 import * as ResourceTelemetry from "./resourceTelemetry/ResourceTelemetry.ts";
 import * as ReviewService from "./review/ReviewService.ts";
 import * as OutboundWebhooks from "./outboundWebhooks/OutboundWebhookService.ts";
+import * as ThreadEventWatches from "./threadPings/ThreadEventSubscriptionReactor.ts";
+import * as ThreadPings from "./threadPings/ThreadPingService.ts";
 import * as ScheduledTasks from "./scheduledTasks/ScheduledTaskService.ts";
 import * as SecretRequests from "./secrets/SecretRequests.ts";
 import * as GuestShareService from "./guest/GuestShareService.ts";
@@ -1433,6 +1435,8 @@ const layerUnusedConfigRpcServices = Layer.mergeAll(
   Layer.mock(ResourceTelemetry.ResourceTelemetry)({}),
   Layer.mock(ReviewService.ReviewService)({}),
   Layer.mock(OutboundWebhooks.OutboundWebhookService)({}),
+  Layer.mock(ThreadPings.ThreadPingService)({}),
+  Layer.mock(ThreadEventWatches.ThreadEventSubscriptionReactor)({}),
   Layer.mock(ScheduledTasks.ScheduledTaskService)({}),
   Layer.mock(SecretRequests.SecretRequests)({}),
   Layer.mock(SecretResolver.SecretResolver)({}),

@@ -8,6 +8,8 @@ import {
   ScheduledTaskUpsertInput,
   ScheduledTaskWebhookDeliveryId,
   SecretRequestError,
+  ThreadId,
+  ThreadPingError,
 } from "@t3tools/contracts";
 import * as DateTime from "effect/DateTime";
 import * as SecureRandom from "effect/crypto/SecureRandom";
@@ -29,6 +31,7 @@ import * as ThreadManagementService from "../orchestration-v2/ThreadManagementSe
 import * as SecretRequests from "../secrets/SecretRequests.ts";
 import * as ManagedProjectFolders from "../project/ManagedProjectFolders.ts";
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
+import * as ThreadPings from "../threadPings/ThreadPingService.ts";
 import * as Scheduler from "../scheduling/Scheduler.ts";
 import * as ScheduledTaskService from "./ScheduledTaskService.ts";
 import { renderWebhookPrompt } from "./webhookTemplate.ts";
@@ -176,6 +179,7 @@ const withService = <A, E>(
     readonly sql?: SqlClient.SqlClient;
     readonly workers?: Map<string, Effect.Effect<void>>;
     readonly policy?: ManagedPolicyDocument;
+    readonly threadManagement?: Partial<ThreadManagementService.ThreadManagementService["Service"]>;
   } = {},
 ) =>
   Effect.gen(function* () {
@@ -240,7 +244,7 @@ const withService = <A, E>(
         namedProjectsRoot: "/projects",
         isScratchProject: () => Effect.succeed(false),
       }),
-      Layer.mock(ThreadManagementService.ThreadManagementService)({}),
+      Layer.mock(ThreadManagementService.ThreadManagementService)(options.threadManagement ?? {}),
       Layer.mock(SecretRequests.SecretRequests)({
         consume: ({ ref }) => {
           const value = secretsByRef.get(ref);
@@ -2198,3 +2202,126 @@ it.effect("filters run before replay and coalescing without claiming ignored del
     { workers },
   );
 });
+
+it.effect(
+  "a ping webhook leaves a ping, and checks a held request against when the relay took it",
+  () => {
+    const created: Array<ThreadPings.PingInsert> = [];
+    let full = false;
+    const key = new TextEncoder().encode("standard-webhooks-key");
+    const sign = (id: string, seconds: number) => ({
+      "content-type": "application/json",
+      "webhook-id": id,
+      "webhook-timestamp": String(seconds),
+      "webhook-signature": `v1,${NodeCrypto.createHmac("sha256", key)
+        .update(`${id}.${seconds}.`)
+        .update(pullRequestBody)
+        .digest("base64")}`,
+    });
+    return withService(
+      ({ service, launches }) =>
+        Effect.gen(function* () {
+          const ping = {
+            schedule: {
+              type: "webhook",
+              deliver: "ping",
+              signature: {
+                header: "webhook-signature",
+                encoding: "base64",
+                prefix: "v1,",
+                secret: `whsec_${Buffer.from(key).toString("base64")}`,
+              },
+            },
+          };
+          const unbound = yield* service.upsert(yield* webhookTaskInput(ping)).pipe(Effect.flip);
+          assert.include(unbound.message, "needs a thread");
+          const { task } = yield* service.upsert(
+            yield* webhookTaskInput({ ...ping, threadId: "thread-ping", threadMode: "continue" }),
+          );
+          assert.equal(task.schedule.type === "webhook" && task.schedule.deliver, "ping");
+
+          const first = yield* service.triggerWebhook(
+            requestFor(task, { headers: sign("msg-1", 0) }),
+          );
+          assert.deepEqual(
+            [first._tag, "outcome" in first && first.outcome],
+            ["accepted", "accepted"],
+          );
+          assert.deepEqual(
+            created.map(({ threadId, sourceKind, sourceId, who, why, idempotencyKey }) => ({
+              threadId,
+              sourceKind,
+              sourceId,
+              who,
+              why,
+              idempotencyKey,
+            })),
+            [
+              {
+                threadId: ThreadId.make("thread-ping"),
+                sourceKind: "hook",
+                sourceId: task.id,
+                who: "Review PRs",
+                why: "Review this PR: https://github.com/org/repo/pull/45",
+                idempotencyKey: "msg-1",
+              },
+            ],
+          );
+          const again = yield* service.triggerWebhook(
+            requestFor(task, { headers: sign("msg-1", 0) }),
+          );
+          assert.equal("outcome" in again && again.outcome, "duplicate");
+
+          yield* TestClock.adjust("1 hour");
+          const stale = yield* service.triggerWebhook(
+            requestFor(task, { headers: sign("msg-2", 0) }),
+          );
+          assert.equal(stale._tag, "rejected_signature");
+          const held = yield* service.triggerWebhook(
+            requestFor(task, {
+              headers: sign("msg-2", 0),
+              relayDeliveryId: "held",
+              receivedAt: "1970-01-01T00:01:00.000Z",
+            }),
+          );
+          assert.equal(held._tag, "accepted");
+
+          full = true;
+          const refused = yield* service.triggerWebhook(
+            requestFor(task, { headers: sign("msg-3", 3600) }),
+          );
+          assert.deepEqual(
+            [refused._tag, "outcome" in refused && refused.outcome],
+            ["rate_limited", "queue_full"],
+          );
+          assert.equal(created.length, 3);
+          assert.equal(yield* Queue.size(launches), 0);
+        }),
+      {
+        threadManagement: {
+          getThreadShell: () =>
+            Effect.succeed({
+              projectId: "project-webhook",
+              deletedAt: null,
+              archivedAt: null,
+            } as never),
+        },
+      },
+    ).pipe(
+      Effect.provideService(ThreadPings.ThreadPingIntake, {
+        admitWake: () => Effect.succeed("allowed" as const),
+        create: (input) =>
+          Effect.suspend(() => {
+            if (full) {
+              return Effect.fail(
+                new ThreadPingError({ reason: "limit_reached", message: "Too many open pings." }),
+              );
+            }
+            const duplicate = created.some((ping) => ping.idempotencyKey === input.idempotencyKey);
+            created.push(input);
+            return Effect.succeed({ ping: {} as never, duplicate });
+          }),
+      }),
+    );
+  },
+);

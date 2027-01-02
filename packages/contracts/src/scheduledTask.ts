@@ -155,12 +155,24 @@ const ScheduledTaskWebhookFilters = Schema.Array(ScheduledTaskWebhookFilter)
     description: "All must match. Max 16. Omitted: keep stored. [] clears.",
   });
 
+/**
+ * `turn` starts a turn for each request. `ping` leaves a ping in the task's thread instead, and
+ * the thread gets one wake for all that are waiting.
+ */
+export const ScheduledTaskWebhookDeliver = Schema.Literals(["turn", "ping"]);
+export type ScheduledTaskWebhookDeliver = typeof ScheduledTaskWebhookDeliver.Type;
+
+const WebhookDeliver = Schema.optional(ScheduledTaskWebhookDeliver).annotate({
+  description: "`ping`: leave a ping in the bound thread, not a turn. Default `turn`.",
+});
+
 const ScheduledTaskWebhookSchedule = Schema.Struct({
   type: Schema.Literal("webhook"),
   signature: Schema.NullOr(ScheduledTaskWebhookSignature),
   maxDeliveryAgeMinutes: Schema.optional(Schema.NullOr(WebhookMaxDeliveryAgeMinutes)),
   dedupe: Schema.optional(ScheduledTaskWebhookDedupe),
   filters: Schema.optional(ScheduledTaskWebhookFilters),
+  deliver: WebhookDeliver,
 }).annotate({
   description: "Run on each webhook request.",
 });
@@ -185,6 +197,7 @@ const ScheduledTaskUpsertWebhookSchedule = Schema.Struct({
   maxDeliveryAgeMinutes: Schema.optional(Schema.NullOr(WebhookMaxDeliveryAgeMinutes)),
   dedupe: Schema.optional(ScheduledTaskWebhookDedupe),
   filters: Schema.optional(ScheduledTaskWebhookFilters),
+  deliver: WebhookDeliver,
 }).annotate({
   description:
     "Run per webhook request. Prompt can use {{body.path}}, {{headers.name}}, {{query.name}}, {{body}}, {{request}}.",
