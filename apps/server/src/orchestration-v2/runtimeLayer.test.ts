@@ -16029,7 +16029,7 @@ it.layer(layerSharedApplicationDataPlaneTest)("snooze projection", (it) => {
       const read = threads.getThreadSnapshotWindow(idleThreadId, { rowLimit: 1 });
       const busyBefore = yield* threads.getThreadSnapshotWindow(busyThreadId, { rowLimit: 1 });
       const busyUnchanged = yield* setTools(busyThreadId, "unchanged", {});
-      assert.equal(busyUnchanged.sequence, busyBefore.projection.sequence);
+      assert.equal(busyUnchanged.sequence, busyBefore.snapshotSequence);
       assert.lengthOf(busyUnchanged.storedEvents, 0);
       assert.isUndefined(
         (yield* threads.getThreadSnapshotWindow(busyThreadId, { rowLimit: 1 })).projection.thread
