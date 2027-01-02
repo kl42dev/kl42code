@@ -134,6 +134,7 @@ export interface FactoryNativeSession extends FactoryNativeWriter {
   recoverInterrupted(): ReturnType<Writer["recoverInterrupted"]>;
   attribute: Writer["attribute"];
   attributeRun: Writer["attributeRun"];
+  conversationIdle: Writer["conversationIdle"];
   releaseQueued(permission: ReleasePermission): Promise<ReleaseOutcome>;
   advanceAfterFailure(
     failure: Pick<InterruptedRun, keyof StoreScope | "conversationId" | "taskId">,
@@ -506,6 +507,7 @@ export async function openFactoryNativeSession(
     recoverInterrupted: async () => deepFreeze(await writer.recoverInterrupted()),
     attribute: writer.attribute,
     attributeRun: writer.attributeRun,
+    conversationIdle: writer.conversationIdle,
     releaseQueued: (permission) => releaseQueued(releaseWriter(), permission, sessionContext),
     advanceAfterFailure: (failure) => advanceAfterFailure(releaseWriter(), failure, sessionContext),
     settleHeld: async () => frozenCopy(await settleHeldHarness(native, sessionContext)),

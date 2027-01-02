@@ -339,6 +339,22 @@ export const isText = (value: unknown): value is string =>
 export const isCount = (value: unknown): value is number =>
   typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
 
+export type DispatchWaitCategory = "sign-in" | "grant" | "quota";
+const WAITS: Readonly<Record<string, DispatchWaitCategory>> = {
+  "sign-in-required": "sign-in",
+  "account-changed": "sign-in",
+  "grant-missing": "grant",
+  "grant-revoked": "grant",
+  "grant-expired": "grant",
+  "grant-mismatch": "grant",
+  "no-grant": "grant",
+  "quota-exhausted": "quota",
+  "quota-unknown": "quota",
+};
+/** Why an unclaimed receipt waits for its account; only an own key of the table matches. */
+export const waitCategoryOf = (reason: unknown): DispatchWaitCategory | undefined =>
+  typeof reason === "string" && Object.hasOwn(WAITS, reason) ? WAITS[reason] : undefined;
+
 // SQLite length(trim(storage_id)) stops at the first NUL. Keep embedded NULs distinct.
 export const isStorageId = (id: unknown): id is string =>
   isText(id) && !id.trimStart().startsWith("\0");

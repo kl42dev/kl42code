@@ -8,6 +8,8 @@ import * as NodeSqlite from "node:sqlite";
 
 import type { TaskId } from "@earendil-works/pi-durable";
 import { factoryTargetOf } from "@t3tools/contracts/factoryProtocol";
+import * as Effect from "effect/Effect";
+import type * as Scope from "effect/Scope";
 import { expect, it } from "vite-plus/test";
 
 import { importFromPin } from "../host/pinnedPackage.ts";
@@ -64,6 +66,16 @@ const { decideFixedInstance } = (await import(ACCOUNTS.href)) as {
     authority: Authority,
     now: number,
   ) => Verdict;
+};
+
+// T3's own intake in this process: a claim gate carries the destination's readers, which cannot cross processes.
+type Outcome = { readonly outcome: string } & Record<string, unknown>;
+type Intake = Record<
+  "claim" | "deliveryHeads",
+  (...args: ReadonlyArray<unknown>) => Effect.Effect<Outcome, Error>
+>;
+const { open: openIntake } = (await import(INTAKE_STORE.href)) as {
+  readonly open: (path: string) => Effect.Effect<Intake, Error, Scope.Scope>;
 };
 
 const instanceId = "instance-1";
@@ -255,13 +267,23 @@ async function makeWorld(
 
   // Accounts' live authority: a verified direct API instance whose grant a test can revoke at any time.
   const grants = new Map([[GRANT, { revoked: false, expiresAt: 100_000 }]]);
+  // Accounts' facts a test changes: the instance's sign-in and payer, and each factory's quota reading.
+  const accounts = {
+    credential: "verified",
+    payerRef: PAYER.ref as string,
+    quota: new Map<string, { status: "exhausted"; resetAt: number | null; validUntil: number }>(),
+  };
   // What the destination materialized when it assigned each attempt, bound to the seal T3 proves at dispatch.
-  const materialized = new Map<string, { readonly seal: string; readonly record: unknown }>();
+  const materialized = new Map<
+    string,
+    { readonly seal: string; readonly record: unknown; readonly factoryId: string }
+  >();
   const authority = (seal: string): Authority => {
     const of = (attemptId: string) => {
       const found = materialized.get(attemptId);
       return found?.seal === seal ? found : undefined;
     };
+    const factoryId = [...materialized.values()].find((found) => found.seal === seal)?.factoryId;
     return {
       context: (attemptId: string) =>
         of(attemptId) && {
@@ -281,10 +303,10 @@ async function makeWorld(
               route: {
                 kind: "direct-api",
                 routeId: "route-1",
-                payerRef: PAYER.ref,
+                payerRef: accounts.payerRef,
                 qualifiedModes: ["unattended"],
               },
-              credential: "verified",
+              credential: accounts.credential,
               models: [{ model: "model-1", capabilities: ["text"], media: [] }],
             }
           : undefined,
@@ -309,7 +331,12 @@ async function makeWorld(
           }
         );
       },
-      quota: () => ({ status: "available", resetAt: null, validUntil: 100_000 }),
+      quota: () =>
+        accounts.quota.get(factoryId ?? "") ?? {
+          status: "available",
+          resetAt: null,
+          validUntil: 100_000,
+        },
     };
   };
   const decide = (
@@ -329,35 +356,64 @@ async function makeWorld(
     label: string;
     beforeDispatch?: () => void;
   }> = [];
-  const attempts: Array<{ label: string; attemptId: string; slot: NativeSlot; reserved: string }> =
-    [];
+  const attempts: Array<{
+    label: string;
+    attemptId: string;
+    receiptId: string;
+    slot: NativeSlot;
+    reserved: string;
+  }> = [];
   const unexpected: NativeSlot[] = [];
   const workers = new Map<string, { attemptId: string; workerId: string }>();
   /** T3 identifies, assigns and, on Accounts' real eligible decision, reserves the attempt at `slot` for `receipt`. */
-  const reserve = (receipt: FactorySavedInput, slot: NativeSlot) => {
+  const workOf = (receipt: FactorySavedInput, slot: NativeSlot) => {
     const nativeKey = { ...slot, storeId: STORE };
     const saved = row(
       "SELECT * FROM factory_intake_receipt WHERE receipt_id = ?",
       receipt.receiptId,
     )!;
     const epoch = control().ownerEpoch;
-    const assignment = {
+    return {
+      nativeKey,
+      epoch,
+      saved,
+      assignment: {
+        receiptId: receipt.receiptId,
+        fingerprint: String(saved.fingerprint),
+        destination: String(saved.environment_id),
+        sourceNamespace: String(saved.source_namespace),
+        requestId: String(saved.request_id),
+        instanceId,
+        nativeKey,
+        binding: BINDING,
+        mode: "unattended",
+        owner: "owner-1",
+        providerInstanceId: "provider-1",
+        routeId: "route-1",
+        payer: PAYER,
+        grantRef: GRANT,
+      },
+    };
+  };
+  const reserve = (receipt: FactorySavedInput, slot: NativeSlot) => {
+    const { nativeKey, epoch, saved, assignment } = workOf(receipt, slot);
+    // A later round of the same receipt follows its completed predecessor, as the destination links it.
+    const prior = attempts.findLast(({ receiptId }) => receiptId === receipt.receiptId);
+    if (prior !== undefined) {
+      const settlement = { attemptId: prior.attemptId, storeId: STORE, outcome: "completed" };
+      ledger("settle", { ...settlement, usage: { kind: "unreported" }, cost: { kind: "none" } });
+    }
+    const after = prior && {
+      kind: "next-round",
+      attemptId: prior.attemptId,
+      predecessor: { ...prior.slot, storeId: STORE },
+    };
+    const identify = {
       receiptId: receipt.receiptId,
-      fingerprint: String(saved.fingerprint),
-      destination: String(saved.environment_id),
-      sourceNamespace: String(saved.source_namespace),
-      requestId: String(saved.request_id),
-      instanceId,
       nativeKey,
       binding: BINDING,
-      mode: "unattended",
-      owner: "owner-1",
-      providerInstanceId: "provider-1",
-      routeId: "route-1",
-      payer: PAYER,
-      grantRef: GRANT,
+      ...(after && { after }),
     };
-    const identify = { receiptId: receipt.receiptId, nativeKey, binding: BINDING };
     const assigned = ledger("identifyAndAssign", identify, assignment);
     if (assigned.outcome !== "assigned")
       throw new Error(`T3 refused the assignment: ${JSON.stringify(assigned)}`);
@@ -376,7 +432,8 @@ async function makeWorld(
           attemptId,
         )!.assignment_digest,
       );
-    materialized.set(attemptId, { seal: sealed(), record });
+    const { factoryId } = receipt;
+    materialized.set(attemptId, { seal: sealed(), record, factoryId });
     const eligibility = decide({ attemptId, binding: BINDING, seal: sealed() }, time);
     if (eligibility.kind !== "eligible")
       throw new Error(`Accounts refused the fixture: ${JSON.stringify(eligibility)}`);
@@ -389,10 +446,39 @@ async function makeWorld(
       eligibility,
     });
     // Reserving reseals the attempt; Accounts' saved work follows the seal T3 proves at dispatch.
-    materialized.set(attemptId, { seal: sealed(), record });
+    materialized.set(attemptId, { seal: sealed(), record, factoryId });
     workers.set(attemptId, { attemptId, workerId: "worker-1" });
     return { attemptId, outcome: reserved.outcome };
   };
+
+  /** Accounts' real decision for the work a receipt would become, asked before T3 claims it. */
+  const preclaim = (receipt: FactorySavedInput, at: number) => {
+    const attemptId = `preview-${receipt.receiptId}`;
+    const slot = {
+      storageId: STORAGE,
+      entry: "streamSimple",
+      conversationId: 1,
+      taskId: 1,
+      attempt: 1,
+    };
+    const { epoch, saved, assignment } = workOf(receipt, slot as NativeSlot);
+    const record = {
+      assignment: { ...assignment, attemptId },
+      payload: { body: String(saved.body), attachments: [] },
+      generation: control().generation,
+      storeId: STORE,
+      epoch,
+    };
+    materialized.set(attemptId, { seal: attemptId, record, factoryId: receipt.factoryId });
+    return decide({ attemptId, binding: BINDING, seal: attemptId }, at);
+  };
+  const claimGate = (change: Record<string, unknown> = {}) => ({
+    conversationIdle: true,
+    now: () => time,
+    eligibility: preclaim,
+    expected: { payer: PAYER, routeId: "route-1", providerInstanceId: "provider-1" },
+    ...change,
+  });
 
   // A gated `probe` tool: each call is its own tool attempt under an in-memory grant, finishing when `tool` does.
   const toolGrants = new Map<string, DispatchGrant>();
@@ -465,7 +551,8 @@ async function makeWorld(
           return undefined;
         }
         const { attemptId, outcome } = reserve(next.receipt, slot);
-        attempts.push({ label: next.label, attemptId, slot, reserved: outcome });
+        const { receiptId } = next.receipt;
+        attempts.push({ label: next.label, attemptId, receiptId, slot, reserved: outcome });
         next.beforeDispatch?.();
         return {
           attemptId,
@@ -530,10 +617,13 @@ async function makeWorld(
     control,
     ledger,
     row,
-    /** Accounts revokes the grant; T3's own ledger does not learn of it. */
-    revoke: () => {
-      grants.get(GRANT)!.revoked = true;
+    /** Accounts revokes the grant, or restores it; T3's own ledger does not learn of it. */
+    revoke: (revoked = true) => {
+      grants.get(GRANT)!.revoked = revoked;
     },
+    accounts,
+    preclaim,
+    claimGate,
     tick: (to: number) => (time = to),
     expected,
     attempts,
@@ -648,6 +738,54 @@ const attempt = async (run: () => unknown) => {
   }
 };
 
+/** One call on T3's intake opened in this process, as the owner's daemon holds it. */
+const inProcess = (world: World, use: (store: Intake) => Effect.Effect<Outcome, Error>) =>
+  // oxlint-disable-next-line t3code/no-manual-effect-runtime-in-tests -- A plain async joined test: the claim gate's Accounts readers cannot cross to a T3 subprocess.
+  Effect.runPromise(Effect.scoped(Effect.flatMap(openIntake(world.intake), use)));
+const gatedClaim = (
+  world: World,
+  receipt: FactorySavedInput,
+  gate: object,
+  owner: ReturnType<typeof ownerProof> = ownerProof(world),
+) => inProcess(world, (store) => store.claim(receipt, owner, LIMITS, gate));
+/** T3's delivery head of `receipt`'s target, read by the current owner. */
+const headOf = async (world: World, receipt: FactorySavedInput) => {
+  const read = await inProcess(world, (store) =>
+    store.deliveryHeads(instanceId, ownerProof(world), LIMITS),
+  );
+  const heads = read.heads as ReadonlyArray<{ readonly receiptId: string }> | undefined;
+  return heads?.find((head) => head.receiptId === receipt.receiptId) ?? read;
+};
+const saveReceipt = async (world: World, name: string, factoryId: string) =>
+  (await t3Call(world, "accept", envelope(name, factoryId))).receipt as FactorySavedInput;
+const idleOf = (session: FactoryNativeSession, factoryId: string) =>
+  session.conversationIdle({ storageId: STORAGE, factoryId, targetReservation: "main" });
+const deliveryRows = (world: World) =>
+  Number(world.row("SELECT count(*) AS n FROM factory_intake_delivery")!.n);
+/** The catalog delivers a claimed receipt whose run T3 expects next, and T3 acknowledges it. */
+async function handOver(
+  world: World,
+  catalog: Catalog,
+  receipt: FactorySavedInput,
+  claim: Outcome,
+  generation = 0,
+) {
+  world.expected.push({ receipt, label: receipt.requestId });
+  const gate = deliveryGate(receipt.factoryId, claim as unknown as FactoryReceiptClaim, generation);
+  const result = await catalog.deliver(receipt, gate);
+  const reply = { operation: "deliver", receiptId: receipt.receiptId, result };
+  return [
+    result.outcome,
+    (await t3Call(world, "settle", receipt, ownerProof(world), reply)).outcome,
+  ];
+}
+const waiting = (reason: string, detail: string, recheckAt: number | null = null) => ({
+  outcome: "waiting",
+  reason,
+  detail,
+  recheckAt,
+});
+
 it("joins queue, run, Stop, restart, Resume, Repeat or Leave and Accounts' check at dispatch offline", async () => {
   const rejections: unknown[] = [];
   const rejected = (reason: unknown) => rejections.push(reason);
@@ -700,6 +838,9 @@ it("joins queue, run, Stop, restart, Resume, Repeat or Leave and Accounts' check
   await session.close();
   await world.adopt(2, { ready: false, generation: 1 });
   ({ session } = await world.openSession());
+  // Reopened paused with unsettled work: no conversation is idle, and asking wakes nothing.
+  const pausedIdle = await idleOf(session, "factory-a");
+  const stillPaused = (await session.inspect()).scheduling;
   const settled = (await session.settleHeld()).length;
   await session.close();
   ({ session } = await world.openSession());
@@ -832,6 +973,7 @@ it("joins queue, run, Stop, restart, Resume, Repeat or Leave and Accounts' check
     running,
     stopped,
     held,
+    paused: [pausedIdle, stillPaused],
     settled: settled > 0,
     recovered: recovered.interrupted.map(({ reason, inputs, queued }) => [
       reason,
@@ -875,6 +1017,7 @@ it("joins queue, run, Stop, restart, Resume, Repeat or Leave and Accounts' check
     running: { starts: ["A1", "B1"], consumed: 2 },
     stopped: 1,
     held: "held",
+    paused: [false, "paused"],
     settled: true,
     recovered: [
       ["aborted", 1, 1],
@@ -1152,3 +1295,540 @@ it.each(["model_error", "turn_limit"] as const)(
     });
   },
 );
+
+it("waits before a claim while the account is ineligible, across a restart and under Stop, with no other payer", async () => {
+  const rejections: unknown[] = [];
+  const rejected = (reason: unknown) => rejections.push(reason);
+  process.on("unhandledRejection", rejected);
+  using _rejections = { [Symbol.dispose]: () => process.off("unhandledRejection", rejected) };
+  const starts: string[] = [];
+  const step: Step = async (transcript) => {
+    const last = sentUsers(transcript).at(-1)!;
+    starts.push(last);
+    return `answer ${last}`;
+  };
+  await using world = await makeWorld(Array.from({ length: 4 }, () => step));
+  let { session } = await world.openSession();
+  let catalog = world.catalog(session);
+  define(catalog, "factory-a");
+  const s = await saveReceipt(world, "S", "factory-a");
+  const claimS = async () =>
+    gatedClaim(world, s, world.claimGate({ conversationIdle: await idleOf(session, "factory-a") }));
+
+  // Each ineligible answer of Accounts' real decision leaves S unclaimed, in order.
+  const waits: unknown[] = [];
+  world.accounts.credential = "unverified";
+  waits.push(await claimS());
+  world.accounts.credential = "verified";
+  world.accounts.payerRef = "payer-2";
+  waits.push(await claimS());
+  world.accounts.payerRef = PAYER.ref;
+  world.revoke();
+  waits.push(await claimS());
+  world.revoke(false);
+  world.accounts.quota.set("factory-a", {
+    status: "exhausted",
+    resetAt: 5_000,
+    validUntil: 100_000,
+  });
+  waits.push(await claimS());
+  // An eligible decision for any other payer, route or instance is refused, never used.
+  const others: unknown[] = [];
+  world.accounts.quota.delete("factory-a");
+  for (const change of [
+    { payer: { kind: "directApi", ref: "payer-2" } },
+    { payer: { kind: "account", ref: PAYER.ref } },
+    { routeId: "route-2" },
+    { providerInstanceId: "provider-2" },
+  ]) {
+    const eligibility = (receipt: FactorySavedInput, at: number) => ({
+      ...world.preclaim(receipt, at),
+      ...change,
+    });
+    others.push(await gatedClaim(world, s, world.claimGate({ eligibility })));
+  }
+  world.accounts.quota.set("factory-a", {
+    status: "exhausted",
+    resetAt: 5_000,
+    validUntil: 100_000,
+  });
+  const unclaimed = {
+    deliveries: deliveryRows(world),
+    heads: await headOf(world, s),
+    survey: await session.survey({ storageId: STORAGE }),
+    starts: starts.length,
+  };
+
+  // A full restart: T3 still holds S in order, and the next owner's same claim still waits.
+  const owner1 = ownerProof(world);
+  const idleBefore = await idleOf(session, "factory-a");
+  catalog.close();
+  await session.close();
+  await world.adopt(2);
+  ({ session } = await world.openSession());
+  const recovered = await session.recoverInterrupted();
+  catalog = world.catalog(session);
+  session.seedFromSurvey(await session.survey({ storageId: STORAGE }));
+  session.resume();
+  const reopened = { heads: await headOf(world, s), claim: await claimS() };
+
+  // At the reset with fresh quota, the same claim claims once and S runs once.
+  world.tick(5_000);
+  world.accounts.quota.delete("factory-a");
+  const claimed = await claimS();
+  const ran = await handOver(world, catalog, s, claimed);
+  await session.waitForIdle();
+  // The retired owner's claim, on its idle reading from before the takeover, is stale.
+  const retired = await gatedClaim(
+    world,
+    s,
+    world.claimGate({ conversationIdle: idleBefore }),
+    owner1,
+  );
+
+  // An active Stop holds a waiting receipt even once Accounts finds it eligible again.
+  const w = await saveReceipt(world, "W", "factory-a");
+  const claimW = async () =>
+    gatedClaim(world, w, world.claimGate({ conversationIdle: await idleOf(session, "factory-a") }));
+  world.accounts.quota.set("factory-a", {
+    status: "exhausted",
+    resetAt: 9_000,
+    validUntil: 100_000,
+  });
+  const waitingW = await claimW();
+  const stopped = (await t3(world.intake, "stop", "stop-1", instanceId)).stop?.generation;
+  world.accounts.quota.delete("factory-a");
+  const heldW = await claimW();
+
+  const head = (receipt: FactorySavedInput) => ({
+    receiptId: receipt.receiptId,
+    sequence: receipt.sequence,
+    state: "candidate",
+    refusal: null,
+  });
+  expect({
+    waits,
+    others,
+    unclaimed,
+    recovered: [recovered.interrupted, recovered.parked],
+    reopened,
+    claimed: claimed.outcome,
+    ran,
+    retired,
+    waitingW,
+    stopped,
+    heldW,
+    deliveries: deliveryRows(world),
+    starts,
+    attempts: world.attempts.map(({ label, reserved }) => [label, reserved]),
+    unexpected: world.unexpected,
+    rejections,
+  }).toEqual({
+    waits: [
+      waiting("sign-in", "sign-in-required"),
+      waiting("sign-in", "account-changed"),
+      waiting("grant", "grant-revoked"),
+      waiting("quota", "quota-exhausted", 5_000),
+    ],
+    others: Array.from({ length: 4 }, () => ({ outcome: "refused", reason: "wrong-payer" })),
+    unclaimed: {
+      deliveries: 0,
+      heads: head(s),
+      // No native binding, input, wait or resume entry exists for a receipt T3 never claimed.
+      survey: expect.objectContaining({ bindings: [], admissions: [] }),
+      starts: 0,
+    },
+    recovered: [[], []],
+    reopened: {
+      heads: head(s),
+      claim: waiting("quota", "quota-exhausted", 5_000),
+    },
+    claimed: "claimed",
+    ran: ["accepted", "settled"],
+    retired: { outcome: "stale", reason: "owner" },
+    waitingW: waiting("quota", "quota-exhausted", 9_000),
+    stopped: 1,
+    heldW: { outcome: "held", holdGeneration: 1 },
+    deliveries: 1,
+    starts: ["S"],
+    attempts: [["S", "reserved"]],
+    unexpected: [],
+    rejections: [],
+  });
+});
+
+it("hands a conversation its next receipt only once nothing of it runs, while other conversations continue", async () => {
+  const rejections: unknown[] = [];
+  const rejected = (reason: unknown) => rejections.push(reason);
+  process.on("unhandledRejection", rejected);
+  using _rejections = { [Symbol.dispose]: () => process.off("unhandledRejection", rejected) };
+  const cut = Promise.withResolvers<void>();
+  const entered = Promise.withResolvers<void>();
+  const starts: string[] = [];
+  const step: Step = async (transcript) => {
+    const last = sentUsers(transcript).at(-1)!;
+    starts.push(last);
+    if (last === "A1") {
+      entered.resolve();
+      await cut.promise;
+    }
+    return `answer ${last}`;
+  };
+  await using world = await makeWorld(Array.from({ length: 4 }, () => step));
+  const { session } = await world.openSession();
+  const catalog = world.catalog(session);
+  define(catalog, "factory-a");
+  define(catalog, "factory-b");
+  const a1 = await saveReceipt(world, "A1", "factory-a");
+  const a2 = await saveReceipt(world, "A2", "factory-a");
+  const admitted = async (receipt: FactorySavedInput) =>
+    (await session.survey({ storageId: STORAGE })).admissions.filter(
+      (admission) => admission.claim.receiptId === receipt.receiptId,
+    ).length;
+  const beforeBinding = await idleOf(session, "factory-a");
+
+  // Two claims of the same head, the second cut inside the first's check, claim it once; two deliveries of that
+  // claim place one native input.
+  const racing: Outcome[] = [];
+  const first = await inProcess(world, (store) =>
+    Effect.gen(function* () {
+      const rival = yield* openIntake(world.intake);
+      // oxlint-disable-next-line t3code/no-manual-effect-runtime-in-tests -- The rival claim must commit inside this claim's synchronous check.
+      const run = Effect.runSyncWith(yield* Effect.context<never>());
+      const eligibility = (receipt: FactorySavedInput, at: number) => {
+        racing.push(run(rival.claim(a1, ownerProof(world), LIMITS, world.claimGate())));
+        return world.preclaim(receipt, at);
+      };
+      return yield* store.claim(a1, ownerProof(world), LIMITS, world.claimGate({ eligibility }));
+    }).pipe(Effect.scoped),
+  );
+  world.expected.push({ receipt: a1, label: "A1" });
+  const claim = racing[0] as unknown as FactoryReceiptClaim;
+  const twice = await Promise.all([
+    catalog.deliver(a1, deliveryGate("factory-a", claim)),
+    catalog.deliver(a1, deliveryGate("factory-a", claim)),
+  ]);
+  await entered.promise;
+  const placed = await admitted(a1);
+
+  // A1 runs unsettled: a stale idle reading cannot pass T3's order, so A2 stays behind it.
+  const blocked = await gatedClaim(world, a2, world.claimGate({ conversationIdle: true }));
+  const reply = { operation: "deliver", receiptId: a1.receiptId, result: twice[0] };
+  const a1Settled = (await t3Call(world, "settle", a1, ownerProof(world), reply)).outcome;
+  // Acknowledged but still running: T3's order lets A2 pass, the native conversation does not.
+  const running = await idleOf(session, "factory-a");
+  const busy = await gatedClaim(world, a2, world.claimGate({ conversationIdle: running }));
+  const a2WhileRunning = [await admitted(a2), deliveryRows(world)];
+
+  // The account runs out while A1 runs; once A1 ends, A2 waits for the reset without entering Pi Durable.
+  world.accounts.quota.set("factory-a", {
+    status: "exhausted",
+    resetAt: 7_000,
+    validUntil: 100_000,
+  });
+  cut.resolve();
+  await session.waitForIdle();
+  const ended = await idleOf(session, "factory-a");
+  const a2Waits = await gatedClaim(world, a2, world.claimGate({ conversationIdle: ended }));
+
+  // Another conversation with an eligible account claims, runs and completes while A2 waits unclaimed.
+  const b1 = await saveReceipt(world, "B1", "factory-b");
+  const idleB = await idleOf(session, "factory-b");
+  const b1Ran = await handOver(
+    world,
+    catalog,
+    b1,
+    await gatedClaim(world, b1, world.claimGate({ conversationIdle: idleB })),
+  );
+  await session.waitForIdle();
+  const a2Unclaimed = [await admitted(a2), await headOf(world, a2)];
+
+  // At the reset A2 claims and runs once.
+  world.tick(7_000);
+  world.accounts.quota.delete("factory-a");
+  const idleA = await idleOf(session, "factory-a");
+  const a2Ran = await handOver(
+    world,
+    catalog,
+    a2,
+    await gatedClaim(world, a2, world.claimGate({ conversationIdle: idleA })),
+  );
+  await session.waitForIdle();
+
+  expect({
+    beforeBinding,
+    race: [racing.map(({ outcome }) => outcome), first.outcome],
+    twice: twice.map(({ outcome }) => outcome),
+    placed,
+    blocked,
+    a1Settled,
+    running,
+    busy,
+    a2WhileRunning,
+    ended,
+    a2Waits,
+    idleB,
+    b1Ran,
+    a2Unclaimed,
+    a2Ran,
+    admitted: [await admitted(a1), await admitted(a2), await admitted(b1)],
+    starts,
+    attempts: world.attempts.map(({ label, reserved }) => [label, reserved]),
+    unexpected: world.unexpected,
+    rejections,
+  }).toEqual({
+    beforeBinding: true,
+    race: [["claimed"], "replayed"],
+    twice: ["accepted", "replayed"],
+    placed: 1,
+    blocked: { outcome: "blocked" },
+    a1Settled: "settled",
+    running: false,
+    busy: { outcome: "busy" },
+    a2WhileRunning: [0, 1],
+    ended: true,
+    a2Waits: waiting("quota", "quota-exhausted", 7_000),
+    idleB: true,
+    b1Ran: ["accepted", "settled"],
+    a2Unclaimed: [
+      0,
+      { receiptId: a2.receiptId, sequence: a2.sequence, state: "candidate", refusal: null },
+    ],
+    a2Ran: ["accepted", "settled"],
+    admitted: [1, 1, 1],
+    starts: ["A1", "B1", "A2"],
+    attempts: [
+      ["A1", "reserved"],
+      ["B1", "reserved"],
+      ["A2", "reserved"],
+    ],
+    unexpected: [],
+    rejections: [],
+  });
+});
+
+it("holds every conversation of a store while an interrupted run there is unrecorded, and its own while it keeps a queue", async () => {
+  const cut = Promise.withResolvers<void>();
+  const entered = Promise.withResolvers<void>();
+  const step: Step = async (transcript) => {
+    const last = sentUsers(transcript).at(-1)!;
+    if (last === "A1") {
+      entered.resolve();
+      await cut.promise;
+    }
+    return `answer ${last}`;
+  };
+  await using world = await makeWorld(Array.from({ length: 2 }, () => step));
+  let { session } = await world.openSession();
+  const first = world.catalog(session);
+  define(first, "factory-a");
+  define(first, "factory-b");
+  const pendingA1 = admit(world, first, "A1", "factory-a", { runs: true });
+  await entered.promise;
+  await pendingA1;
+  await admit(world, first, "A2", "factory-a", { acknowledge: false });
+  await t3(world.intake, "stop", "stop-1", instanceId);
+  cut.resolve();
+  await attempt(() => session.waitForIdle());
+  first.close();
+  await session.close();
+  await world.adopt(2, { ready: false, generation: 1 });
+  ({ session } = await world.openSession());
+  await session.settleHeld();
+  await session.close();
+  ({ session } = await world.openSession());
+  const [runA] = (await session.recoverInterrupted()).interrupted;
+  // Scheduling again, with A2 kept behind A1's interrupted run that T3 has not recorded yet.
+  session.resume();
+  const unrecorded = [await idleOf(session, "factory-a"), await idleOf(session, "factory-b")];
+  const second = world.catalog(session, 2);
+  const compared = await second.compareForCustody({ limit: LIMITS.maxReceipts });
+  if (compared.outcome !== "compared") throw new Error(`Uncompared fixture: ${compared.outcome}`);
+  const custody = {
+    instanceId,
+    storageId: STORAGE,
+    owner: ownerProof(world),
+    limits: LIMITS,
+    facts: compared.facts,
+  };
+  await t3Call(world, "recordDeliveryReadiness", custody);
+  const report = JSON.parse(
+    JSON.stringify(await session.attributeRun({ storageId: STORAGE, run: runA! })),
+  );
+  const evidence = { kind: "absent", owner: ownerProof(world), stopId: "stop-1", generation: 1 };
+  const resolved = await t3Call(world, "resolveStop", instanceId, evidence, [
+    { storageId: STORAGE, coverage: "complete", runs: [report] },
+  ]);
+  const recorded = [await idleOf(session, "factory-a"), await idleOf(session, "factory-b")];
+  expect({
+    queued: runA?.queued.length,
+    scheduling: (await session.inspect()).scheduling,
+    unrecorded,
+    resolved: resolved.outcome,
+    recorded,
+    unexpected: world.unexpected,
+  }).toEqual({
+    queued: 1,
+    scheduling: "running",
+    // M-3: an interrupted run T3 has not recorded holds every conversation of its store.
+    unrecorded: [false, false],
+    resolved: "resolved",
+    // Recorded, it holds only its own conversation, whose native queue still keeps A2.
+    recorded: [false, true],
+    unexpected: [],
+  });
+});
+
+it("keeps a refusal at dispatch after hand-over cautious and waiting for a person, with or without a tool call", async () => {
+  const rejections: unknown[] = [];
+  const rejected = (reason: unknown) => rejections.push(reason);
+  process.on("unhandledRejection", rejected);
+  using _rejections = { [Symbol.dispose]: () => process.off("unhandledRejection", rejected) };
+  const starts: string[] = [];
+  const step: Step = async (transcript, helpers) => {
+    const last = sentUsers(transcript).at(-1)!;
+    starts.push(last);
+    // U calls the tool; the model call after its result is the one Accounts refuses.
+    return last === "U" ? helpers.reply(helpers.call("probe", {})) : `answer ${last}`;
+  };
+  await using world = await makeWorld(
+    Array.from({ length: 6 }, () => step),
+    { tool: async () => {} },
+  );
+  let { session } = await world.openSession();
+  let catalog = world.catalog(session);
+  for (const factoryId of ["factory-a", "factory-b", "factory-c"]) define(catalog, factoryId);
+  const handOverRefused = async (receipt: FactorySavedInput, afterTool: boolean) => {
+    const claim = await gatedClaim(world, receipt, world.claimGate());
+    const gate = deliveryGate(receipt.factoryId, claim as unknown as FactoryReceiptClaim);
+    if (afterTool) world.expected.push({ receipt, label: receipt.requestId });
+    world.expected.push({
+      receipt,
+      label: afterTool ? `${receipt.requestId}+tool` : receipt.requestId,
+      beforeDispatch: () => world.revoke(),
+    });
+    const result = await catalog.deliver(receipt, gate);
+    const reply = { operation: "deliver", receiptId: receipt.receiptId, result };
+    await t3Call(world, "settle", receipt, ownerProof(world), reply);
+    const idle = await attempt(() => session.waitForIdle());
+    world.revoke(false);
+    return [claim.outcome, result.outcome, idle];
+  };
+
+  // Accounts refuses the first model call of T after T3 reserved it: a short race, tool-free.
+  const t = await saveReceipt(world, "T", "factory-a");
+  const tHanded = await handOverRefused(t, false);
+  // Its sibling continues at once, with no release.
+  const z = await saveReceipt(world, "Z", "factory-b");
+  const zIdle = await idleOf(session, "factory-b");
+  const zRan = await handOver(
+    world,
+    catalog,
+    z,
+    await gatedClaim(world, z, world.claimGate({ conversationIdle: zIdle })),
+  );
+  await session.waitForIdle();
+  // Accounts refuses U later in its run, after a tool call.
+  const u = await saveReceipt(world, "U", "factory-c");
+  const uHanded = await handOverRefused(u, true);
+  const z2 = await saveReceipt(world, "Z2", "factory-b");
+  const z2Idle = await idleOf(session, "factory-b");
+  const z2Claim = await gatedClaim(world, z2, world.claimGate({ conversationIdle: z2Idle }));
+  const z2Ran = await handOver(world, catalog, z2, z2Claim);
+  await session.waitForIdle();
+
+  // Reopened, each refused attempt stays `uncertain`: the native slot was reached.
+  catalog.close();
+  await session.close();
+  const reopened = await world.openSession();
+  session = reopened.session;
+  const refusedAttempts = world.attempts.filter(({ label }) => label === "T" || label === "U+tool");
+  const classified = refusedAttempts.map(({ attemptId }) => reopened.gate.outcome(attemptId));
+  const recovered = await session.recoverInterrupted();
+  const parked = recovered.parked.map(({ reason, run, ...rest }) => ({
+    reason,
+    run: [run?.reason, run?.toolCalls.length],
+    keys: Object.keys(rest).toSorted(),
+  }));
+  const reports = [];
+  for (const { run } of recovered.parked)
+    reports.push(
+      JSON.parse(JSON.stringify(await session.attributeRun({ storageId: STORAGE, run: run! }))),
+    );
+  catalog = world.catalog(session);
+  session.seedFromSurvey(await session.survey({ storageId: STORAGE }));
+  session.resume();
+
+  // 4a: a person's Repeat or Leave of each receipt comes first; releasing runs nothing by itself.
+  const recorded = await t3Call(
+    world,
+    "recordInterrupted",
+    instanceId,
+    ownerProof(world),
+    "boot-1",
+    [{ storageId: STORAGE, coverage: "complete", runs: reports }],
+  );
+  const release = async (run: (typeof recovered.parked)[number]["run"]) => {
+    const result = await session.releaseQueued({
+      storageId: STORAGE,
+      permissionId: `permission-${run!.conversationId}`,
+      actor: { kind: "person", id: "person-1" },
+      instanceId,
+      epoch: "epoch-1",
+      authority: { kind: "open", generation: 0 },
+      interrupted: run!,
+    });
+    return result.outcome === "refused" ? result.reason : result.outcome;
+  };
+  const runs = recovered.parked.map(({ run }) => run);
+  const pending = [await release(runs[0]), await release(runs[1])];
+  const decide = (receipt: FactorySavedInput, choice: "repeat" | "leave") =>
+    t3Call(world, "decideInterrupted", {
+      instanceId,
+      decisionId: `${choice}-${receipt.requestId}`,
+      receiptId: receipt.receiptId,
+      choice,
+      authority: { kind: "person", actorId: "person-1", sessionId: "session-1" },
+    });
+  const decided = [(await decide(t, "leave")).outcome, (await decide(u, "repeat")).outcome];
+  const released = [await release(runs[0]), await release(runs[1])];
+  await session.waitForIdle();
+
+  expect({
+    tHanded,
+    zIdle,
+    zRan,
+    uHanded,
+    z2Ran: [z2Idle, ...z2Ran],
+    classified,
+    parked,
+    effects: reports.map((report: { effects: string }) => report.effects),
+    recorded: recorded.outcome,
+    pending,
+    decided,
+    released,
+    starts,
+    unexpected: world.unexpected,
+    rejections,
+  }).toEqual({
+    tHanded: ["claimed", "accepted", "ok"],
+    zIdle: true,
+    zRan: ["accepted", "settled"],
+    uHanded: ["claimed", "accepted", "ok"],
+    z2Ran: [true, "accepted", "settled"],
+    classified: ["uncertain", "uncertain"],
+    parked: [
+      { reason: "ineligible-failure", run: ["faulted", 0], keys: ["conversationId", "queued"] },
+      { reason: "ineligible-failure", run: ["faulted", 1], keys: ["conversationId", "queued"] },
+    ],
+    effects: ["none-recorded", "possible"],
+    recorded: "recorded",
+    pending: ["decision-pending", "decision-pending"],
+    decided: ["decided", "decided"],
+    released: ["released", "released"],
+    // Neither refused call started; after the person's decisions nothing ran again by itself.
+    starts: ["Z", "U", "Z2"],
+    unexpected: [],
+    rejections: [],
+  });
+});

@@ -63,6 +63,7 @@ const SESSION_KEYS = [
   "attribute",
   "attributeRun",
   "close",
+  "conversationIdle",
   "deliver",
   "getTask",
   "inspect",

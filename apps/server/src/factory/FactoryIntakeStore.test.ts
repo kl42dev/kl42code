@@ -5832,3 +5832,198 @@ it.effect("upgrades an authentic v1 copy into a new v2 file and refuses anything
     }
   }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
 );
+
+it.effect("checks the account before a claim and writes nothing unless it claims", () =>
+  Effect.gen(function* () {
+    const { dbPath } = yield* fixture;
+    const i = "instance-1";
+    // oxlint-disable-next-line t3code/no-manual-effect-runtime-in-tests -- A Stop must commit inside the gate's synchronous eligibility read.
+    const run = Effect.runSyncWith(yield* Effect.context<never>());
+    const store = yield* FactoryIntakeStore.open(dbPath);
+    const other = yield* FactoryIntakeStore.open(dbPath);
+    const first = yield* save(store, "first");
+    const apart = yield* save(store, "apart", { factoryId: "factory-2" });
+    const e1 = yield* store.adoptOwner(i, { epoch: "epoch-1", expectedOrdinal: 0 });
+    if (e1.outcome !== "adopted") return assert.fail(`unexpected ${e1.outcome}`);
+    const owner = e1.owner;
+    yield* ready(store, owner);
+
+    const payer = { kind: "directApi", ref: "payer-1" } as const;
+    const expected = { payer, routeId: "route-1", providerInstanceId: "provider-1" };
+    let generation = 0;
+    const eligible = (change: Record<string, unknown> = {}) => ({
+      kind: "eligible" as const,
+      providerInstanceId: "provider-1",
+      routeId: "route-1",
+      payer,
+      grant: { ref: "grant-1", expiresAt: 100_000 },
+      generation,
+      epoch: "epoch-1",
+      ...change,
+    });
+    const wait = (reason: unknown, recheckAt?: unknown) => ({ kind: "wait", reason, recheckAt });
+    const gateOf = (
+      verdict: unknown,
+      change: Record<string, unknown> = {},
+    ): FactoryIntakeStore.FactoryClaimGate =>
+      ({
+        conversationIdle: true,
+        now: () => 1_000,
+        eligibility: () => (typeof verdict === "function" ? verdict() : verdict),
+        expected,
+        ...change,
+      }) as never;
+    const refused = (detail: string) =>
+      ({ outcome: "refused", reason: "ineligible", detail }) as const;
+    const waiting = (reason: string, detail: string, recheckAt: number | null = null) => ({
+      outcome: "waiting",
+      reason,
+      detail,
+      recheckAt,
+    });
+    const throwing = () => {
+      throw new Error("synthetic reader failure");
+    };
+
+    // Each row: the gate and the answer; none writes a row anywhere, and the receipt stays the head.
+    const rows: ReadonlyArray<readonly [FactoryIntakeStore.FactoryClaimGate, unknown]> = [
+      [gateOf(eligible(), { conversationIdle: false }), { outcome: "busy" }],
+      [gateOf(eligible(), { conversationIdle: () => false }), { outcome: "busy" }],
+      [gateOf(eligible(), { conversationIdle: throwing }), refused("gate-error")],
+      [gateOf(wait("sign-in-required")), waiting("sign-in", "sign-in-required")],
+      [gateOf(wait("account-changed", 5_000)), waiting("sign-in", "account-changed", 5_000)],
+      [gateOf(wait("grant-revoked")), waiting("grant", "grant-revoked")],
+      [gateOf(wait("grant-expired", null)), waiting("grant", "grant-expired")],
+      [gateOf(wait("no-grant")), waiting("grant", "no-grant")],
+      [gateOf(wait("quota-exhausted", 5_000)), waiting("quota", "quota-exhausted", 5_000)],
+      // A recheck time that is not ahead of the check is no recheck time.
+      [gateOf(wait("quota-exhausted", 1_000)), waiting("quota", "quota-exhausted")],
+      [gateOf(wait("quota-unknown", 999)), waiting("quota", "quota-unknown")],
+      [gateOf(wait("quota-exhausted", 5_000.5)), waiting("quota", "quota-exhausted")],
+      [gateOf(wait("toString")), refused("toString")],
+      [gateOf(wait("__proto__")), refused("__proto__")],
+      [gateOf(wait("binding-missing")), refused("binding-missing")],
+      [gateOf(wait(42)), refused("unknown")],
+      [
+        gateOf(eligible({ payer: { kind: "account", ref: "payer-1" } })),
+        { outcome: "refused", reason: "wrong-payer" },
+      ],
+      [
+        gateOf(eligible({ payer: { kind: "directApi", ref: "payer-2" } })),
+        { outcome: "refused", reason: "wrong-payer" },
+      ],
+      [gateOf(eligible({ routeId: "route-2" })), { outcome: "refused", reason: "wrong-payer" }],
+      [
+        gateOf(eligible({ providerInstanceId: "provider-2" })),
+        { outcome: "refused", reason: "wrong-payer" },
+      ],
+      [gateOf(eligible({ generation: 1 })), refused("stale-eligibility")],
+      [gateOf(eligible({ epoch: "epoch-2" })), refused("stale-eligibility")],
+      [
+        gateOf(eligible({ grant: { ref: "grant-1", expiresAt: 1_000 } })),
+        refused("stale-eligibility"),
+      ],
+      [gateOf(eligible({ grant: undefined })), refused("stale-eligibility")],
+      [gateOf(throwing), refused("gate-error")],
+    ];
+    const head = (receipt: Receipt) =>
+      ({
+        receiptId: receipt.receiptId,
+        sequence: receipt.sequence,
+        state: "candidate",
+        refusal: null,
+      }) as const;
+    const candidate = { outcome: "observed", heads: [head(first), head(apart)] } as const;
+    for (const [index, [gate, answer]] of rows.entries()) {
+      const before = everything(dbPath);
+      assert.deepStrictEqual(
+        yield* store.claim(first, owner, everyReceipt, gate),
+        answer,
+        `${index}`,
+      );
+      assert.deepStrictEqual(everything(dbPath), before, `${index}`);
+    }
+    assert.deepStrictEqual(yield* store.deliveryHeads(i, owner, everyReceipt), candidate);
+    assert.deepStrictEqual(
+      [
+        "sign-in-required",
+        "grant-mismatch",
+        "quota-unknown",
+        "toString",
+        "__proto__",
+        "hasOwnProperty",
+        "constructor",
+        "grant",
+        undefined,
+        7,
+      ].map(FactoryControl.waitCategoryOf),
+      [
+        "sign-in",
+        "grant",
+        "quota",
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+      ],
+    );
+
+    // A Stop committed while the gate reads eligibility wins over the eligible answer.
+    const stopInside = gateOf(() => {
+      assert.strictEqual(run(other.stop(i, "stop-1", person)).outcome, "recorded");
+      return eligible();
+    });
+    assert.deepStrictEqual(yield* store.claim(first, owner, everyReceipt, stopInside), {
+      outcome: "held",
+      holdGeneration: 1,
+    });
+    assert.deepStrictEqual(readRows(dbPath, "SELECT * FROM factory_intake_delivery"), []);
+    // An active Stop holds the waiting receipt even once eligibility returns.
+    assert.deepStrictEqual(yield* store.claim(first, owner, everyReceipt, gateOf(eligible())), {
+      outcome: "held",
+      holdGeneration: 1,
+    });
+    assert.deepStrictEqual(readRows(dbPath, "SELECT * FROM factory_intake_delivery"), []);
+
+    // A Stop and its Resume between the check and the insert change the generation it proved.
+    yield* store.resolveStop(i, absent(owner, "stop-1", 1), []);
+    const resumeOf = (stopId: string, at: number) => ({
+      instanceId: i,
+      stopId,
+      generation: at,
+      releaseId: `release-${at}`,
+      authority: human,
+    });
+    yield* store.resume(resumeOf("stop-1", 1));
+    generation = 1;
+    const stopAndResume = gateOf(() => {
+      run(other.stop(i, "stop-2", person));
+      run(other.resolveStop(i, absent(owner, "stop-2", 2), []));
+      run(other.resume(resumeOf("stop-2", 2)));
+      return eligible();
+    });
+    assert.deepStrictEqual(
+      yield* store.claim(first, owner, everyReceipt, stopAndResume),
+      refused("generation-changed"),
+    );
+    assert.deepStrictEqual(readRows(dbPath, "SELECT * FROM factory_intake_delivery"), []);
+
+    // Eligible for the current owner and generation: the same claim claims once, then replays.
+    generation = 2;
+    const claimed = yield* store.claim(first, owner, everyReceipt, gateOf(eligible()));
+    assert.strictEqual(claimed.outcome, "claimed");
+    assert.deepStrictEqual(
+      yield* store.claim(first, owner, everyReceipt, gateOf(wait("quota-exhausted"))),
+      {
+        ...claimed,
+        outcome: "replayed",
+      },
+    );
+    // Without a gate, a claim is exactly as before.
+    assert.strictEqual((yield* store.claim(apart, owner, everyReceipt)).outcome, "claimed");
+    assert.strictEqual(readRows(dbPath, "SELECT * FROM factory_intake_delivery").length, 2);
+  }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+);

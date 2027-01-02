@@ -45,6 +45,8 @@ import {
   type Row,
   StopEvidence,
   Text,
+  type DispatchWaitCategory,
+  waitCategoryOf,
 } from "@t3tools/provider-pi-durable/factory-control";
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
@@ -285,7 +287,88 @@ export type FactoryClaimResult =
     }
   | { readonly outcome: "held"; readonly holdGeneration: number }
   | { readonly outcome: "stale"; readonly reason: "owner" }
-  | { readonly outcome: "blocked" | "exhausted" | "unready" };
+  | { readonly outcome: "blocked" | "exhausted" | "unready" }
+  | { readonly outcome: "busy" }
+  | {
+      readonly outcome: "waiting";
+      readonly reason: DispatchWaitCategory;
+      readonly detail: string;
+      readonly recheckAt: number | null;
+    }
+  | {
+      readonly outcome: "refused";
+      readonly reason: "wrong-payer" | "ineligible";
+      readonly detail?: string;
+    };
+
+/** Structurally Accounts' `FixedInstanceDecision`. */
+export type FactoryClaimEligibilityVerdict =
+  | {
+      readonly kind: "eligible";
+      readonly providerInstanceId: string;
+      readonly routeId: string;
+      readonly payer: { readonly kind: string; readonly ref: string };
+      readonly grant: { readonly ref: string; readonly expiresAt: number };
+      readonly generation: number;
+      readonly epoch: string;
+    }
+  | { readonly kind: "wait"; readonly reason: string; readonly recheckAt?: number | null };
+
+/** Checked before a claim writes; anything but an idle conversation and the expected payer leaves it unclaimed. */
+export interface FactoryClaimGate {
+  readonly conversationIdle: boolean | (() => boolean);
+  readonly now: () => number;
+  readonly eligibility: (
+    receipt: FactoryIntakeReceipt,
+    at: number,
+  ) => FactoryClaimEligibilityVerdict;
+  readonly expected: {
+    readonly payer: { readonly kind: string; readonly ref: string };
+    readonly routeId: string;
+    readonly providerInstanceId: string;
+  };
+}
+
+const ineligible = (detail: string) =>
+  ({ outcome: "refused", reason: "ineligible", detail }) as const;
+
+// Outside any transaction, so a Stop or Resume committed meanwhile is caught by the insert's recheck.
+function evaluateClaimGate(
+  gate: FactoryClaimGate,
+  receipt: FactoryIntakeReceipt,
+  generation: number,
+  epoch: string,
+): FactoryClaimResult | null {
+  try {
+    const { conversationIdle, eligibility, expected } = gate;
+    const { payer, routeId, providerInstanceId } = expected;
+    if (!(typeof conversationIdle === "function" ? conversationIdle() : conversationIdle))
+      return { outcome: "busy" };
+    const at = gate.now();
+    const verdict = eligibility(receipt, at);
+    if (verdict.kind === "wait") {
+      const { reason, recheckAt } = verdict;
+      const category = waitCategoryOf(reason);
+      if (category === undefined) return ineligible(isText(reason) ? reason : "unknown");
+      const next = isCount(recheckAt) && recheckAt > at ? recheckAt : null;
+      return { outcome: "waiting", reason: category, detail: reason, recheckAt: next };
+    }
+    const { payer: got, grant } = verdict;
+    if (
+      got?.kind !== payer.kind ||
+      got?.ref !== payer.ref ||
+      verdict.routeId !== routeId ||
+      verdict.providerInstanceId !== providerInstanceId
+    )
+      return { outcome: "refused", reason: "wrong-payer" };
+    const fresh = verdict.generation === generation && verdict.epoch === epoch;
+    if (!fresh || !isText(grant?.ref) || !isCount(grant?.expiresAt) || !(at < grant.expiresAt))
+      return ineligible("stale-eligibility");
+    return null;
+  } catch {
+    return ineligible("gate-error");
+  }
+}
 
 /** `waiting` and `conflict` wrote nothing; `disposition` is the receipt's unchanged state. */
 export type FactorySettleResult =
@@ -1313,6 +1396,7 @@ export const open = Effect.fn("FactoryIntakeStore.open")(function* (dbPath: stri
     input: FactoryIntakeReceipt,
     proof: FactoryOwnerProof,
     bounds: FactoryReceiptLimits,
+    gate?: FactoryClaimGate,
   ) =>
     Effect.try({
       try: (): FactoryClaimResult => {
@@ -1338,9 +1422,16 @@ export const open = Effect.fn("FactoryIntakeStore.open")(function* (dbPath: stri
               : ({ outcome: "blocked" } as const);
           if (state !== "candidate" && state !== "unsupported")
             return { outcome: "blocked" } as const;
-          return { outcome: "fresh", receipt, owner, storageId } as const;
+          const { generation } = control;
+          return { outcome: "fresh", receipt, owner, storageId, generation, state } as const;
         }, "BEGIN");
         if (proven.outcome !== "fresh") return proven;
+        const { generation, owner } = proven;
+        const gated =
+          gate && proven.state === "candidate"
+            ? evaluateClaimGate(gate, proven.receipt, generation, owner.epoch)
+            : null;
+        if (gated !== null) return gated;
         // Receipts only append and settlements are final, so the snapshot's head stays the head
         // while it has no row; only its owner, hold and row can have changed.
         return guarded(() => {
@@ -1351,6 +1442,8 @@ export const open = Effect.fn("FactoryIntakeStore.open")(function* (dbPath: stri
           if (row !== undefined) return claimed("replayed", receipt, control, row);
           const hold = holdOf(control);
           if (hold !== null) return { outcome: "held", holdGeneration: hold };
+          if (gate !== undefined && control.generation !== proven.generation)
+            return ineligible("generation-changed");
           const inserted = db
             .prepare(
               "INSERT INTO factory_intake_delivery VALUES (?, 'claimed', ?, NULL, NULL) RETURNING *",

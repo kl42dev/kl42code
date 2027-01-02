@@ -20,7 +20,7 @@ import {
   type FactoryNativeTarget,
   type FactoryNativeWriter,
 } from "./FactoryCatalog.ts";
-import { bodyDigestOf } from "./FactoryControlProof.ts";
+import { bodyDigestOf, parseTarget } from "./FactoryControlProof.ts";
 import {
   BindingEntry,
   bindingKey,
@@ -34,8 +34,9 @@ import {
   type FactoryNativeSurvey,
 } from "./FactoryNativeReader.ts";
 import { BINDING_PREFIX as BINDING, PROOF_PREFIX as PROOF } from "./FactoryPlacedInputs.ts";
+import { readRun, storageHold, storageReader } from "./FactoryStorageHold.ts";
 import { admitsFreshInput, recoverInterrupted, type InterruptedRun } from "./NativeRelease.ts";
-import { pairedStorage, scopeOf, surveyWindow } from "./PlacementFence.ts";
+import { fenceOf, pairedStorage, scopeOf, surveyWindow } from "./PlacementFence.ts";
 
 export type { FactoryInputAttribution, FactoryNativeSurvey } from "./FactoryNativeReader.ts";
 
@@ -73,6 +74,12 @@ export interface FactoryRunAttribution {
   readonly unsafeContext?: true;
 }
 
+export interface FactoryIdleQuery {
+  readonly storageId: string;
+  readonly factoryId: string;
+  readonly targetReservation: string;
+}
+
 /**
  * Private Factory writer over one Pi Durable 1.6 Harness (`afterFailedRun: "keep"`) whose root holds only bindings, each
  * with a ledger for its proofs. Only the `openFencedHarness` pair opened fenced for the expected T3 file, instance and
@@ -97,6 +104,7 @@ export function createFactoryPiWriter(options: {
     readonly run: InterruptedRun;
   }): Promise<FactoryRunAttribution>;
   survey(query: { readonly storageId: string }): Promise<FactoryNativeSurvey>;
+  conversationIdle(query: FactoryIdleQuery): Promise<boolean>;
 } {
   // One view of the caller's options: what is checked here is what every later call uses.
   const {
@@ -439,6 +447,42 @@ export function createFactoryPiWriter(options: {
     };
   }
 
+  /** Read-only and never waking a paused store: nothing of the target runs, waits or is held natively. */
+  async function idle(
+    query: FactoryIdleQuery,
+    { role, reservationId }: { role: string; reservationId: string },
+  ) {
+    const live = await harness.inspect(context);
+    if (live.scheduling === "paused" && live.tasks.length + live.submissions.length > 0)
+      return false;
+    const reader = storageReader(storage, context);
+    const hold = await storageHold(native, reader, scope!, context);
+    const unrecorded = hold.interruptedKeys.some(
+      (key) => fenceOf(storage)?.recordedTarget(key).outcome !== "found",
+    );
+    if (hold.blocked || unrecorded) return false;
+    const bound = new Map<number, EntryId>();
+    await unique(ROOT_CONVERSATION_ID, new Map(), BINDING, bound);
+    for (const entry of new Set(bound.values())) {
+      const { binding, target } = await boundIds(entry);
+      if (target === undefined) return refuse("ambiguous");
+      if (foreign(target)) return refuse("wrong-target");
+      const same =
+        target.factoryId === query.factoryId &&
+        target.role === role &&
+        target.reservationId === reservationId;
+      if (!same) continue;
+      const id = binding.nativeConversationId as ConversationId;
+      const busy =
+        live.tasks.some((task) => task.record.conversationId === id) ||
+        live.submissions.some((row) => row.conversationId === id);
+      if (busy || hold.conversations.has(id)) return false;
+      const read = await readRun(reader, id, scope!);
+      if (read.running || read.queued.length > 0 || read.unsafe) return false;
+    }
+    return true;
+  }
+
   /** One turn at a time, reads included, so a read never interleaves with an admission. */
   const serial = <T>(step: () => Promise<T>) => {
     const run = queue.then(step);
@@ -459,5 +503,12 @@ export function createFactoryPiWriter(options: {
     recoverInterrupted: () => serial(observe),
     attributeRun: (query) => serial(() => attributeRun(query)),
     survey: (query) => serial(() => survey(query, surveyWindow(storage))),
+    async conversationIdle(query) {
+      const parsed = parseTarget(query?.targetReservation);
+      if (!isText(query?.factoryId) || parsed === null)
+        throw new Error("Invalid Factory idle query");
+      if (query.storageId !== storageId) refuse("wrong-target");
+      return serial(() => idle(query, parsed));
+    },
   };
 }
