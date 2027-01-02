@@ -49,7 +49,8 @@ function RetainedWorkspaceTab(props: {
   readonly prewarm: boolean;
   readonly setMountedSlots: Dispatch<SetStateAction<ReadonlySet<string>>>;
   readonly setPrewarmRequests: Dispatch<SetStateAction<ReadonlyMap<string, number>>>;
-  readonly children: (workspace: SlotWorkspace, headerOnly: boolean) => ReactNode;
+  readonly children: RenderTab;
+  readonly waitForDetail: boolean;
 }) {
   const workspace = useWorkspaceTabs()!;
   // Whether this slot is the visible one, read by cleanups after the switch has committed.
@@ -91,12 +92,17 @@ function RetainedWorkspaceTab(props: {
       new Map(current).set(routeKey, { ...current.get(routeKey), ...options }),
     );
   const slotOptions = { byRoute: optionsByRoute, set: setRouteOptions };
-  const mounted = content !== null && !content.headerOnly;
+  const [detailAppeared, setDetailAppeared] = useState(false);
+  const ready =
+    props.active &&
+    content !== null &&
+    !content.headerOnly &&
+    (!props.waitForDetail || detailAppeared);
   const headerOnly = content?.headerOnly === true;
   const { slot, setMountedSlots, setPrewarmRequests } = props;
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- reports the slot's mount to the host, which uncovers the tab then
   useEffect(() => {
-    if (!mounted) return;
+    if (!ready) return;
     // Each header write commits in the render after it; the slot is ready once a frame passes
     // without one, which is when its native header and content are in place.
     const frame = requestAnimationFrame(() =>
@@ -104,7 +110,7 @@ function RetainedWorkspaceTab(props: {
     );
     return () => cancelAnimationFrame(frame);
     // oxlint-disable-next-line react/exhaustive-effect-dependencies -- each header write re-arms the frame
-  }, [mounted, optionsByRoute, slot, setMountedSlots]);
+  }, [ready, optionsByRoute, slot, setMountedSlots]);
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- a replacement slot (e.g. a re-enabled fourth tab) must report its own mount
   useEffect(
     () => () =>
@@ -128,7 +134,7 @@ function RetainedWorkspaceTab(props: {
     <NativeWorkspaceTabActivityContext value={activity}>
       <WorkspaceSlotOptionsContext value={slotOptions}>
         <WorkspaceTabsContext value={content.workspace}>
-          {content.children(content.workspace, content.headerOnly)}
+          {content.children(content.workspace, content.headerOnly, () => setDetailAppeared(true))}
         </WorkspaceTabsContext>
       </WorkspaceSlotOptionsContext>
     </NativeWorkspaceTabActivityContext>
@@ -136,10 +142,16 @@ function RetainedWorkspaceTab(props: {
 }
 
 type SlotWorkspace = NonNullable<ReturnType<typeof useWorkspaceTabs>>;
+type RenderTab = (
+  workspace: SlotWorkspace,
+  headerOnly: boolean,
+  onDetailAppear: () => void,
+) => ReactNode;
 
 export function WorkspaceNativeTabs(props: {
   /** Renders a slot's tree for its own tab, which can lay out differently from the shown one. */
-  readonly children: (workspace: SlotWorkspace, headerOnly: boolean) => ReactNode;
+  readonly children: RenderTab;
+  readonly waitForDetail: boolean;
   readonly hidden: boolean;
   /** The sidebar column draws the tabs itself, so they leave with it. */
   readonly tabsInSidebarColumn?: boolean;
@@ -255,6 +267,7 @@ export function WorkspaceNativeTabs(props: {
                   slot={slot}
                   tab={tab}
                   prewarm={prewarm}
+                  waitForDetail={props.waitForDetail}
                   setMountedSlots={setMountedSlots}
                   setPrewarmRequests={setPrewarmRequests}
                   active={settings ? selectedSlot === -1 : selectedSlot === index}
