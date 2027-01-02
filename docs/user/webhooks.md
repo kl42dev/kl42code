@@ -1,0 +1,91 @@
+# Webhooks
+
+A webhook sends an HTTP request to a URL you choose when something happens in a
+thread. Use one to post to a chat, start an automation, or wake a bot without
+having it poll T3 Code.
+
+## Add a webhook
+
+Open **Settings → Webhooks** and choose **Add webhook**. To hear about one thread
+only, use **Webhooks** in that thread's details panel.
+
+Every webhook that matches an event gets it, so a thread can report to its own
+webhook and to one for the whole environment. Threads started by subagents are
+left out unless you include them.
+
+After you create a webhook, T3 Code shows its signing secret once. Copy it to
+your receiver. If you lose it, choose **New secret** in the webhook's menu; the
+old one stops working at once.
+
+Only someone who can manage access to the environment can see or change webhooks.
+T3 Code treats the URL as a password and shows only its host and last characters.
+
+## Choose events
+
+| Event                   | Sent when                                                                |
+| ----------------------- | ------------------------------------------------------------------------ |
+| `thread.idle`           | The thread is done: nothing is queued, delegated or about to continue it |
+| `thread.needs_input`    | The agent asks a question, needs an approval, or has a plan to review    |
+| `thread.input_resolved` | That question or approval was settled                                    |
+| `run.completed`         | One turn finished. The thread may still have more to do                  |
+| `run.failed`            | One turn failed                                                          |
+| `run.stopped`           | One turn was stopped                                                     |
+
+To learn when work is finished, use `thread.idle`. It waits for queued messages and
+delegated work, which the `run.*` events do not.
+
+## Receive a request
+
+The body is JSON:
+
+```json
+{
+  "eventId": "evt_Yb3kq0u1n8r5s7w2x4z6Ac",
+  "event": "thread.idle",
+  "occurredAt": "2027-01-02T09:30:00.000Z",
+  "sequence": 48213,
+  "environmentId": "…",
+  "projectId": "…",
+  "threadId": "…",
+  "parentThreadId": null,
+  "runId": "…",
+  "title": "Fix the login redirect",
+  "trigger": "user",
+  "outcome": "completed"
+}
+```
+
+It carries no conversation text unless you turn that on for the webhook. Then
+`snippet` has up to 500 characters from the start of the agent's last reply.
+Credentials T3 Code knows are removed, but other private text or code can remain.
+
+Requests follow [Standard Webhooks](https://www.standardwebhooks.com), so any of its
+libraries can check them with your secret. Without a library, compute the
+HMAC-SHA256 of `{webhook-id}.{webhook-timestamp}.{body}` with the base64-decoded part
+of the secret after `whsec_`, and compare it with the value after `v1,` in
+`webhook-signature`. Reject requests with an old timestamp.
+
+Answer with any 2xx status within a few seconds. The same event can arrive more
+than once, so ignore an `eventId` you have already handled.
+
+## When a request is not accepted
+
+T3 Code retries with growing pauses for up to an hour after the event, and keeps
+later events for that webhook in order behind it. Events that are already more than
+an hour old, for example because the computer was off, are not sent. Redirects are not
+followed: use the final URL.
+
+Choose **Deliveries** in the webhook's menu to see what was sent, and **Send test**
+to try it now. A webhook turns itself off when the receiver answers 410 or when 10
+events in a row are not accepted. Turn it back on with its switch.
+
+Archiving a thread turns off its webhooks. Deleting a thread or project deletes them.
+When you restore a backup as a new environment, its webhooks start turned off so that
+the two do not both report. Turn on the ones you want there.
+
+## Send to your own network
+
+An address on the internet must use `https`. T3 Code asks before a webhook may reach the
+environment's own machine or a private network, because such a request can reach
+services that trust that network. What you allow applies to every webhook in the
+environment and is listed in **Settings → Webhooks**, where you can take it back.
