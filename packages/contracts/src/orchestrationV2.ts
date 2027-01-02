@@ -3737,12 +3737,16 @@ export const OrchestrationV2Command = Schema.Union([
     expectedLatestRunId: Schema.optional(RunId),
     settledAt: Schema.optional(Schema.DateTimeUtc),
   }),
-  /** Rejects changes since snapshotAt or any explicit settled override to preserve user actions. */
+  /**
+   * Rejects changes since snapshotAt or any explicit settled override to preserve user actions, and
+   * a project that is snoozed or has woken since projectWakeAt.
+   */
   Schema.Struct({
     type: Schema.Literal("thread.auto-settle"),
     commandId: CommandId,
     threadId: ThreadId,
     snapshotAt: Schema.DateTimeUtc,
+    projectWakeAt: Schema.optional(Schema.NullOr(IsoDateTime)),
     settledAt: Schema.optional(Schema.DateTimeUtc),
   }),
   Schema.Struct({

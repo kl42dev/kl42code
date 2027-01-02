@@ -1,3 +1,4 @@
+import { useProjectOrganization } from "./useProjectOrganization";
 import { errorDisplayMessage } from "@t3tools/client-runtime/errors";
 import { T, useGT } from "gt-react-native";
 import { ScreenScrollView as ScrollView } from "../../components/ui/ScreenScrollView";
@@ -6,6 +7,7 @@ import { Button } from "../../components/ui/Button";
 import { ProjectFavicon } from "../../components/ProjectFavicon";
 import * as Dialog from "../../components/ui/Dialog";
 import { EnvironmentId } from "@t3tools/contracts";
+import { DEFAULT_SNOOZE_PRESETS } from "@t3tools/contracts/settings";
 import { planProjectRemoval } from "@t3tools/client-runtime/state/projects";
 import { resolveSidebarProjectGroupId } from "@t3tools/client-runtime/state/sidebar-groups";
 import {
@@ -43,6 +45,7 @@ import { SettingsScreen } from "./components/SettingsScreen";
 import { SettingsSection } from "./components/SettingsSection";
 import { ListActionRow as SettingsActionRow } from "../../components/ui/ListActionRow";
 import { SettingsSwitchRow } from "./components/SettingsSwitchRow";
+import { ProjectSnoozeRow, useProjectGroupSnooze } from "./ProjectSnoozeRow";
 import { ProjectRepositoriesSection } from "./ProjectRepositoriesSection";
 import { useSettingsEnvironmentMenu } from "./components/SettingsEnvironmentFilterHeader";
 import { useSettingsEnvironmentFilter, type SettingsTarget } from "./settings-environment-filter";
@@ -244,7 +247,7 @@ function ProjectSidebarGroupRow(props: { readonly project: EnvironmentProject })
 
 function ProjectOverviewContent(props: {
   readonly members: readonly EnvironmentProject[];
-  /** Pin and archive belong to the whole project, even when the filter picks one machine. */
+  /** Pin, archive and snooze belong to the whole project, even when the filter picks one machine. */
   readonly group: ProjectGroup;
   readonly connectedTargets: readonly SettingsTarget[];
   readonly environments: readonly SettingsTarget[];
@@ -279,11 +282,9 @@ function ProjectOverviewContent(props: {
     label: "project name update",
     reportFailure: true,
   });
-  const organizeProject = useAtomCommand(projectEnvironment.update, {
-    label: "project update",
-    reportFailure: true,
-  });
-  const [isOrganizing, setIsOrganizing] = useState(false);
+  const { organize, isOrganizing } = useProjectOrganization(allMembers, (member) =>
+    readEnvironmentScope(member.environmentId, HostOperateScope),
+  );
   const memberTargets = allMembers.map((member) =>
     props.connectedTargets.find((entry) => entry.environmentId === member.environmentId),
   );
@@ -300,36 +301,13 @@ function ProjectOverviewContent(props: {
         target === undefined ||
         target.serverConfig.environment.capabilities.projectOrganization === true,
     );
-  // One machine at a time, stopping at the first failure, as web does.
-  const organize = async (input: { readonly pinned?: boolean; readonly archived?: boolean }) => {
-    setIsOrganizing(true);
-    for (const member of allMembers) {
-      if (!readEnvironmentScope(member.environmentId, HostOperateScope)) {
-        Dialog.alert(
-          gt("Failed to update project"),
-          gt("This connection can no longer change it."),
-        );
-        break;
-      }
-      const result = await organizeProject({
-        environmentId: member.environmentId,
-        input: { projectId: member.id, ...input },
-      });
-      if (result._tag === "Failure") {
-        if (!isAtomCommandInterrupted(result)) {
-          const error = squashAtomCommandFailure(result);
-          Dialog.alert(
-            gt('Failed to update "{project}"', { project: member.title }),
-            error instanceof Error
-              ? (errorDisplayMessage(error, m) ?? error.message)
-              : gt("An error occurred."),
-          );
-        }
-        break;
-      }
-    }
-    setIsOrganizing(false);
-  };
+  const snooze = useProjectGroupSnooze(
+    allMembers.filter((_, index) => memberTargets[index] !== undefined),
+  );
+  const snoozePresets = (
+    memberTargets.find((target) => target?.environmentId === representative.environmentId) ??
+    memberTargets.find((target) => target !== undefined)
+  )?.serverConfig.settings.snoozePresets;
   const nextName = (draftName ?? displayName).trim();
   const canSave = !isSaving && nextName.length > 0 && nextName !== displayName;
 
@@ -503,31 +481,43 @@ function ProjectOverviewContent(props: {
         </View>
       </SettingsSection>
 
-      {canOrganize ? (
+      {canOrganize || snooze ? (
         <SettingsSection title={gt("Organize")}>
-          <SettingsSwitchRow
-            icon="pin"
-            label={gt("Pin", { $context: "verb, keep the project at the top" })}
-            subtitle={
-              offline
-                ? gt("Connect every machine with this project to change this.")
-                : gt("Pinned projects come first in project pickers.")
-            }
-            value={props.group.pinned}
-            disabled={isOrganizing || offline}
-            onValueChange={(pinned) => void organize({ pinned })}
-          />
-          <SettingsActionRow
-            icon="archivebox"
-            label={props.group.archived ? gt("Unarchive project") : gt("Archive project")}
-            description={
-              props.group.archived
-                ? gt("Hidden from project pickers. Threads and files are kept.")
-                : gt("Hides the project from project pickers. Threads and files are kept.")
-            }
-            disabled={isOrganizing || offline}
-            onPress={() => void organize({ archived: !props.group.archived })}
-          />
+          {canOrganize ? (
+            <>
+              <SettingsSwitchRow
+                icon="pin"
+                label={gt("Pin", { $context: "verb, keep the project at the top" })}
+                subtitle={
+                  offline
+                    ? gt("Connect every machine with this project to change this.")
+                    : gt("Pinned projects come first in project pickers.")
+                }
+                value={props.group.pinned}
+                disabled={isOrganizing || offline}
+                onValueChange={(pinned) => void organize({ pinned })}
+              />
+              <SettingsActionRow
+                icon="archivebox"
+                label={props.group.archived ? gt("Unarchive project") : gt("Archive project")}
+                description={
+                  props.group.archived
+                    ? gt("Hidden from project pickers. Threads and files are kept.")
+                    : gt("Hides the project from project pickers. Threads and files are kept.")
+                }
+                disabled={isOrganizing || offline}
+                onPress={() => void organize({ archived: !props.group.archived })}
+              />
+            </>
+          ) : null}
+          {snooze ? (
+            <ProjectSnoozeRow
+              snooze={snooze}
+              presets={snoozePresets ?? DEFAULT_SNOOZE_PRESETS}
+              disabled={isOrganizing}
+              onChange={(members, snoozedUntil) => void organize({ snoozedUntil }, members)}
+            />
+          ) : null}
         </SettingsSection>
       ) : null}
 

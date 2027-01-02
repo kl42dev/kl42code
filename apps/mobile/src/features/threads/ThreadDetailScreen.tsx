@@ -17,12 +17,19 @@ import { useAtomMount, useAtomValue } from "@effect/atom-react";
 import { mobilePreferencesAtom } from "../../state/preferences";
 import { parseThreadKey, threadKey } from "@t3tools/client-runtime/state/entities";
 import { createThreadVisitTracker } from "@t3tools/client-runtime/state/thread-visits";
-import { useChildThreadInputs, useThreadReportedModelSelection } from "../../state/entities";
+import {
+  useChildThreadInputs,
+  useProject,
+  useThreadReportedModelSelection,
+} from "../../state/entities";
+import { useWakeProject } from "../../state/use-wake-project";
+import { effectiveProjectSnoozed } from "@t3tools/client-runtime/state/project-grouping";
 import { UsageLimitRecoveryCard } from "./UsageLimitRecoveryCard";
 import { useFocusEffect, useIsFocused, useNavigation } from "@react-navigation/native";
 import { useAppActive } from "../../lib/appState";
 import {
   effectiveSnoozed,
+  isIndefiniteSnooze,
   threadWokeAt,
   isThreadWokeUnseen,
   snoozeWakeLabel,
@@ -67,7 +74,7 @@ import {
   type ApprovalResponder,
   type ThreadUserInputQuestion,
 } from "@t3tools/client-runtime/state/thread-requests";
-import { useDeadlinePassed } from "../../lib/clock";
+import { useDeadlinePassed, useNowAfter } from "../../lib/clock";
 import {
   BACKGROUND_WORK_STOP_RETRY_AFTER_MS,
   type BackgroundWorkStopRequest,
@@ -820,6 +827,30 @@ function ThreadDetailBody(
       snoozedUntil,
     });
   const settled = configLoaded && props.selectedThread.settledOverride === "settled";
+  const project = useProject({
+    environmentId: props.environmentId,
+    projectId: props.selectedThread.projectId,
+  });
+  const projectNow = new Date(useNowAfter(Date.parse(project?.snoozedUntil ?? "") || null));
+  const snoozedProject =
+    project !== null && effectiveProjectSnoozed(project, { now: projectNow.toISOString() })
+      ? project
+      : null;
+  const wakeProject = useWakeProject(snoozedProject);
+  const [wakingProjectKey, setWakingProjectKey] = useState<string | null>(null);
+  const wakingProject = wakingProjectKey === selectedThreadKey;
+  const wakeSnoozedProject = async (wake: NonNullable<typeof wakeProject>) => {
+    const threadKey = selectedThreadKey;
+    setWakingProjectKey(threadKey);
+    const result = await wake();
+    setWakingProjectKey((current) => (current === threadKey ? null : current));
+    if (result._tag === "Failure" && !isAtomCommandInterrupted(result)) {
+      Dialog.alert(
+        gt("Failed to wake project"),
+        errorDisplayMessage(squashAtomCommandFailure(result), m) ?? gt("Try again."),
+      );
+    }
+  };
   const wokeAt = configLoaded ? threadWokeAt(props.selectedThread, { now: lifecycleNow }) : null;
   const woke = isThreadWokeUnseen({
     wokeAt,
@@ -986,7 +1017,21 @@ function ThreadDetailBody(
     };
   })();
   const lifecycleLine = ((): ThreadStatusLineModel | null => {
-    if (contentPresentationKind !== "ready" || !(lifecycleSnoozed || settled || woke)) return null;
+    if (contentPresentationKind !== "ready") return null;
+    if (snoozedProject !== null && !lifecycleSnoozed && !settled) {
+      return {
+        key: "lifecycle",
+        icon: "alarm",
+        label: gt("Project snoozed"),
+        action: wakeProject && {
+          label: wakingProject ? gt("Waking...") : gt("Wake project"),
+          accessibilityLabel: gt("Wake project"),
+          disabled: wakingProject,
+          onPress: () => void wakeSnoozedProject(wakeProject),
+        },
+      };
+    }
+    if (!(lifecycleSnoozed || settled || woke)) return null;
     const actionLabel = lifecycleSnoozed
       ? gt("Wake now")
       : settled
@@ -995,6 +1040,7 @@ function ThreadDetailBody(
     const wake =
       lifecycleSnoozed &&
       snoozedUntil !== null &&
+      !isIndefiniteSnooze(snoozedUntil) &&
       Date.parse(snoozedUntil) > Date.parse(lifecycleNow)
         ? snoozeWakeLabel(snoozedUntil, { now: lifecycleNow }, messages)
         : null;

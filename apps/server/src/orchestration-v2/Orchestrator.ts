@@ -182,6 +182,7 @@ import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 
 import * as ProjectStore from "./ProjectStore.ts";
+import { invalidSnoozeUntil, parseSnoozeUntil } from "./snoozeUntil.ts";
 import * as TaskFolderStore from "../workspace/TaskFolderStore.ts";
 import {
   isCheckpointRestoreIsolated,
@@ -1347,6 +1348,27 @@ function isClientUserMessage(
     (command.creationSource === "web" || command.creationSource === "mobile") &&
     command.scheduledTaskId === undefined
   );
+}
+
+/** A thread or message the user starts themselves ends its project's snooze; server and agent work never does. */
+function wakesSnoozedProject(command: OrchestrationV2ServerCommand): boolean {
+  switch (command.type) {
+    case "thread.create":
+      // Scheduled tasks act as the user who created them.
+      return command.createdBy === "user" && command.initialMessage?.scheduledTaskId === undefined;
+    case "thread.fork":
+      return command.createdBy === "user" && command.sideChat !== true;
+    case "message.dispatch":
+      return (
+        command.createdBy === "user" &&
+        command.scheduledTaskId === undefined &&
+        command.steerFollowUpOfRunId === undefined &&
+        command.notification === undefined &&
+        command.delegatedCompletion === undefined
+      );
+    default:
+      return false;
+  }
 }
 
 // Provider wakes can start follow-up work; monitor updates only report progress.
@@ -6685,15 +6707,12 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       const projection = yield* loadProjectionForCommand(command, ["runs", "runtimeRequests"], {
         turnItemTypes: [],
       });
-      const parsedSnoozedUntil = DateTime.make(command.snoozedUntil);
-      if (
-        Option.isNone(parsedSnoozedUntil) ||
-        DateTime.toEpochMillis(parsedSnoozedUntil.value) <= DateTime.toEpochMillis(now)
-      ) {
+      const parsedSnoozedUntil = parseSnoozeUntil(command.snoozedUntil, now);
+      if (parsedSnoozedUntil === undefined) {
         return yield* new OrchestratorDispatchError({
           commandId: command.commandId,
           commandType: command.type,
-          cause: `Thread ${command.threadId} snooze wake time ${command.snoozedUntil} is not in the future.`,
+          cause: `Thread ${command.threadId} ${invalidSnoozeUntil(command.snoozedUntil)}`,
         });
       }
       if (
@@ -6744,7 +6763,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           cause: `Thread ${command.threadId} has a queued run and cannot be snoozed.`,
         });
       }
-      snoozedUntil = parsedSnoozedUntil.value;
+      snoozedUntil = parsedSnoozedUntil;
     }
     let markUnreadVisitedAt: DateTime.Utc | null = null;
     if (command.type === "thread.mark-unread") {
@@ -9475,6 +9494,13 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       const failure = latestRootProviderFailure(run, projection.turnItems);
       const recovery = projection.thread.limitRecovery;
       const now = yield* DateTime.now;
+      const project = yield* projects
+        .get(projection.thread.projectId)
+        .pipe(mapDispatchError(command));
+      const snoozed =
+        (projection.thread.snoozedUntil != null &&
+          DateTime.toEpochMillis(projection.thread.snoozedUntil) > DateTime.toEpochMillis(now)) ||
+        ProjectStore.isProjectSnoozed(Option.getOrUndefined(project), DateTime.toEpochMillis(now));
       if (
         run?.id !== command.usageLimitContinuationOfRunId ||
         isModelGatewayInstanceId(run.providerInstanceId) ||
@@ -9490,8 +9516,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         projection.thread.settledOverride === "settled" ||
         projection.thread.providerInstanceId !== run.providerInstanceId ||
         projection.runtimeRequests.some((request) => request.status === "pending") ||
-        (projection.thread.snoozedUntil != null &&
-          DateTime.toEpochMillis(projection.thread.snoozedUntil) > DateTime.toEpochMillis(now))
+        snoozed
       ) {
         yield* emit(
           events,
@@ -9505,8 +9530,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             ...(recovery?.autoResume &&
             recovery.requestId === command.usageLimitRecoveryRequestId &&
             recovery.runId === command.usageLimitContinuationOfRunId &&
-            projection.thread.snoozedUntil != null &&
-            DateTime.toEpochMillis(projection.thread.snoozedUntil) > DateTime.toEpochMillis(now)
+            snoozed
               ? { limitRecovery: { ...recovery, requestId: command.commandId } }
               : {}),
           },
@@ -19955,6 +19979,21 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           ? { resetPiDurableAllowance: true as const }
           : {}),
         ...(command.type === "queued-run.start" ? { selectedPiDurableRunId: command.runId } : {}),
+        ...(command.type === "thread.auto-settle"
+          ? { expectedProjectWakeAt: command.projectWakeAt ?? null }
+          : {}),
+        ...(command.type === "message.dispatch" &&
+        command.usageLimitContinuationOfRunId !== undefined &&
+        plan.events.some((event) => event.type === "run.created")
+          ? { requireProjectAwake: true as const }
+          : {}),
+        ...(wakesSnoozedProject(command)
+          ? {
+              wakeProjectEventId: yield* idAllocator.allocate
+                .event({ commandId: command.commandId })
+                .pipe(mapDispatchError(command)),
+            }
+          : {}),
       })
       .pipe(
         Effect.mapError(

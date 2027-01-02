@@ -1,3 +1,4 @@
+import { SidebarProjectSnooze } from "../threads/SidebarProjectSnooze";
 import { useGT, useMessages } from "gt-react-native";
 import { shouldHideScratchProjectInCodeView } from "@t3tools/client-runtime/state/chat-mode";
 import { useActiveNewTask } from "../../state/active-new-task";
@@ -267,7 +268,7 @@ function ThreadNavigationSidebarPane(props: ThreadNavigationSidebarProps) {
     toggleSnoozedShelf,
     toggleWorkingShelf,
   } = useThreadListV2ShelfPreferences();
-  const now = useThreadListNow(threads);
+  const now = useThreadListNow([...threads, ...projects]);
   const listEnvironments = useAtomValue(threadListEnvironmentsAtom);
   const {
     providersByEnvironmentId,
@@ -295,6 +296,7 @@ function ThreadNavigationSidebarPane(props: ThreadNavigationSidebarProps) {
     searchMatches: threadSearchMatchByKey,
     environmentLabelFor,
   } = useMobileModeThreadList({
+    projectScopes,
     teamScope,
     sidebarMode,
     savedConnections: savedConnectionsById,
@@ -567,6 +569,8 @@ function ThreadNavigationSidebarPane(props: ThreadNavigationSidebarProps) {
             pane="sidebar"
           />
         );
+      case "v2-project":
+        return <SidebarProjectSnooze scope={item.scope} shelf />;
       case "v2-snoozed-shelf":
         return (
           <ThreadListV2SnoozedShelfHeader
@@ -600,16 +604,19 @@ function ThreadNavigationSidebarPane(props: ThreadNavigationSidebarProps) {
     }
   };
   const chatHeader = (
-    <HomeChatHeader
-      mode={sidebarMode}
-      onModeChange={setSidebarMode}
-      primaryChatEnvironmentId={chatEnvironments.primaryChatEnvironmentId}
-      selectableEnvironments={chatEnvironments.selectable}
-      resolution={chatEnvironments.resolution}
-      onSelectPrimaryEnvironment={chatEnvironments.setPrimaryChatEnvironmentId}
-      onOpenChatSettings={props.onOpenChatSettings}
-      onStartNewChat={props.onStartNewChat}
-    />
+    <>
+      {!isChatMode && selectedProjectScope && <SidebarProjectSnooze scope={selectedProjectScope} />}
+      <HomeChatHeader
+        mode={sidebarMode}
+        onModeChange={setSidebarMode}
+        primaryChatEnvironmentId={chatEnvironments.primaryChatEnvironmentId}
+        selectableEnvironments={chatEnvironments.selectable}
+        resolution={chatEnvironments.resolution}
+        onSelectPrimaryEnvironment={chatEnvironments.setPrimaryChatEnvironmentId}
+        onOpenChatSettings={props.onOpenChatSettings}
+        onStartNewChat={props.onStartNewChat}
+      />
+    </>
   );
   const header = (
     <WorkspaceListHeader

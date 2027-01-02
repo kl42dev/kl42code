@@ -22,6 +22,7 @@ import { outputRequestProblem } from "../../../orchestration-v2/runOutput.ts";
 import * as ThreadLaunch from "../../../orchestration-v2/ThreadLaunchService.ts";
 import * as ThreadMessageIntake from "../../../orchestration-v2/ThreadMessageIntake.ts";
 import * as Claims from "../../../orchestration-v2/AttachmentClaims.ts";
+import { isProjectSnoozed } from "../../../orchestration-v2/ProjectStore.ts";
 import * as Project from "../../../project/ProjectService.ts";
 import * as ProjectCloneTracker from "../../../project/ProjectCloneTracker.ts";
 import { mutateProjectWithClone } from "../../../project/ProjectMutation.ts";
@@ -197,11 +198,15 @@ const withSavedProjectSettings = Effect.fn("mcp.withSavedProjectSettings")(funct
     Effect.flatMap((service) => service.getSettings),
     Effect.mapError(unavailable),
   );
+  const nowMs = DateTime.toEpochMillis(yield* DateTime.now);
   return (project: ProjectRecord) => {
+    const snoozed = isProjectSnoozed(project, nowMs);
     const resolved = resolveProjectSettings(settings, project.id, project);
     const overrides = settings.projectSettingsOverrides[project.id];
     return {
       ...project,
+      snoozed,
+      snoozedUntil: snoozed ? project.snoozedUntil : null,
       defaultModelSelection:
         resolved.sources.defaultModelSelection === "project"
           ? resolved.settings.defaultModelSelection

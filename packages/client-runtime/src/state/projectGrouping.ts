@@ -294,6 +294,65 @@ export interface ProjectGroup<TProject extends EnvironmentProject = EnvironmentP
   /** Clients write every member together. When members still disagree, the project stays visible. */
   readonly pinned: boolean;
   readonly archived: boolean;
+  /** See `projectsSnoozedUntil`; it may have passed, so check it with `effectiveProjectSnoozed`. */
+  readonly snoozedUntil: string | null;
+}
+
+export type ProjectSnooze = Pick<EnvironmentProject, "snoozedUntil" | "snoozedAt">;
+
+/** Works on a project or a whole group. */
+export function effectiveProjectSnoozed(
+  project: Pick<ProjectSnooze, "snoozedUntil">,
+  options: { readonly now: string },
+): boolean {
+  return project.snoozedUntil != null && Date.parse(project.snoozedUntil) > Date.parse(options.now);
+}
+
+/** The earliest wake once every pickable checkout has a snooze, else null. */
+export function projectsSnoozedUntil(
+  projects: ReadonlyArray<Pick<EnvironmentProject, "archivedAt" | "snoozedUntil">>,
+): string | null {
+  let earliest: string | null = null;
+  for (const project of projects) {
+    if (!isPickableProjectMember(project)) continue;
+    if (project.snoozedUntil == null) return null;
+    if (earliest === null || Date.parse(project.snoozedUntil) < Date.parse(earliest)) {
+      earliest = project.snoozedUntil;
+    }
+  }
+  return earliest;
+}
+
+/** What a client shows and writes when it snoozes or wakes a whole project. */
+export interface ProjectGroupSnooze<TProject> {
+  /** Checkouts a snooze covers. An archived one is hidden already. */
+  readonly snoozable: ReadonlyArray<TProject>;
+  /** Checkouts a wake clears, archived ones included, or unarchiving would bring the snooze back. */
+  readonly snoozed: ReadonlyArray<TProject>;
+  /** How many checkouts `snoozed` is out of, or null when none that could be is awake. */
+  readonly partialTotal: number | null;
+  /** The earliest wake among `snoozed`. */
+  readonly snoozedUntil: string | null;
+}
+
+/** Unlike `projectsSnoozedUntil`, this sees a project only some checkouts of which are snoozed. */
+export function projectGroupSnooze<
+  TProject extends Pick<EnvironmentProject, "archivedAt" | "snoozedUntil">,
+>(
+  projects: ReadonlyArray<TProject>,
+  options: { readonly now: string },
+): ProjectGroupSnooze<TProject> {
+  const snoozed = projects.filter((project) => effectiveProjectSnoozed(project, options));
+  const snoozable = projects.filter(isPickableProjectMember);
+  const awake = snoozable.filter((project) => !snoozed.includes(project));
+  return {
+    snoozable,
+    snoozed,
+    partialTotal: awake.length === 0 ? null : snoozed.length + awake.length,
+    snoozedUntil: projectsSnoozedUntil(
+      snoozed.map(({ snoozedUntil }) => ({ archivedAt: null, snoozedUntil })),
+    ),
+  };
 }
 
 /** The groups a project picker offers: archived groups left out, pinned ones first. */
@@ -436,6 +495,7 @@ export function buildProjectGroups<TProject extends EnvironmentProject>(
       memberProjectRefs: projectRefsByLogicalKey.get(key) ?? [],
       pinned: members.some((member) => member.project.pinnedAt != null),
       archived: !members.some(({ project }) => isPickableProjectMember(project)),
+      snoozedUntil: projectsSnoozedUntil(projects),
     };
   });
 }

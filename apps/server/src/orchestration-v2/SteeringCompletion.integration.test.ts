@@ -60,6 +60,7 @@ import * as EventSink from "./EventSink.ts";
 import * as ThreadCommandExecutor from "./ThreadCommandExecutor.ts";
 import * as Orchestrator from "./Orchestrator.ts";
 import * as ProviderAdapterRegistry from "./ProviderAdapterRegistry.ts";
+import * as ProjectStore from "./ProjectStore.ts";
 import * as ProviderRuntimeRecovery from "./ProviderRuntimeRecoveryService.ts";
 import * as ProviderSessionManager from "./ProviderSessionManager.ts";
 import * as ProviderReplayHarness from "./testkit/ProviderReplayHarness.ts";
@@ -2256,7 +2257,9 @@ it.effect("R-Q-E: startup re-offers a delegated result whose first steer missed"
       const worker = yield* EffectWorker.OrchestrationEffectWorkerV2;
       yield* ProviderRuntimeRecovery.make.pipe(
         Effect.flatMap((recovery) => recovery.recover),
-        Effect.provide(Layer.mergeAll(ServerSettings.layerTest({}), IdAllocator.layer)),
+        Effect.provide(
+          Layer.mergeAll(ServerSettings.layerTest({}), IdAllocator.layer, ProjectStore.layer),
+        ),
       );
       yield* orchestrator.recoverDelegatedTasks;
       yield* orchestrator.resumeQueuedRuns;

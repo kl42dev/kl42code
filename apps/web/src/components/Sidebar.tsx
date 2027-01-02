@@ -65,6 +65,7 @@ import { restrictToFirstScrollableAncestor, restrictToVerticalAxis } from "@dnd-
 import {
   canSnooze,
   effectiveSnoozed,
+  hiddenByProjectSnooze,
   threadWokeAt,
 } from "@t3tools/client-runtime/state/thread-settled";
 import {
@@ -84,6 +85,7 @@ import { findForMessageMatch, openThreadFindOnQuery } from "./chat/threadFindSto
 import {
   threadRuntimeCanArchive,
   type EnvironmentThreadShell,
+  type EnvironmentProject,
 } from "@t3tools/client-runtime/state/models";
 import {
   parseScopedThreadKey,
@@ -100,6 +102,7 @@ import {
 } from "@t3tools/contracts";
 import {
   focusedSettledShelf,
+  awakeOlderSettledScopes,
   resolveListedAncestorThreadRef,
   type OlderSettledScope,
 } from "@t3tools/client-runtime/state/threads";
@@ -146,6 +149,8 @@ import { configuredHostedAppUrl } from "../hostedPairing";
 import { useSidebarPendingFileDropStore } from "../sidebarPendingFileDropStore";
 import { SidebarFolderDrop } from "./sidebar/SidebarFolderDrop";
 import {
+  type ProjectSnooze,
+  effectiveProjectSnoozed,
   pickableProjectGroups,
   selectProjectGroupingSettings,
 } from "@t3tools/client-runtime/state/project-grouping";
@@ -168,7 +173,7 @@ import {
 } from "../hooks/useThreadActions";
 import { useHandleNewThread, useStartThread } from "../hooks/useHandleNewThread";
 import { useOrderWhileOpen } from "../hooks/useOrderWhileOpen";
-import { useProjectPin } from "../hooks/useProjectGroupUpdate";
+import { useProjectPin, useProjectSnooze } from "../hooks/useProjectGroupUpdate";
 import { useSidebarProjectGroups } from "../hooks/useSidebarProjectGroups";
 import { isCommandPaletteOpen, openCommandPalette } from "../commandPaletteBus";
 import { registerSettleAndAdvance } from "../settleAndAdvance";
@@ -283,6 +288,7 @@ import {
 } from "./sidebar/routeReveal";
 import {
   codeProjectGroups,
+  snoozedSidebarProjects,
   projectGroupsOnEnvironment,
   resolveSidebarNewThreadProjectRef,
   showsSidebarEnvironmentFilter,
@@ -456,6 +462,7 @@ interface SidebarGroupSection {
 }
 
 interface SidebarThreadPartitionInput {
+  readonly projectByKey: ReadonlyMap<string, ProjectSnooze>;
   readonly threads: readonly EnvironmentThreadShell[];
   readonly environmentId: EnvironmentId | null;
   readonly scopedProjectKeys: ReadonlySet<string> | null;
@@ -534,12 +541,14 @@ const EMPTY_SIDEBAR_THREAD_PARTITION = {
   snoozedThreads: EMPTY_THREADS,
   settledThreads: EMPTY_THREADS,
   visibleThreads: EMPTY_THREADS,
+  projectHidden: EMPTY_THREADS,
   snoozeNow: "",
 };
 const subscribeWhileHidden = () => () => {};
 
 // Separate hooks cache maps independently of later Sidebar hooks and preserve dnd-kit inputs.
 function useSidebarThreads(input: {
+  readonly projectByKey: ReadonlyMap<string, EnvironmentProject>;
   readonly enabled: boolean;
   /** Identifies the active filters; null while nothing is filtered. */
   readonly filterKey: string | null;
@@ -588,7 +597,7 @@ function useSidebarThreads(input: {
   );
   const nowMinute = useNowMinute();
   // Minute-quantized clocks would delay second-precise snooze wakes by up to a minute.
-  const snoozeWakeClock = useSnoozeWakeClock(threads);
+  const snoozeWakeClock = useSnoozeWakeClock([...threads, ...input.projectByKey.values()]);
   const [settledShelfExpanded, setSettledShelfExpanded] = useLocalStorage(
     SETTLED_SHELF_EXPANDED_KEY,
     false,
@@ -619,6 +628,7 @@ function useSidebarThreads(input: {
 
   const partition = enabled
     ? partitionSidebarThreads({
+        projectByKey: input.projectByKey,
         threads,
         environmentId,
         scopedProjectKeys,
@@ -668,7 +678,13 @@ function useSidebarThreads(input: {
     : (grouping?.working.ungrouped ?? partition.workingThreads);
   // Older settled threads load in pages; the shelf lists them only as far as they are loaded.
   const olderSettledShelf = useOlderSettledShelf({
-    scopes: enabled ? codeOlderSettledScopes : EMPTY_OLDER_SETTLED_SCOPES,
+    scopes: enabled
+      ? awakeOlderSettledScopes(
+          codeOlderSettledScopes,
+          input.projectByKey.values(),
+          partition.snoozeNow,
+        )
+      : EMPTY_OLDER_SETTLED_SCOPES,
     expanded: enabled && settledShelfExpanded,
     visibleCount: settledVisibleCount,
   });
@@ -714,10 +730,19 @@ function useSidebarThreads(input: {
   const visibleWorkingThreads = workingShelfExpanded
     ? workingThreads
     : routeThreadOnly(workingThreads, routeRowThreadKey);
+  const showEmptyFolder = (group: SidebarProjectSnapshot) =>
+    scopedProjectKeys !== null ||
+    !effectiveProjectSnoozed(sidebarProjectOnEnvironment(group, environmentId), {
+      now: partition.snoozeNow,
+    });
   const projectFolders =
     !enabled || folderGroups === null || focusOnGroup
       ? null
-      : groupSidebarThreadsByProject(folderGroups, activeThreads, keepEmpty).map((folder) => {
+      : groupSidebarThreadsByProject(
+          folderGroups,
+          activeThreads,
+          (group) => keepEmpty(group) && showEmptyFolder(group),
+        ).map((folder) => {
           const collapsed = !resolveProjectExpanded(
             projectExpandedById,
             sidebarFolderExpansionKeys(folder.group),
@@ -781,24 +806,26 @@ function useSidebarThreads(input: {
             ];
           }
           // Direct thread assignments do not give the group a folder for an unassigned project.
-          const folders = groupSidebarThreadsByProject(assignedProjects, unpinned, () => true).map(
-            (folder) => {
-              const folderCollapsed = !resolveProjectExpanded(
-                projectExpandedById,
-                sidebarFolderExpansionKeys(folder.group),
-              );
-              return {
-                group: folder.group,
-                collapsed: folderCollapsed,
-                threads: folderCollapsed
-                  ? routeThreadOnly(folder.threads, routeRowThreadKey)
-                  : folder.threads,
-                hiddenThreads: folderCollapsed
-                  ? folder.threads.filter((thread) => threadShellKey(thread) !== routeRowThreadKey)
-                  : EMPTY_THREADS,
-              };
-            },
-          );
+          const folders = groupSidebarThreadsByProject(
+            assignedProjects,
+            unpinned,
+            showEmptyFolder,
+          ).map((folder) => {
+            const folderCollapsed = !resolveProjectExpanded(
+              projectExpandedById,
+              sidebarFolderExpansionKeys(folder.group),
+            );
+            return {
+              group: folder.group,
+              collapsed: folderCollapsed,
+              threads: folderCollapsed
+                ? routeThreadOnly(folder.threads, routeRowThreadKey)
+                : folder.threads,
+              hiddenThreads: folderCollapsed
+                ? folder.threads.filter((thread) => threadShellKey(thread) !== routeRowThreadKey)
+                : EMPTY_THREADS,
+            };
+          });
           const foldered = new Set(
             folders.flatMap((folder) => [...folder.threads, ...folder.hiddenThreads]),
           );
@@ -862,6 +889,7 @@ function useSidebarThreads(input: {
     settledThreads,
     settledHistory: focusedShelf?.history ?? null,
     searchableThreads: [
+      ...partition.projectHidden,
       ...partition.pinnedThreads,
       ...partition.activeThreads,
       ...partition.workingThreads,
@@ -949,7 +977,17 @@ function partitionSidebarThreads(input: SidebarThreadPartitionInput) {
     serverConfigs,
     connectedEnvironmentIds: input.writableEnvironmentIds,
   });
+  const projectHidden: EnvironmentThreadShell[] = [];
   for (const thread of visible) {
+    if (
+      hiddenByProjectSnooze(thread, {
+        now: preciseNow,
+        project: input.projectByKey.get(`${thread.environmentId}:${thread.projectId}`),
+      })
+    ) {
+      projectHidden.push(thread);
+      continue;
+    }
     const configLoaded = serverConfigs.has(thread.environmentId);
     const threadKey = scopedThreadKey(scopeThreadRef(thread.environmentId, thread.id));
     if (optimisticDrop?.key === threadKey) {
@@ -1019,6 +1057,7 @@ function partitionSidebarThreads(input: SidebarThreadPartitionInput) {
     ),
     settledThreads: sortSettledThreads(settled),
     visibleThreads: visible,
+    projectHidden,
     snoozeNow: preciseNow,
   };
 }
@@ -1905,6 +1944,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
       })();
     },
   );
+  const { readProjectGroupSnooze, snoozeProjects, wakeProjects } = useProjectSnooze();
   const handleProjectFolderContextMenu = useStableCallback(
     (
       group: SidebarProjectSnapshot,
@@ -1914,6 +1954,14 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
       const api = readLocalApi();
       if (!api) return;
       void (async () => {
+        const target = sidebarProjectOnEnvironment(group, selectedEnvironmentId);
+        const snooze = readProjectGroupSnooze(target.memberProjects, new Date().toISOString());
+        const presets = resolveSnoozePresets(
+          new Date(),
+          timestampFormat,
+          target.environmentId,
+          messages,
+        );
         const clicked = await settlePromise(() =>
           api.contextMenu.show(
             [
@@ -1924,6 +1972,26 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
                     group.pinned
                       ? { id: "unpin", label: gt("Unpin project"), icon: "pin-off" }
                       : { id: "pin", label: gt("Pin project"), icon: "pin" },
+                  ]
+                : []),
+              ...(snooze.wakeable.length > 0
+                ? [{ id: "wake-project", label: gt("Wake project"), icon: "clock" }]
+                : []),
+              ...(snooze.canSnooze && snooze.partialTotal !== null
+                ? [
+                    {
+                      id: "snooze-project",
+                      label: gt("Snooze project"),
+                      icon: "clock",
+                      children: [
+                        ...presets.map((preset) => ({
+                          id: `snooze:${preset.id}`,
+                          label: preset.label,
+                          detail: preset.whenLabel,
+                        })),
+                        { id: "snooze:custom", label: gt("Custom…"), separatorBefore: true },
+                      ],
+                    },
                   ]
                 : []),
               { id: "project-settings", label: gt("Project settings"), icon: "settings" },
@@ -1948,6 +2016,25 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
           ),
         );
         if (clicked._tag === "Failure") return;
+        if (clicked.value === "wake-project") {
+          await wakeProjects(snooze.wakeable);
+          return;
+        }
+        if (clicked.value?.startsWith("snooze:")) {
+          const preset =
+            clicked.value === "snooze:custom"
+              ? await requestCustomSnooze("project")
+              : pickSnoozePreset(
+                  presets,
+                  clicked.value.slice("snooze:".length),
+                  timestampFormat,
+                  target.environmentId,
+                  messages,
+                  gt("Could not snooze project"),
+                );
+          if (preset) await snoozeProjects(snooze.snoozable, preset.snoozedUntil);
+          return;
+        }
         const groupTarget =
           clicked.value === null
             ? null
@@ -1982,10 +2069,6 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
     event: ReactMouseEvent<HTMLElement> | ReactKeyboardEvent<HTMLInputElement>,
     project: SidebarProjectSnapshot,
   ) => {
-    if (!sidebarGroupsEnabled) {
-      handleProjectSettings(event, project);
-      return;
-    }
     event.preventDefault();
     event.stopPropagation();
     suppressNextScopeChangeRef.current = true;
@@ -2065,6 +2148,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
     groupedThreadKeys,
     toggleGroup,
   } = useSidebarThreads({
+    projectByKey,
     enabled: !isChatMode,
     filterKey,
     environmentId: selectedEnvironmentId,
@@ -2104,6 +2188,16 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
     focusedGroupId: isChatMode ? null : focusedGroupId,
   });
 
+  const snoozedProjects = snoozedSidebarProjects(
+    scopedProjectGroups.length ? scopedProjectGroups : projectGroups,
+    {
+      environmentId: selectedEnvironmentId,
+      groups: listedSidebarGroups,
+      focusedId: focusedGroupId,
+      now: snoozeNow,
+    },
+  );
+  const shelfCount = snoozedThreads.length + snoozedProjects.length;
   const chatSidebar = useChatSidebarThreads({
     enabled: isChatMode,
     threads: listedThreads,
@@ -2742,7 +2836,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
       pinnedThreads.length +
         activeThreads.length +
         workingThreads.length +
-        snoozedThreads.length +
+        shelfCount +
         settledCount ===
         0 &&
       settledHistory === null
@@ -2760,7 +2854,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
       items.push({ kind: "marker", marker: "working-header" });
       items.push(...rowsOf(visibleWorkingThreads, "working"));
     }
-    if (snoozedThreads.length > 0) {
+    if (shelfCount > 0) {
       items.push({ kind: "marker", marker: "snoozed-header" });
       items.push(...rowsOf(visibleSnoozedThreads, "snoozed"));
     }
@@ -2853,7 +2947,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
     settledExpanded: settledShelfExpanded,
     settledVisibleCount,
     routeThreadKey: routeRowThreadKey,
-    snoozedThreadCount: snoozedThreads.length,
+    snoozedThreadCount: shelfCount,
   });
   const draggedThreadKey = dragState?.activeKey;
   const draggedFromSection = dragState?.activeSection;
@@ -4320,13 +4414,10 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
           !isChatMode &&
           visibleDraftSessionCount === 0 &&
           (focusedGroupId !== null
-            ? sectionByThreadKey.size === 0
+            ? sectionByThreadKey.size + snoozedProjects.length === 0
             : !hasProjectFolders &&
               (groupSections === null || groupSections.length === 0) &&
-              pinnedThreads.length +
-                activeThreads.length +
-                workingThreads.length +
-                snoozedThreads.length ===
+              pinnedThreads.length + activeThreads.length + workingThreads.length + shelfCount ===
                 0 &&
               (settledCount === 0 || scopedProjectGroups.length > 0 || selectedEnvironment)) ? (
             <div className="flex flex-col items-center gap-2 px-2 py-6 text-center text-xs text-muted-foreground/60">
@@ -4471,7 +4562,12 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
                                   )
                                 : null
                             }
-                            wokeAt={threadWokeAt(thread, { now: activeSnoozeNow })}
+                            wokeAt={threadWokeAt(thread, {
+                              now: activeSnoozeNow,
+                              project: projectByKey.get(
+                                `${thread.environmentId}:${thread.projectId}`,
+                              ),
+                            })}
                             isActive={routeRowThreadKey === threadKey}
                             revealRef={
                               routeRowThreadKey === threadKey ? revealActiveRow : undefined
@@ -4727,13 +4823,89 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
                                 marker="snoozed-header"
                                 className={cn(workingThreads.length === 0 && "mt-auto")}
                                 label={gt("Snoozed", { $context: "sidebar section" })}
-                                count={snoozedThreads.length}
+                                count={shelfCount}
                                 toggle={{
                                   expanded: snoozedShelfExpanded,
                                   onToggle: toggleSnoozedShelf,
                                 }}
                               />,
                             );
+                            if (snoozedShelfExpanded)
+                              for (const project of snoozedProjects) {
+                                const target = sidebarProjectOnEnvironment(
+                                  project,
+                                  selectedEnvironmentId,
+                                );
+                                const { wakeable, snoozedUntil, snoozed, partialTotal } =
+                                  readProjectGroupSnooze(target.memberProjects, snoozeNow);
+                                items.push(
+                                  <div
+                                    key={`sleep:${project.projectKey}`}
+                                    className="flex items-center gap-2 px-2 py-1 text-xs"
+                                    onContextMenu={(event) => {
+                                      event.preventDefault();
+                                      handleProjectFolderContextMenu(
+                                        project,
+                                        { x: event.clientX, y: event.clientY },
+                                        contextMenuSourceOf(event),
+                                      );
+                                    }}
+                                  >
+                                    <button
+                                      type="button"
+                                      className="flex min-w-0 flex-1 items-center gap-2 text-sidebar-foreground"
+                                      aria-label={[
+                                        gt("Snoozed project: {name}", {
+                                          name: project.displayName,
+                                        }),
+                                        snoozedUntil && partialTotal !== null
+                                          ? gt("Snoozed on {count} of {total} checkouts.", {
+                                              count: snoozed.length,
+                                              total: partialTotal,
+                                            })
+                                          : null,
+                                      ]
+                                        .filter(Boolean)
+                                        .join(" ")}
+                                      onClick={(event) => {
+                                        const rect = event.currentTarget.getBoundingClientRect();
+                                        handleProjectFolderContextMenu(
+                                          project,
+                                          { x: rect.left, y: rect.bottom },
+                                          "keyboard",
+                                        );
+                                      }}
+                                    >
+                                      <ProjectFavicon project={project} className="size-4" />
+                                      <span className="truncate">{project.displayName}</span>
+                                      {snoozedUntil && partialTotal !== null ? (
+                                        <span>
+                                          {snoozed.length}/{partialTotal}
+                                        </span>
+                                      ) : (
+                                        snoozedUntil && (
+                                          <span className="text-muted-foreground">
+                                            {snoozeWakeLabel(
+                                              snoozedUntil,
+                                              { now: snoozeNow },
+                                              messages,
+                                            )}
+                                          </span>
+                                        )
+                                      )}
+                                    </button>
+                                    {wakeable.length > 0 && (
+                                      <button
+                                        type="button"
+                                        className="text-muted-foreground hover:text-foreground"
+                                        onClick={() => void wakeProjects(wakeable)}
+                                      >
+                                        {gt("Wake project")}
+                                      </button>
+                                    )}
+                                  </div>,
+                                );
+                              }
                             break;
                           case "settled-header":
                             items.push(
@@ -4741,7 +4913,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
                                 key="settled-shelf-header"
                                 marker="settled-header"
                                 className={cn(
-                                  workingThreads.length + snoozedThreads.length === 0 && "mt-auto",
+                                  workingThreads.length + shelfCount === 0 && "mt-auto",
                                 )}
                                 label={gt("Settled", { $context: "sidebar section" })}
                                 count={settledCount}

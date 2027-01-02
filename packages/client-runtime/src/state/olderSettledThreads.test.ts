@@ -35,6 +35,7 @@ import type * as RpcSession from "../rpc/session.ts";
 import { EMPTY_SHELL_STATE, type EnvironmentShellState } from "./shell.ts";
 import {
   createOlderSettledThreadAtoms,
+  awakeOlderSettledScopes,
   isListedSettledThread,
   olderSettledCountKey,
   settledShelfFrontier,
@@ -229,6 +230,32 @@ describe("wantedOlderSettledPages", () => {
       listedCount: input.listed,
       visibleCount: input.visible,
     });
+
+  it("excludes sleeping projects from counts and page growth until their deadline", () => {
+    const now = "2026-01-01T10:00:00.000Z";
+    const snoozedUntil = "2026-01-01T10:00:15.000Z";
+    const sleeping = { id: project, environmentId, snoozedUntil };
+    const awake = { id: ProjectId.make("awake"), environmentId };
+    const all = [{ environmentId, projectIds: null }];
+    const scopes = awakeOlderSettledScopes(all, [sleeping], now);
+    expect(scopes).toEqual([]);
+    const count = (input: typeof scopes) =>
+      unloadedOlderSettledCount({ olderSettled: () => older, scopes: input, threads: [] });
+    expect(count(scopes)).toBe(0);
+    const environments = new Map(
+      scopes.map((scope) => [scope.environmentId, { pages: full(before) }]),
+    );
+    expect(wanted({ environments, listed: 0, visible: 10 }).size).toBe(0);
+    expect(awakeOlderSettledScopes(all, [sleeping, awake], now)).toEqual([
+      { environmentId, projectIds: [awake.id] },
+    ]);
+    expect(
+      awakeOlderSettledScopes([{ environmentId, projectIds: [project] }], [sleeping, awake], now),
+    ).toEqual([]);
+    const restored = awakeOlderSettledScopes(all, [sleeping], snoozedUntil);
+    expect(restored).toEqual(all);
+    expect(count(restored)).toBe(3);
+  });
 
   it("reads the next page of the environment holding the shelf back", () => {
     const environments = new Map([

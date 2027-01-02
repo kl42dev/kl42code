@@ -16,6 +16,7 @@ import * as Schema from "effect/Schema";
 
 import type { UnsequencedProjectEvent } from "../persistence/OrchestrationEventStore.ts";
 import type { ProjectRow } from "./ProjectStore.ts";
+import { invalidSnoozeUntil, parseSnoozeUntil } from "./snoozeUntil.ts";
 
 export interface ProjectCreateCommand {
   readonly type: "project.create";
@@ -42,6 +43,8 @@ export interface ProjectMetaUpdateCommand {
   readonly trackedFolders?: ReadonlyArray<ProjectTrackedFolder>;
   readonly pinned?: boolean;
   readonly archived?: boolean;
+  /** Null wakes the project. */
+  readonly snoozedUntil?: string | null;
 }
 
 export interface ProjectDeleteCommand {
@@ -195,6 +198,13 @@ export function planProjectCommand(input: {
           }
         }
       }
+      const snoozedUntil =
+        command.snoozedUntil == null ? null : parseSnoozeUntil(command.snoozedUntil, input.now);
+      if (snoozedUntil === undefined) {
+        return invariant(
+          `Project ${command.projectId} ${invalidSnoozeUntil(command.snoozedUntil ?? "")}`,
+        );
+      }
       if (command.workspaceRoot !== undefined) {
         const conflict = requireWorkspaceAvailable(command.workspaceRoot);
         if (conflict !== undefined) return Result.fail(conflict);
@@ -226,6 +236,12 @@ export function planProjectCommand(input: {
           ...(command.archived === undefined
             ? {}
             : { archivedAt: command.archived ? (project.archivedAt ?? occurredAt) : null }),
+          ...(command.snoozedUntil === undefined
+            ? {}
+            : {
+                snoozedUntil: snoozedUntil === null ? null : DateTime.formatIso(snoozedUntil),
+                snoozedAt: snoozedUntil === null ? null : occurredAt,
+              }),
           updatedAt: occurredAt,
         },
       });

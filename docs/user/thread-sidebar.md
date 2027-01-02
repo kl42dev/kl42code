@@ -459,6 +459,11 @@ answer its questions.
 
 ## Snooze until later
 
+To hide a project's threads, choose **Snooze project** from its sidebar menu. On mobile,
+filter the list to that project and use the action above the list. Expand **Snoozed** to
+find the project and choose **Wake project**. You can still search for a thread while
+its project is snoozed. New requests for approval or an answer appear in the list.
+
 To change the choices in the snooze menu, open **Settings → Threads → Snooze options**.
 Each option is a duration, such as 3 hours, or a time on a day, such as 9:00 PM
 tomorrow. A weekday means the next one after today. Menus list the options soonest
@@ -468,7 +473,8 @@ selected, the options apply to every connected environment, and the mobile app u
 Choose **Snooze → Custom…** from a thread's menu to pick a date and time in your
 local time zone, or a duration in minutes, hours, or days. Durations start when
 you confirm; one day means 24 hours. On web and desktop, you can also snooze
-several selected threads together. Choose **Wake thread** to bring a thread back early.
+several selected threads together. Choose **Indefinitely** to keep a thread snoozed until you
+wake it. Choose **Wake thread** to bring a thread back early.
 
 A snoozed thread keeps working and stays hidden until its wake time, even while
 its agent wakes itself for background work. It comes back early for an approval,

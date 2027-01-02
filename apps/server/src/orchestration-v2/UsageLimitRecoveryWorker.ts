@@ -7,8 +7,10 @@ import {
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
+import * as Schedule from "effect/Schedule";
 import * as Stream from "effect/Stream";
 import type { OrchestrationV2DomainEvent } from "@t3tools/contracts";
+import * as OrchestrationEventStore from "../persistence/OrchestrationEventStore.ts";
 import * as DueHint from "../scheduling/DueHint.ts";
 import * as Scheduler from "../scheduling/Scheduler.ts";
 import { forkParked } from "../serverActivation.ts";
@@ -97,11 +99,29 @@ const makeSweep = Effect.gen(function* () {
   const projections = yield* ProjectionStore.ProjectionStoreV2;
   const threads = yield* ThreadManagement.ThreadManagementService;
   const orchestrator = yield* Orchestrator.OrchestratorV2;
+  const applicationEvents = yield* OrchestrationEventStore.OrchestrationEventStore;
   const settings = yield* ServerSettings.ServerSettingsService;
   const due = DueHint.make();
   yield* forkParked(
     Stream.runForEach(orchestrator.streamDomainEvents, (event) =>
       affectsLimitRecovery(event) ? due.invalidate : Effect.void,
+    ),
+  );
+  // Waking a project can release a thread whose own state did not change.
+  yield* forkParked(
+    Effect.gen(function* () {
+      const afterSequence = yield* applicationEvents.latestApplicationSequence;
+      // A subscription that dropped may have missed a wake.
+      yield* due.invalidate;
+      yield* Stream.runForEach(
+        applicationEvents.streamApplicationEvents({ afterSequence }),
+        (event) => ("aggregateKind" in event ? due.invalidate : Effect.void),
+      );
+    }).pipe(
+      Effect.tapCause((cause) =>
+        Effect.logWarning("orchestration-v2.limit-recovery.project-events-failed", { cause }),
+      ),
+      Effect.retry(Schedule.spaced("5 seconds")),
     ),
   );
   yield* forkParked(Stream.runForEach(settings.streamChanges, () => due.invalidate));

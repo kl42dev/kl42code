@@ -64,9 +64,12 @@ import {
   ScheduledTaskId,
   THREAD_LINKS_MAX,
   ThreadId,
+  INDEFINITE_SNOOZE_UNTIL,
 } from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
+import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as DateTime from "effect/DateTime";
+import * as Context from "effect/Context";
 import * as Deferred from "effect/Deferred";
 import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
@@ -85,6 +88,7 @@ import { createAttachmentId } from "../attachmentStore.ts";
 import * as ServerSecretStore from "../auth/ServerSecretStore.ts";
 import * as CheckpointStore from "../checkpointing/CheckpointStore.ts";
 import { CloudManagedEndpointRuntime } from "../cloud/ManagedEndpointRuntime.ts";
+import * as GitManager from "../git/GitManager.ts";
 import * as GitWorkflow from "../git/GitWorkflowService.ts";
 import * as PackageLibrary from "../library/PackageLibrary.ts";
 import * as ServerConfig from "../config.ts";
@@ -94,6 +98,7 @@ import * as ProjectEnrichmentService from "../project/ProjectEnrichmentService.t
 import * as ProjectCloneTracker from "../project/ProjectCloneTracker.ts";
 import * as WorktreeSetupTracker from "../project/WorktreeSetupTracker.ts";
 import * as ProjectService from "../project/ProjectService.ts";
+import * as ProjectSetupScriptRunner from "../project/ProjectSetupScriptRunner.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import * as McpHttpServer from "../mcp/McpHttpServer.ts";
 import * as McpSessionRegistry from "../mcp/McpSessionRegistry.ts";
@@ -154,6 +159,7 @@ import * as ResourceCleanupService from "./ResourceCleanupService.ts";
 import * as AnalyticsService from "../telemetry/AnalyticsService.ts";
 import * as TextGeneration from "../textGeneration/TextGeneration.ts";
 import * as ThreadLaunchService from "./ThreadLaunchService.ts";
+import * as ThreadSettlementService from "./ThreadSettlementService.ts";
 import * as ThreadCommandExecutor from "./ThreadCommandExecutor.ts";
 import * as DelegatedTaskQuestionReactor from "./DelegatedTaskQuestionReactor.ts";
 import { removeQueueHolds } from "./QueueHolds.ts";
@@ -302,18 +308,29 @@ const antigravityProviderInstance = {
   },
 } satisfies ProviderInstance;
 
+/** Holds a dispatch at its first provider lookup, which a continuation makes after its guards. */
+const PlanningHold = Context.Reference<{
+  readonly started: Deferred.Deferred<void>;
+  readonly release: Deferred.Deferred<void>;
+} | null>("runtimeLayer.test/PlanningHold", { defaultValue: () => null });
+
 const layerTestProviderInstanceRegistry = Layer.merge(
   ModelManifest.layerTest,
   Layer.succeed(ProviderInstanceRegistry.ProviderInstanceRegistry, {
     getInstance: (instanceId) =>
-      Effect.succeed(
-        [
+      Effect.gen(function* () {
+        const hold = yield* PlanningHold;
+        if (hold !== null) {
+          yield* Deferred.succeed(hold.started, undefined);
+          yield* Deferred.await(hold.release);
+        }
+        return [
           providerInstance,
           alternateProviderInstance,
           claudeProviderInstance,
           antigravityProviderInstance,
-        ].find((instance) => instanceId === instance.instanceId),
-      ),
+        ].find((instance) => instanceId === instance.instanceId);
+      }),
     listInstances: Effect.succeed([
       providerInstance,
       alternateProviderInstance,
@@ -423,6 +440,28 @@ const moveProject = (projectId: ProjectId, workspaceRoot: string, updatedAt: str
       metadata: {},
       type: "project.meta-updated",
       payload: { projectId, workspaceRoot, updatedAt },
+    }),
+  );
+
+const snoozeProject = (projectId: ProjectId, snoozedUntil: string | null, at: string) =>
+  Effect.flatMap(ProjectStore.ProjectStoreV2, (projects) =>
+    projects.apply({
+      sequence: 0,
+      eventId: EventId.make(`snooze:${projectId}:${snoozedUntil}`),
+      aggregateKind: "project",
+      aggregateId: projectId,
+      occurredAt: at,
+      commandId: null,
+      causationEventId: null,
+      correlationId: null,
+      metadata: {},
+      type: "project.meta-updated",
+      payload: {
+        projectId,
+        snoozedUntil,
+        snoozedAt: snoozedUntil === null ? null : at,
+        updatedAt: at,
+      },
     }),
   );
 
@@ -5837,6 +5876,145 @@ const writeHtmlRenderRun = Effect.fn("test.writeHtmlRenderRun")(function* (input
 });
 
 it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
+  it.effect.each(
+    (["thread", "subagent"] as const).flatMap((kind) =>
+      (["nothing", "snooze", "snooze and wake"] as const).map((change) => ({ kind, change })),
+    ),
+  )("settles a $kind after a held terminal check unless a project $change commits", (scenario) =>
+    Effect.gen(function* () {
+      const { kind, change } = scenario;
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const eventSink = yield* EventSink.EventSinkV2;
+      const name = `auto-settle-race-${kind}-${change.replaceAll(" ", "-")}`;
+      const threadId = ThreadId.make(name);
+      const projectId = ProjectId.make(name);
+      const now = yield* DateTime.now;
+      const at = DateTime.formatIso(now);
+      yield* seedProject({
+        projectId,
+        title: name,
+        workspaceRoot: `/tmp/${name}`,
+        defaultModelSelection: modelSelection,
+        createdAt: at,
+      });
+      yield* orchestrator.dispatch({
+        type: "thread.create",
+        commandId: CommandId.make(`${name}-create`),
+        threadId,
+        projectId,
+        title: name,
+        modelSelection,
+        runtimeMode: "full-access",
+        interactionMode: "default",
+        branch: name,
+        worktreePath: null,
+        createdBy: "user",
+        creationSource: "web",
+      });
+      if (kind === "subagent") {
+        const { thread } = yield* orchestrator.getThreadProjection(threadId);
+        const parentThreadId = ThreadId.make(`${name}-deleted-parent`);
+        yield* eventSink.write({
+          events: [
+            {
+              id: EventId.make(`${name}-lineage`),
+              type: "thread.metadata-updated",
+              threadId,
+              occurredAt: now,
+              payload: {
+                ...thread,
+                lineage: {
+                  parentThreadId,
+                  rootThreadId: parentThreadId,
+                  relationshipToParent: "subagent",
+                },
+              },
+            },
+          ],
+        });
+      }
+
+      const checking = yield* Deferred.make<void>();
+      const release = yield* Deferred.make<void>();
+      const layerSettlement = Layer.effect(
+        ThreadSettlementService.ThreadSettlementServiceV2,
+        ThreadSettlementService.make,
+      ).pipe(
+        Layer.provide(
+          Layer.mergeAll(
+            NodeServices.layer,
+            SecureRandom.layerWebCrypto,
+            ServerSettings.layerTest({
+              sidebarAutoSettleOnMerge: true,
+              sidebarAutoSettleAfterDays: null,
+            }),
+            Layer.mock(TerminalManager.TerminalManager)({
+              // Every other thread in the shared database keeps its terminal, so it never settles.
+              hasActiveSubprocess: (input) =>
+                input.threadId === threadId
+                  ? Deferred.succeed(checking, undefined).pipe(
+                      Effect.andThen(Deferred.await(release)),
+                      Effect.as(false),
+                    )
+                  : Effect.succeed(true),
+              closeOnSettle: () => Effect.void,
+            }),
+            Layer.mock(ProjectSetupScriptRunner.ProjectSetupScriptRunner)({}),
+            Layer.mock(GitManager.GitManager)({
+              branchPullRequest: ({ branch }) =>
+                Effect.succeed(
+                  branch === name
+                    ? {
+                        projectId,
+                        repositoryKey: null,
+                        number: 1,
+                        title: name,
+                        url: `https://example.test/${name}`,
+                        baseRef: "main",
+                        headRef: name,
+                        state: "merged" as const,
+                        mergedAt: at,
+                        closedAt: null,
+                        updatedAt: at,
+                      }
+                    : null,
+                ),
+            }),
+            Layer.mock(PullRequestService.PullRequestService)({
+              subscribeMerges: Effect.succeed(Stream.never),
+              subscribeRefreshes: Stream.never,
+            }),
+          ),
+        ),
+      );
+      yield* Effect.gen(function* () {
+        const settlement = yield* ThreadSettlementService.ThreadSettlementServiceV2;
+        yield* settlement.start();
+        yield* Deferred.await(checking);
+        if (change !== "nothing") {
+          const until = DateTime.formatIso(DateTime.add(now, { days: 1 }));
+          yield* snoozeProject(projectId, until, at);
+          if (change === "snooze and wake") yield* snoozeProject(projectId, null, at);
+        }
+        yield* Deferred.succeed(release, undefined);
+        yield* settlement.drain;
+      }).pipe(Effect.provide(layerSettlement), Effect.scoped);
+
+      const settled = () =>
+        orchestrator
+          .getThreadProjection(threadId)
+          .pipe(Effect.map(({ thread }) => thread.settledOverride));
+      assert.equal(yield* settled(), change === "nothing" ? "settled" : null);
+      // Settling by hand works in a snoozed project.
+      yield* orchestrator.dispatch({
+        type: "thread.settle",
+        commandId: CommandId.make(`${name}-by-hand`),
+        threadId,
+      });
+      assert.equal(yield* settled(), "settled");
+    }),
+  );
+
   it.effect("applies lifecycle commands idempotently and emits archive/removal shell deltas", () =>
     Effect.gen(function* () {
       const orchestrator = yield* Orchestrator.OrchestratorV2;
@@ -15573,12 +15751,22 @@ it.layer(layerTest)("snooze queued runs", (it) => {
           createdBy: "user",
           creationSource: "web",
         });
-        yield* orchestrator.dispatch({
-          type: "thread.snooze",
-          commandId: CommandId.make(`snooze:${threadId}`),
-          threadId,
-          snoozedUntil,
-        });
+        const snooze = (until: string) =>
+          orchestrator.dispatch({
+            type: "thread.snooze",
+            commandId: CommandId.make(`snooze:${threadId}:${until}`),
+            threadId,
+            snoozedUntil: until,
+          });
+        for (const rejected of ["2099", "2099-02-31T12:00:00Z", "2099-07-25T09:00:00"]) {
+          assert.instanceOf(
+            yield* snooze(rejected).pipe(Effect.flip),
+            Orchestrator.OrchestratorDispatchError,
+          );
+        }
+        yield* snooze("2099-07-25T11:00:00+02:00");
+        const { thread: asleep } = yield* orchestrator.getThreadProjection(threadId);
+        assert.equal(DateTime.formatIso(asleep.snoozedUntil!), snoozedUntil);
         yield* orchestrator.dispatch({
           type: "message.dispatch",
           commandId: CommandId.make(`wake:${threadId}`),
@@ -15909,6 +16097,120 @@ it.layer(layerSharedApplicationDataPlaneTest)("snooze projection", (it) => {
         CommandId.make("runtime-layer-snoozed-message"),
       );
     }),
+  );
+
+  it.effect(
+    "a thread or message the user starts wakes a snoozed project; background work does not",
+    () =>
+      Effect.gen(function* () {
+        const projects = yield* ProjectService.ProjectService;
+        const orchestrator = yield* Orchestrator.OrchestratorV2;
+        const applicationEvents = yield* OrchestrationEventStore.OrchestrationEventStore;
+        const projectId = ProjectId.make("runtime-layer-wake-project");
+        const threadId = ThreadId.make("runtime-layer-wake-thread");
+        const snoozedUntil = "2099-07-25T09:00:00.000Z";
+        const scheduledTaskId = ScheduledTaskId.make("runtime-layer-wake-schedule");
+        const createThread = (
+          name: string,
+          by: { createdBy: "user" | "agent"; scheduled?: boolean } = { createdBy: "user" },
+        ) =>
+          orchestrator.dispatch({
+            type: "thread.create",
+            createdBy: by.createdBy,
+            creationSource: by.createdBy === "user" ? "web" : "mcp",
+            commandId: CommandId.make(`${name}-create`),
+            threadId: ThreadId.make(name),
+            projectId,
+            title: "Wake",
+            modelSelection,
+            runtimeMode: "full-access",
+            interactionMode: "default",
+            branch: null,
+            worktreePath: null,
+            ...(by.scheduled === true
+              ? {
+                  initialMessage: {
+                    messageId: MessageId.make(`${name}-message`),
+                    text: "Scheduled prompt",
+                    attachments: [],
+                    scheduledTaskId,
+                  },
+                }
+              : {}),
+          });
+        const send = (
+          name: string,
+          extra: Partial<Extract<OrchestrationV2Command, { type: "message.dispatch" }>> = {},
+        ) =>
+          orchestrator.dispatch({
+            type: "message.dispatch",
+            createdBy: "user",
+            creationSource: "web",
+            commandId: CommandId.make(`wake-${name}`),
+            threadId,
+            messageId: MessageId.make(`wake-${name}`),
+            text: name,
+            attachments: [],
+            modelSelection,
+            dispatchMode: { type: "start_immediately" },
+            ...extra,
+          });
+        const getProject = projects.getShell(projectId).pipe(Effect.map(Option.getOrThrow));
+        const snooze = (round: string) =>
+          projects.update({
+            commandId: CommandId.make(`runtime-layer-wake-snooze-${round}`),
+            projectId,
+            snoozedUntil,
+          });
+
+        yield* projects.create({
+          commandId: CommandId.make("runtime-layer-wake-project-create"),
+          projectId,
+          title: "Wake",
+          workspaceRoot: "/tmp/runtime-layer-wake-project",
+        });
+        yield* createThread(threadId);
+        yield* snooze("first");
+
+        yield* createThread("runtime-layer-wake-agent", { createdBy: "agent" });
+        yield* createThread("runtime-layer-wake-scheduled", { createdBy: "user", scheduled: true });
+        yield* send("agent", { createdBy: "agent", creationSource: "mcp" });
+        yield* send("scheduled", { scheduledTaskId });
+        yield* send("notification", {
+          createdBy: "agent",
+          creationSource: "server",
+          dispatchMode: { type: "queue_after_active" },
+          notification: {
+            source: { kind: "background_task" },
+            outcome: "updated",
+            summary: "Background activity updated",
+          },
+        });
+        assert.equal((yield* getProject).snoozedUntil, snoozedUntil);
+
+        const before = yield* applicationEvents.latestApplicationSequence;
+        const published = yield* applicationEvents
+          .streamApplicationEvents({ afterSequence: before })
+          .pipe(
+            Stream.filter((event) => "aggregateKind" in event),
+            Stream.take(1),
+            Stream.runHead,
+            Effect.forkScoped({ startImmediately: true }),
+          );
+        yield* send("user");
+        const woken = yield* getProject;
+        assert.isNull(woken.snoozedUntil);
+        assert.isNull(woken.snoozedAt);
+        const wake = Option.getOrThrow(yield* Fiber.join(published));
+        assert.isTrue("aggregateKind" in wake && wake.type === "project.meta-updated");
+
+        // A retry of the command that already woke it does not wake a later snooze.
+        yield* snooze("second");
+        yield* send("user");
+        assert.equal((yield* getProject).snoozedUntil, snoozedUntil);
+        yield* createThread("runtime-layer-wake-new-thread");
+        assert.isNull((yield* getProject).snoozedUntil);
+      }).pipe(Effect.scoped),
   );
 
   it.effect("moves a thread into a project rooted at its own folder", () =>
@@ -16997,6 +17299,8 @@ it.layer(layerTest)("usage-limit recovery", (it) => {
     "queued-resume",
     "rearm",
     "snooze-race",
+    "project-snooze-race",
+    "project-snooze-while-planning",
     "archive",
     "replacement",
     "manual-snooze",
@@ -17386,14 +17690,19 @@ it.layer(layerTest)("usage-limit recovery", (it) => {
       );
       if (autoResume && scenario !== "cancel-resume-keep-snooze") assert.isNotNull(resume);
       else assert.isNull(resume);
-      if (scenario === "snooze-race") {
-        const wakeAt = DateTime.formatIso(DateTime.add(yield* DateTime.now, { minutes: 1 }));
-        yield* orchestrator.dispatch({
-          type: "thread.snooze",
-          commandId: CommandId.make("recovery:raced-snooze"),
-          threadId,
-          snoozedUntil: wakeAt,
-        });
+      if (scenario === "snooze-race" || scenario === "project-snooze-race") {
+        const snoozedAt = yield* DateTime.now;
+        const wakeAt = DateTime.formatIso(DateTime.add(snoozedAt, { minutes: 1 }));
+        if (scenario === "project-snooze-race") {
+          yield* snoozeProject(projectId, wakeAt, DateTime.formatIso(snoozedAt));
+        } else {
+          yield* orchestrator.dispatch({
+            type: "thread.snooze",
+            commandId: CommandId.make("recovery:raced-snooze"),
+            threadId,
+            snoozedUntil: wakeAt,
+          });
+        }
         yield* orchestrator.dispatch(resume!);
         assert.lengthOf((yield* orchestrator.getThreadProjection(threadId)).runs, 1);
         yield* TestClock.adjust("1 minute");
@@ -17410,6 +17719,51 @@ it.layer(layerTest)("usage-limit recovery", (it) => {
         yield* orchestrator.dispatch(freshResume!);
         yield* orchestrator.dispatch(freshResume!);
         assert.lengthOf((yield* orchestrator.getThreadProjection(threadId)).runs, 2);
+      }
+      if (scenario === "project-snooze-while-planning") {
+        const outbox = yield* EffectOutbox.EffectOutboxV2;
+        const projections = yield* ProjectionStore.ProjectionStoreV2;
+        const snoozedAt = DateTime.formatIso(yield* DateTime.now);
+        const hold = {
+          started: yield* Deferred.make<void>(),
+          release: yield* Deferred.make<void>(),
+        };
+        const planning = yield* orchestrator
+          .dispatch(resume!)
+          .pipe(
+            Effect.provideService(PlanningHold, hold),
+            Effect.exit,
+            Effect.forkChild({ startImmediately: true }),
+          );
+        yield* Deferred.await(hold.started);
+        yield* snoozeProject(projectId, INDEFINITE_SNOOZE_UNTIL, snoozedAt);
+        yield* Deferred.succeed(hold.release, undefined);
+        const refused = yield* Fiber.join(planning);
+        assert.lengthOf((yield* orchestrator.getThreadProjection(threadId)).runs, 1);
+        assert.deepEqual(yield* outbox.listByCommandId(resume!.commandId), []);
+        assert.equal(refused._tag, "Failure");
+
+        yield* snoozeProject(projectId, null, snoozedAt);
+        const woken = (yield* projections.getLimitRecoveryCandidates({
+          now: yield* DateTime.now,
+          autoResume: true,
+          snooze: false,
+        })).find((row) => row.id === threadId)!;
+        const retry = limitRecoveryCommand(
+          woken,
+          true,
+          DateTime.toEpochMillis(yield* DateTime.now),
+        );
+        // The refused attempt left no receipt, so its own command id still works.
+        assert.equal(retry!.commandId, resume!.commandId);
+        yield* orchestrator.dispatch(retry!);
+        yield* orchestrator.dispatch(retry!);
+        assert.lengthOf((yield* orchestrator.getThreadProjection(threadId)).runs, 2);
+        const deliveries = yield* outbox.listByCommandId(retry!.commandId);
+        assert.lengthOf(
+          deliveries.filter(({ request }) => request.type === "provider-turn.start"),
+          1,
+        );
       }
       if (scenario === "expired-snooze") {
         const staleSnooze = yield* orchestrator

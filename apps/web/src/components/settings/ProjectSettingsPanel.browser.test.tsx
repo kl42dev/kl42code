@@ -1,4 +1,4 @@
-import { RegistryContext } from "@effect/atom-react";
+import { RegistryContext, useAtomValue } from "@effect/atom-react";
 import type {
   DeleteProjectInput,
   UpdateProjectInput,
@@ -7,6 +7,7 @@ import {
   AuthOrchestrationOperateScope,
   AuthSettingsWriteScope,
   DEFAULT_SERVER_SETTINGS,
+  INDEFINITE_SNOOZE_UNTIL,
   EnvironmentId,
   ProjectId,
   ProviderInstanceId,
@@ -27,7 +28,7 @@ import { AsyncResult, Atom } from "effect/reactivity";
 import { describe, expect, it, vi } from "vite-plus/test";
 import { page, userEvent } from "vite-plus/test/browser";
 
-import { act, render, type Screen } from "../../../test/render";
+import { act, fakeTimers, render, type Screen } from "../../../test/render";
 import type { Project } from "../../types";
 
 type SessionResult = AsyncResult.AsyncResult<AuthSessionState, Error>;
@@ -69,9 +70,10 @@ vi.mock(import("@t3tools/client-runtime/state/session"), async (original) => {
 });
 vi.mock(import("~/state/environments"), async (original) => ({
   ...(await original()),
-  useEnvironments: (() => ({ environments })) as never,
+  useEnvironments: (() => ({ environments: useAtomValue(environmentsAtom) })) as never,
   readEnvironment: ((id: EnvironmentId) =>
-    environments.find((environment) => environment.environmentId === id) ?? null) as never,
+    appAtomRegistry.get(environmentsAtom).find((environment) => environment.environmentId === id) ??
+    null) as never,
   usePrimaryEnvironmentId: () => primaryId,
 }));
 vi.mock(import("~/state/entities"), async (original) => ({
@@ -158,9 +160,22 @@ const environments = [primaryId, remoteId].map((environmentId) => ({
   serverConfig: {
     keybindings: DEFAULT_RESOLVED_KEYBINDINGS,
     settings: DEFAULT_SERVER_SETTINGS,
-    environment: { platform: { machine: "server" }, capabilities: { projectOrganization: true } },
+    environment: {
+      platform: { machine: "server" },
+      capabilities: { projectOrganization: true, projectSnooze: true },
+    },
   },
 }));
+const environmentsAtom = Atom.make(environments).pipe(Atom.keepAlive);
+const setOffline = (offline: EnvironmentId | null) =>
+  appAtomRegistry.set(
+    environmentsAtom,
+    environments.map((environment) =>
+      environment.environmentId === offline
+        ? { ...environment, connection: { phase: "offline" } }
+        : environment,
+    ),
+  );
 const session = (scopes: ReadonlyArray<AuthEnvironmentScope>): AuthSessionState => ({
   authenticated: true,
   scopes,
@@ -184,9 +199,13 @@ function deferred<T>() {
 
 function setup() {
   vi.clearAllMocks();
-  state.sessions.clear();
-  for (const id of [primaryId, remoteId])
-    state.sessions.set(id, Atom.make<SessionResult>(writable()).pipe(Atom.keepAlive));
+  setOffline(null);
+  // Kept across tests: fake timers can drop the cleanup of a cached atom that reads them.
+  for (const id of [primaryId, remoteId]) {
+    if (!state.sessions.has(id))
+      state.sessions.set(id, Atom.make<SessionResult>(writable()).pipe(Atom.keepAlive));
+    appAtomRegistry.set(state.sessions.get(id)!, writable());
+  }
   state.projects = [primaryId, remoteId].map((environmentId) => ({
     id: ProjectId.make(`project-${environmentId}`),
     environmentId,
@@ -351,6 +370,158 @@ describe("project organization", () => {
       [primaryId, true],
       [remoteId, true],
     ]);
+  });
+
+  it("snoozes the project on every machine until it is woken by hand", async () => {
+    setup();
+    {
+      await using _awake = await mountPanel({ machine: primaryId });
+      await userEvent.click(page.getByRole("button", { name: "Snooze project" }));
+      await userEvent.click(page.getByRole("menuitem", { name: "Indefinitely" }));
+      await vi.waitFor(() => expect(state.update).toHaveBeenCalledTimes(2));
+    }
+    await using _snoozed = await mountPanel({ machine: primaryId });
+    await expect.element(page.getByText("Snoozed until you wake it.")).toBeVisible();
+    await userEvent.click(page.getByRole("button", { name: "Wake project" }));
+    await vi.waitFor(() => expect(state.update).toHaveBeenCalledTimes(4));
+    expect(
+      state.update.mock.calls.map(([request]) => [
+        request.environmentId,
+        request.input.snoozedUntil,
+      ]),
+    ).toEqual([
+      [primaryId, INDEFINITE_SNOOZE_UNTIL],
+      [remoteId, INDEFINITE_SNOOZE_UNTIL],
+      [primaryId, null],
+      [remoteId, null],
+    ]);
+  });
+
+  const snoozeProjects = (patches: Partial<Record<string, Partial<Project>>>) => {
+    state.projects = state.projects.map((project) => ({
+      ...project,
+      ...patches[project.environmentId],
+    }));
+  };
+  const writes = () =>
+    state.update.mock.calls.map(([request]) => [request.environmentId, request.input.snoozedUntil]);
+
+  it.each([
+    { name: "awake", primary: {} },
+    { name: "past its snooze", primary: { snoozedUntil: "2026-01-02T00:00:00.000Z" } },
+  ])("wakes only the snoozed checkout while the other is $name", async ({ primary }) => {
+    setup();
+    snoozeProjects({ primary, remote: { snoozedUntil: INDEFINITE_SNOOZE_UNTIL } });
+    await using _screen = await mountPanel();
+    await expect.element(page.getByText("Snoozed on 1 of 2 checkouts.")).toBeVisible();
+    await expect.element(page.getByRole("button", { name: "Snooze project" })).toBeVisible();
+    await userEvent.click(page.getByRole("button", { name: "Wake project" }));
+    await vi.waitFor(() => expect(writes()).toEqual([[remoteId, null]]));
+  });
+
+  it.each([
+    { name: "a minute later", wakesAt: "10:02:00", reconnectsAt: "10:03:00" },
+    { name: "in the same minute", wakesAt: "10:02:20", reconnectsAt: "10:02:30" },
+  ])(
+    "shows a checkout as awake when it reconnects $name after its snooze ran out",
+    async ({ wakesAt, reconnectsAt }) => {
+      setup();
+      const at = (time: string) => `2026-01-02T${time}.000Z`;
+      snoozeProjects({
+        primary: { snoozedUntil: INDEFINITE_SNOOZE_UNTIL },
+        remote: { snoozedUntil: at(wakesAt) },
+      });
+      setOffline(remoteId);
+      // The first render reads the clock.
+      using _timers = fakeTimers({ now: Date.parse(at("10:00:00")) });
+      await using _screen = await mountPanel();
+      await expect.element(page.getByText("Snoozed until you wake it.")).toBeVisible();
+
+      await act(() =>
+        vi.advanceTimersByTime(Date.parse(at(reconnectsAt)) - Date.parse(at("10:00:00"))),
+      );
+      await act(async () => setOffline(null));
+      await expect.element(page.getByText("Snoozed on 1 of 2 checkouts.")).toBeVisible();
+      await expect.element(page.getByRole("button", { name: "Snooze project" })).toBeVisible();
+      await userEvent.click(page.getByRole("button", { name: "Wake project" }));
+      await vi.waitFor(() => expect(writes()).toEqual([[primaryId, null]]));
+    },
+  );
+
+  it("leaves out of a wake a checkout whose snooze ran out since the last render", async () => {
+    setup();
+    snoozeProjects({
+      primary: { snoozedUntil: INDEFINITE_SNOOZE_UNTIL },
+      remote: { snoozedUntil: "2026-01-02T10:02:00.000Z" },
+    });
+    using _timers = fakeTimers({ now: Date.parse("2026-01-02T10:00:00.000Z") });
+    await using _screen = await mountPanel();
+    await expect.element(page.getByRole("button", { name: "Wake project" })).toBeVisible();
+    // A throttled tab: the clock moved on, its timers have not run yet.
+    vi.setSystemTime(Date.parse("2026-01-02T10:03:00.000Z"));
+    await userEvent.click(page.getByRole("button", { name: "Wake project" }));
+    await vi.waitFor(() => expect(writes()).toEqual([[primaryId, null]]));
+  });
+
+  it("still offers the wake that failed on one checkout, and retries only that one", async () => {
+    setup();
+    const snoozedUntil = INDEFINITE_SNOOZE_UNTIL;
+    snoozeProjects({ primary: { snoozedUntil }, remote: { snoozedUntil } });
+    const succeed = state.update.getMockImplementation()!;
+    state.update.mockImplementation(async (request) =>
+      request.environmentId === remoteId
+        ? AsyncResult.failure<void, Error>(Cause.fail(new Error("Host is busy.")))
+        : succeed(request),
+    );
+    {
+      await using _screen = await mountPanel();
+      await userEvent.click(page.getByRole("button", { name: "Wake project" }));
+      await vi.waitFor(() => expect(state.toast).toHaveBeenCalledOnce());
+    }
+    state.update.mockClear();
+    state.update.mockImplementation(succeed);
+    await using _retry = await mountPanel();
+    await userEvent.click(page.getByRole("button", { name: "Wake project" }));
+    await vi.waitFor(() => expect(writes()).toEqual([[remoteId, null]]));
+  });
+
+  it("leaves an archived checkout out of a snooze but wakes one that was snoozed", async () => {
+    setup();
+    snoozeProjects({ remote: { archivedAt: "2026-01-02T00:00:00.000Z" } });
+    {
+      await using _awake = await mountPanel();
+      await userEvent.click(page.getByRole("button", { name: "Snooze project" }));
+      await userEvent.click(page.getByRole("menuitem", { name: "Indefinitely" }));
+      await vi.waitFor(() => expect(writes()).toEqual([[primaryId, INDEFINITE_SNOOZE_UNTIL]]));
+    }
+    state.update.mockClear();
+    snoozeProjects({
+      primary: { archivedAt: "2026-01-02T00:00:00.000Z", snoozedUntil: null },
+      remote: { snoozedUntil: INDEFINITE_SNOOZE_UNTIL },
+    });
+    await using _archived = await mountPanel();
+    await expect.element(page.getByText("Snoozed until you wake it.")).toBeVisible();
+    await expect
+      .element(page.getByRole("button", { name: "Snooze project" }))
+      .not.toBeInTheDocument();
+    await userEvent.click(page.getByRole("button", { name: "Wake project" }));
+    await vi.waitFor(() => expect(writes()).toEqual([[remoteId, null]]));
+  });
+
+  it("offers no wake to a team host guest, whose host refuses project changes", async () => {
+    setup();
+    snoozeProjects({ remote: { snoozedUntil: INDEFINITE_SNOOZE_UNTIL } });
+    await grant(
+      remoteId,
+      AsyncResult.success({
+        ...session([AuthOrchestrationOperateScope]),
+        teamHost: { profile: "trusted-operator" },
+      } as unknown as AuthSessionState),
+    );
+    await using _screen = await mountPanel();
+    await expect
+      .element(page.getByRole("button", { name: "Wake project" }))
+      .not.toBeInTheDocument();
   });
 });
 

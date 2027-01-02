@@ -76,6 +76,22 @@ back. On mobile, both are in **Settings → Projects → Organize**.
 
 A project on several machines must have every machine connected to pin or archive it.
 
+## Snooze a project
+
+To quiet a whole project for a while, open **Settings → Projects** and pick a time under **Snooze**,
+or **Indefinitely** to keep it quiet until you wake it. On mobile, use **Settings → Projects →
+Organize → Snooze project**.
+
+Agents keep working in a snoozed project, but you get no completion notifications from it, and its
+threads do not settle on their own. A thread that needs your approval or an answer still notifies
+you. The project wakes at the time you chose, when you start a thread in it or send a message to
+one, or when you choose **Wake project** there or above the composer of one of its threads.
+
+On several machines, snoozing applies to the ones that are connected.
+Starting a thread or sending a message wakes the project only on that thread's machine, while
+**Wake project** wakes it on every connected machine where you are allowed to change the project. If
+one of them fails to wake, choose **Wake project** in the project's settings to try it again.
+
 ## Worktree branch names
 
 In **Settings → Worktrees → Worktree branch naming**, choose a static prefix,

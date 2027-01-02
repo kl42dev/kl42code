@@ -5,10 +5,16 @@ import {
   type PendingSubagentRequest,
   presentThreadShell,
 } from "@t3tools/client-runtime/state/models";
+import type { ProjectSnooze } from "@t3tools/client-runtime/state/project-grouping";
 import { isShownUnderParent } from "@t3tools/client-runtime/state/threads";
 import type { AnyRouter } from "@tanstack/react-router";
 import { parseThreadKey, threadKey } from "@t3tools/client-runtime/state/entities";
-import type { EnvironmentId, OrchestrationV2ThreadShell, ThreadId } from "@t3tools/contracts";
+import type {
+  EnvironmentId,
+  OrchestrationV2ShellSnapshot,
+  OrchestrationV2ThreadShell,
+  ThreadId,
+} from "@t3tools/contracts";
 import { monitorHoldsWakeCompletion } from "@t3tools/shared/orchestrationV2PendingBackgroundWork";
 import type { ClientSettings } from "@t3tools/contracts/settings";
 import * as Option from "effect/Option";
@@ -49,7 +55,11 @@ interface NotificationState extends ThreadNotificationObservation {
   readonly subagentRequest: PendingSubagentRequest | null;
   readonly thread: EnvironmentThreadShell;
   readonly status: SidebarThreadStatus;
+  readonly project: ProjectSnooze | null;
 }
+
+const isStateSnoozed = (state: NotificationState) =>
+  isSnoozedForNotification(state.thread, state.completedAt, Date.now(), state.project);
 
 type ToastId = ReturnType<typeof toastManager.add>;
 
@@ -238,10 +248,11 @@ export function startThreadNotifications(
   const observeThreads = (
     environmentId: EnvironmentId,
     entry: WatchedEnvironment,
-    threads: ReadonlyArray<OrchestrationV2ThreadShell>,
+    { threads, projects }: OrchestrationV2ShellSnapshot,
   ) => {
     const previous = entry.previous;
     const next = new Map<ThreadId, NotificationState>();
+    const projectsById = new Map(projects.map((project) => [project.id, project]));
     // A parent here also hears of what its tasks on linked environments ask.
     const subagentRequests = registry.get(
       environmentThreadShells.pendingSubagentRequestsAtom(environmentId),
@@ -260,10 +271,13 @@ export function startThreadNotifications(
       }
       const prior = previous.get(rawThread.id);
       const subagentRequest = subagentRequests.get(rawThread.id) ?? null;
+      const project = projectsById.get(rawThread.projectId) ?? null;
       if (
         !entry.reconnecting &&
         prior?.raw === rawThread &&
-        prior.subagentRequest === subagentRequest
+        prior.subagentRequest === subagentRequest &&
+        prior.project?.snoozedUntil === project?.snoozedUntil &&
+        prior.project?.snoozedAt === project?.snoozedAt
       ) {
         next.set(rawThread.id, prior);
         continue;
@@ -294,6 +308,7 @@ export function startThreadNotifications(
         subagentRequest,
         thread,
         status,
+        project,
         attention,
         requestId,
         settled,
@@ -306,12 +321,11 @@ export function startThreadNotifications(
     entry.reconnecting = false;
     entry.previous = next;
     entry.gate.retain(new Set(next.keys()));
-    const now = Date.now();
     for (const [prior, state] of changed) {
       entry.gate.observe(state.thread.id, prior, state, {
         archived: state.thread.archivedAt !== null,
         quiet: state.raw.latestRunStopRequested === true,
-        snoozed: isSnoozedForNotification(state.thread, state.completedAt, now),
+        snoozed: isStateSnoozed(state),
       });
     }
   };
@@ -321,21 +335,24 @@ export function startThreadNotifications(
       previous: new Map(),
       reconnecting: false,
       unsubscribe: () => {},
-      gate: createThreadNotificationGate<ThreadId>((threadId, kind) => {
-        const state = entry.previous.get(threadId);
-        if (state) present(environmentId, state, kind);
-      }),
+      gate: createThreadNotificationGate<ThreadId>(
+        (threadId, kind) => {
+          const state = entry.previous.get(threadId);
+          if (state) present(environmentId, state, kind);
+        },
+        (threadId) => {
+          const state = entry.previous.get(threadId);
+          return state !== undefined && isStateSnoozed(state);
+        },
+      ),
     };
-    let threads: ReadonlyArray<OrchestrationV2ThreadShell> | null = null;
+    let snapshot: OrchestrationV2ShellSnapshot | null = null;
     const unsubscribeShell = registry.subscribe(
       environmentShell.stateValueAtom(environmentId),
       (shell) => {
-        threads =
-          shell.status === "live" && Option.isSome(shell.snapshot)
-            ? shell.snapshot.value.threads
-            : null;
-        if (threads !== null) {
-          observeThreads(environmentId, entry, threads);
+        snapshot = shell.status === "live" ? Option.getOrNull(shell.snapshot) : null;
+        if (snapshot !== null) {
+          observeThreads(environmentId, entry, snapshot);
           return;
         }
         entry.reconnecting = true;
@@ -344,7 +361,7 @@ export function startThreadNotifications(
       { immediate: true },
     );
     const reobserve = () => {
-      if (threads !== null) observeThreads(environmentId, entry, threads);
+      if (snapshot !== null) observeThreads(environmentId, entry, snapshot);
     };
     const unsubscribeRequests = registry.subscribe(
       environmentThreadShells.pendingSubagentRequestsAtom(environmentId),

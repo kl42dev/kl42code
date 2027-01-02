@@ -1,3 +1,4 @@
+import type { ProjectSnooze } from "@t3tools/client-runtime/state/project-grouping";
 import {
   effectiveSnoozed,
   type ThreadSnoozeShell,
@@ -22,22 +23,33 @@ export interface ThreadNotificationObservation {
 export const RELEASED_COMPLETION_GRACE_MS = 5_000;
 
 /**
- * Whether completion notifications are suppressed by snooze. A completion that landed
- * during the snooze stays suppressed even when its update is processed after the wake.
+ * Whether completion notifications are suppressed by the thread's or its project's snooze. A
+ * completion that landed during the snooze stays suppressed even when processed after the wake.
  */
 export function isSnoozedForNotification(
   thread: ThreadSnoozeShell,
   completedAt: number | null,
   now: number,
+  project: ProjectSnooze | null = null,
 ): boolean {
-  if (effectiveSnoozed(thread, { now: new Date(now).toISOString() })) return true;
+  if (effectiveSnoozed(thread, { now: new Date(now).toISOString(), project })) return true;
   if (completedAt === null) return false;
-  if (thread.snoozedAt != null && completedAt < Date.parse(thread.snoozedAt)) return false;
-  return effectiveSnoozed(thread, { now: new Date(completedAt).toISOString() });
+  const landedIn = (snooze: ProjectSnooze) =>
+    (snooze.snoozedAt == null || completedAt >= Date.parse(snooze.snoozedAt)) &&
+    effectiveSnoozed(
+      { ...thread, snoozedUntil: snooze.snoozedUntil ?? null, snoozedAt: snooze.snoozedAt ?? null },
+      { now: new Date(completedAt).toISOString() },
+    );
+  return (
+    landedIn({ snoozedUntil: thread.snoozedUntil, snoozedAt: thread.snoozedAt }) ||
+    (project !== null && landedIn(project))
+  );
 }
 
 export function createThreadNotificationGate<Key>(
   notify: (key: Key, kind: ThreadNotificationKind) => void,
+  /** Asked again when a waiting completion is due. */
+  isSnoozed: (key: Key) => boolean = () => false,
 ) {
   // The newest completion already notified, or deliberately skipped.
   const handled = new Map<Key, number>();
@@ -50,7 +62,7 @@ export function createThreadNotificationGate<Key>(
     const timer = setTimeout(() => {
       releases.delete(key);
       handled.set(key, at);
-      notify(key, "completion");
+      if (!isSnoozed(key)) notify(key, "completion");
     }, RELEASED_COMPLETION_GRACE_MS);
     releases.set(key, { at, timer });
   };

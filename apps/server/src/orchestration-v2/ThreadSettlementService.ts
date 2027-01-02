@@ -161,7 +161,9 @@ function pullRequestSettles(
 export function isAutoSettlementCandidate(
   thread: Omit<ProjectionStore.ProjectionSettlementCandidate, "latestUserAuthoredMessageAt">,
   nowMs: number,
+  project?: ProjectStore.ProjectSnooze | undefined,
 ): boolean {
+  if (ProjectStore.isProjectSnoozed(project, nowMs)) return false;
   if (thread.archivedAt !== null || thread.settledOverride !== null) return false;
   if (thread.pinnedAt != null || thread.autoSettleDisabledAt != null) return false;
   if (thread.pendingRuntimeRequest !== null) return false;
@@ -175,6 +177,23 @@ export function isAutoSettlementCandidate(
   if (threadHasQueuedTurnStart(thread, nowMs)) return false;
   // Interrupted runs must keep the same snooze protection the sidebar shows.
   return !isSnoozed(thread, nowMs);
+}
+
+/** Whether the project's snooze hides this thread; one that needs the user since then shows anyway. */
+export function isSnoozedByProject(
+  thread: Parameters<typeof isSnoozed>[0],
+  project: ProjectStore.ProjectSnooze,
+  nowMs: number,
+): boolean {
+  if (project.snoozedUntil == null) return false;
+  return isSnoozed(
+    {
+      ...thread,
+      snoozedUntil: DateTime.makeUnsafe(project.snoozedUntil),
+      snoozedAt: project.snoozedAt == null ? null : DateTime.makeUnsafe(project.snoozedAt),
+    },
+    nowMs,
+  );
 }
 
 /** Match client effectiveSnoozed so agents and sidebar agree. */
@@ -217,6 +236,7 @@ export function resolveAutoSettlementAt(input: {
   readonly autoSettleAfterDays: number | null;
   readonly autoSettleOnMerge: boolean;
   readonly autoSettleKeepPullRequests?: boolean;
+  readonly project?: ProjectStore.StoredProjectShell | undefined;
 }): DateTime.Utc | null {
   const { thread } = input;
   let pullRequest = input.pullRequest;
@@ -240,7 +260,7 @@ export function resolveAutoSettlementAt(input: {
             closedAt: latest.snapshot.closedAt ?? null,
           };
   }
-  if (!isAutoSettlementCandidate(thread, input.nowMs)) return null;
+  if (!isAutoSettlementCandidate(thread, input.nowMs, input.project)) return null;
   const activityAtMs = threadActivityAtMs(thread);
   if (pullRequest !== null && pullRequestSettles(thread, pullRequest, input.autoSettleOnMerge)) {
     return DateTime.makeUnsafe(activityAtMs);
@@ -252,11 +272,16 @@ export function resolveAutoSettlementAt(input: {
     thread.branchPullRequest != null;
   if (input.autoSettleKeepPullRequests === true && hasPullRequest) return null;
   if (input.autoSettleAfterDays === null) return null;
-  const snoozedUntilMs = toMillis(thread.snoozedUntil);
-  const timerWakeAtMs =
-    snoozedUntilMs !== null && snoozedUntilMs <= input.nowMs ? snoozedUntilMs : null;
+  const elapsed = (wakeAtMs: number | null) =>
+    wakeAtMs !== null && wakeAtMs <= input.nowMs ? wakeAtMs : null;
+  const projectWakeAt = ProjectStore.projectSnoozeWakeAt(input.project, input.nowMs);
   const inactivityAtMs =
-    latestMillis([activityAtMs, toMillis(thread.lastSnoozeWakeAt), timerWakeAtMs]) ?? activityAtMs;
+    latestMillis([
+      activityAtMs,
+      toMillis(thread.lastSnoozeWakeAt),
+      elapsed(toMillis(thread.snoozedUntil)),
+      projectWakeAt === null ? null : Date.parse(projectWakeAt),
+    ]) ?? activityAtMs;
   return inactivityAtMs < input.nowMs - input.autoSettleAfterDays * DAY_MS
     ? DateTime.makeUnsafe(inactivityAtMs)
     : null;
@@ -363,12 +388,14 @@ export const make = Effect.gen(function* () {
     const candidates = threads.filter(
       (thread) =>
         (automaticSettlementEnabled || thread.lineage.relationshipToParent === "subagent") &&
-        isAutoSettlementCandidate(thread, nowMs),
+        isAutoSettlementCandidate(thread, nowMs, projects.get(thread.projectId)),
     );
 
     // Runs per candidate thread, thousands per sweep on busy servers; the sweep owns the span.
     const settleThread = Effect.fnUntraced(
       function* (thread: (typeof candidates)[number], pullRequest: SettlementPullRequest | null) {
+        const project = projects.get(thread.projectId);
+        const projectWakeAt = ProjectStore.projectSnoozeWakeAt(project, nowMs);
         if (thread.lineage.relationshipToParent === "subagent") {
           if (yield* terminals.hasActiveSubprocess({ threadId: thread.id })) return null;
           // The store returns a subagent only once its parent is done, so it
@@ -379,6 +406,7 @@ export const make = Effect.gen(function* () {
             commandId: CommandId.make(`server:auto-settle:${thread.id}:${uuid}`),
             threadId: thread.id,
             snapshotAt: thread.updatedAt,
+            projectWakeAt,
           });
           return null;
         }
@@ -390,6 +418,7 @@ export const make = Effect.gen(function* () {
         const decisionNow = yield* DateTime.now;
         const settledAt = resolveAutoSettlementAt({
           thread,
+          project,
           pullRequest,
           nowMs: DateTime.toEpochMillis(decisionNow),
           autoSettleAfterDays: currentSettings.sidebarAutoSettleAfterDays,
@@ -405,6 +434,7 @@ export const make = Effect.gen(function* () {
           commandId: CommandId.make(`server:auto-settle:${thread.id}:${uuid}`),
           threadId: thread.id,
           snapshotAt: thread.updatedAt,
+          projectWakeAt,
           settledAt,
         });
         return null;
@@ -430,6 +460,7 @@ export const make = Effect.gen(function* () {
         // Skip no-op decisions; actual settlement still reads fresh settings before dispatch.
         const settledAt = resolveAutoSettlementAt({
           thread,
+          project: projects.get(thread.projectId),
           pullRequest: null,
           nowMs,
           autoSettleAfterDays: projectSettings.sidebarAutoSettleAfterDays,
@@ -509,6 +540,7 @@ export const make = Effect.gen(function* () {
         return (
           resolveAutoSettlementAt({
             thread,
+            project: projects.get(thread.projectId),
             pullRequest,
             nowMs: DateTime.toEpochMillis(decisionNow),
             autoSettleAfterDays: settings.sidebarAutoSettleAfterDays,

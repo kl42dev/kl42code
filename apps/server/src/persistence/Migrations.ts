@@ -137,6 +137,7 @@ import Migration0135 from "./Migrations/135_IssueTrackerAccounts.ts";
 import Migration0136 from "./Migrations/136_OrchestrationRosterAndLaunchNotices.ts";
 import Migration0137 from "./Migrations/137_TeamHostFullAccess.ts";
 import Migration0138 from "./Migrations/138_LiveWindowReadIndexes.ts";
+import Migration0139 from "./Migrations/139_ProjectionProjectsSnoozed.ts";
 
 const migrationEntries = [
   [1, "OrchestrationEvents", Migration0001],
@@ -267,6 +268,7 @@ const migrationEntries = [
   [136, "OrchestrationRosterAndLaunchNotices", Migration0136],
   [137, "TeamHostFullAccess", Migration0137],
   [138, "LiveWindowReadIndexes", Migration0138],
+  [139, "ProjectionProjectsSnoozed", Migration0139],
 ] as const;
 
 export const migrationManifest = migrationEntries.map(([id, name]) => [id, name] as const);

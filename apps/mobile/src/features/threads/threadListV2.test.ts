@@ -2311,3 +2311,28 @@ describe("buildChatThreadListV2Items settled and snoozed state", () => {
     expect(built.contentOnlyThreadKeys.has(firstMatchKey)).toBe(false);
   });
 });
+
+it("keeps new requests and search matches visible when a project sleeps, then restores its pins", () => {
+  const ordinary = makeThread({ id: ThreadId.make("ordinary"), title: "Ordinary", pinnedAt: NOW });
+  const approval = makeThread({
+    id: ThreadId.make("approval"),
+    title: "Approval",
+    hasPendingApprovals: true,
+    projectId: ordinary.projectId,
+  });
+  const until = "2026-06-02T00:00:12.000Z";
+  const projectByKey = new Map([
+    [`${environmentId}:${ordinary.projectId}`, { snoozedUntil: until, snoozedAt: NOW }],
+  ]);
+  const list = (now: string, searchQuery = "") =>
+    buildThreadListV2Items({
+      threads: [ordinary, approval],
+      environmentId,
+      now,
+      searchQuery,
+      projectByKey,
+    }).items.map((row) => row.thread.id);
+  expect(list(NOW)).toEqual([approval.id]);
+  expect(list(NOW, "Ordinary")).toEqual([ordinary.id]);
+  expect(list(until)).toEqual([ordinary.id, approval.id]);
+});

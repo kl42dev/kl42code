@@ -44,6 +44,10 @@ export const ProjectRow = Schema.Struct({
   trackedFolders: ProjectTrackedFolders,
   pinnedAt: Schema.NullOr(IsoDateTime),
   archivedAt: Schema.NullOr(IsoDateTime),
+  snoozedUntil: Schema.NullOr(IsoDateTime),
+  snoozedAt: Schema.NullOr(IsoDateTime),
+  /** Server-only: the settlement floor after a hand wake, which clears both fields above. */
+  lastSnoozeWakeAt: Schema.NullOr(IsoDateTime),
   createdAt: IsoDateTime,
   updatedAt: IsoDateTime,
   deletedAt: Schema.NullOr(IsoDateTime),
@@ -60,7 +64,11 @@ const ProjectDbRow = Schema.Struct({
   trackedFolders: Schema.fromJsonString(ProjectTrackedFolders),
 });
 
-function toShell(row: ProjectRow): OrchestrationProjectShell {
+/** `lastSnoozeWakeAt` stays on the server: the wire schema drops it. */
+export type StoredProjectShell = OrchestrationProjectShell &
+  Partial<Pick<ProjectRow, "lastSnoozeWakeAt">>;
+
+function toShell(row: ProjectRow): StoredProjectShell {
   return {
     id: row.projectId,
     title: row.title,
@@ -76,9 +84,29 @@ function toShell(row: ProjectRow): OrchestrationProjectShell {
     trackedFolders: row.trackedFolders,
     pinnedAt: row.pinnedAt,
     archivedAt: row.archivedAt,
+    snoozedUntil: row.snoozedUntil,
+    snoozedAt: row.snoozedAt,
+    lastSnoozeWakeAt: row.lastSnoozeWakeAt,
     createdAt: row.createdAt,
     updatedAt: row.updatedAt,
   };
+}
+
+export type ProjectSnooze = Pick<OrchestrationProjectShell, "snoozedUntil" | "snoozedAt">;
+
+export function isProjectSnoozed(project: ProjectSnooze | undefined, nowMs: number): boolean {
+  return project?.snoozedUntil != null && Date.parse(project.snoozedUntil) > nowMs;
+}
+
+/** When the project's last snooze ended, by hand or by running out; null if none has. */
+export function projectSnoozeWakeAt(
+  project: Pick<StoredProjectShell, "snoozedUntil" | "lastSnoozeWakeAt"> | undefined,
+  nowMs: number,
+): string | null {
+  const wokeAt = project?.lastSnoozeWakeAt ?? null;
+  const expiredAt = project?.snoozedUntil ?? null;
+  if (expiredAt === null || Date.parse(expiredAt) > nowMs) return wokeAt;
+  return wokeAt === null || Date.parse(expiredAt) > Date.parse(wokeAt) ? expiredAt : wokeAt;
 }
 
 export class ProjectStoreV2 extends Context.Service<
@@ -105,7 +133,7 @@ export class ProjectStoreV2 extends Context.Service<
     readonly listShells: (options?: {
       readonly projectIds?: ReadonlyArray<ProjectId>;
       readonly workspaceRoots?: ReadonlyArray<string>;
-    }) => Effect.Effect<ReadonlyArray<OrchestrationProjectShell>, ProjectStoreV2Error>;
+    }) => Effect.Effect<ReadonlyArray<StoredProjectShell>, ProjectStoreV2Error>;
   }
 >()("t3/orchestration-v2/ProjectStore/ProjectStoreV2") {}
 
@@ -138,6 +166,9 @@ export const make = Effect.gen(function* () {
         tracked_folders_json AS "trackedFolders",
         pinned_at AS "pinnedAt",
         archived_at AS "archivedAt",
+        snoozed_until AS "snoozedUntil",
+        snoozed_at AS "snoozedAt",
+        last_snooze_wake_at AS "lastSnoozeWakeAt",
         created_at AS "createdAt",
         updated_at AS "updatedAt",
         deleted_at AS "deletedAt"
@@ -175,6 +206,9 @@ export const make = Effect.gen(function* () {
             tracked_folders_json,
             pinned_at,
             archived_at,
+            snoozed_until,
+            snoozed_at,
+            last_snooze_wake_at,
             created_at,
             updated_at,
             deleted_at
@@ -193,6 +227,9 @@ export const make = Effect.gen(function* () {
             ${encoded.trackedFolders},
             ${encoded.pinnedAt},
             ${encoded.archivedAt},
+            ${encoded.snoozedUntil},
+            ${encoded.snoozedAt},
+            ${encoded.lastSnoozeWakeAt},
             ${encoded.createdAt},
             ${encoded.updatedAt},
             ${encoded.deletedAt}
@@ -215,6 +252,9 @@ export const make = Effect.gen(function* () {
             tracked_folders_json = excluded.tracked_folders_json,
             pinned_at = excluded.pinned_at,
             archived_at = excluded.archived_at,
+            snoozed_until = excluded.snoozed_until,
+            snoozed_at = excluded.snoozed_at,
+            last_snooze_wake_at = excluded.last_snooze_wake_at,
             created_at = excluded.created_at,
             updated_at = excluded.updated_at,
             deleted_at = excluded.deleted_at
@@ -268,6 +308,9 @@ export const make = Effect.gen(function* () {
           trackedFolders: payload.trackedFolders ?? [],
           pinnedAt: null,
           archivedAt: null,
+          snoozedUntil: null,
+          snoozedAt: null,
+          lastSnoozeWakeAt: null,
           createdAt: payload.createdAt,
           updatedAt: payload.updatedAt,
           deletedAt: null,
@@ -301,6 +344,19 @@ export const make = Effect.gen(function* () {
         ...(payload.trackedFolders === undefined ? {} : { trackedFolders: payload.trackedFolders }),
         ...(payload.pinnedAt === undefined ? {} : { pinnedAt: payload.pinnedAt }),
         ...(payload.archivedAt === undefined ? {} : { archivedAt: payload.archivedAt }),
+        ...(payload.snoozedUntil === undefined
+          ? {}
+          : {
+              snoozedUntil: payload.snoozedUntil,
+              snoozedAt: payload.snoozedAt ?? null,
+              ...(payload.snoozedUntil === null && row.snoozedUntil !== null
+                ? {
+                    lastSnoozeWakeAt: isProjectSnoozed(row, Date.parse(payload.updatedAt))
+                      ? payload.updatedAt
+                      : projectSnoozeWakeAt(row, Date.parse(payload.updatedAt)),
+                  }
+                : {}),
+            }),
         updatedAt: payload.updatedAt,
       }).pipe(mapError("apply"));
     },

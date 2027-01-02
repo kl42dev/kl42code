@@ -100,6 +100,7 @@ const group: SidebarProjectSnapshot = {
   remoteEnvironmentLabels: [server.label, laptop.label],
   pinned: false,
   archived: false,
+  snoozedUntil: null,
 };
 const project = resolveSettingsScope({ project: group.projectKey }, [group], environments);
 const checkout = resolveSettingsScope(

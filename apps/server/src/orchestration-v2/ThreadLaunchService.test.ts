@@ -194,7 +194,14 @@ function makeHarness(options: HarnessOptions = {}) {
   );
   const layerOutbox = EffectOutbox.layer.pipe(Layer.provide(layerDatabase));
   const layerRecovery = ProviderRuntimeRecovery.layer.pipe(
-    Layer.provide(Layer.mergeAll(layerOrchestrator, layerServerSettings, IdAllocator.layer)),
+    Layer.provide(
+      Layer.mergeAll(
+        layerOrchestrator,
+        layerServerSettings,
+        IdAllocator.layer,
+        ProjectStore.layer.pipe(Layer.provide(layerDatabase)),
+      ),
+    ),
   );
   const createWorktree = vi.fn(
     options.createWorktree ??
@@ -341,6 +348,9 @@ function makeHarness(options: HarnessOptions = {}) {
               scripts: project.scripts,
               trackedFolders: [],
               pinnedAt: null,
+              snoozedUntil: null,
+              snoozedAt: null,
+              lastSnoozeWakeAt: null,
               archivedAt: null,
               createdAt: project.createdAt,
               updatedAt: project.updatedAt,

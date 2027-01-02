@@ -35,6 +35,7 @@ import * as ProjectionStore from "./ProjectionStore.ts";
 import * as EventSink from "./EventSink.ts";
 import * as EventStore from "./EventStore.ts";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
+import * as ProjectStore from "./ProjectStore.ts";
 import * as ProviderRuntimeRecovery from "./ProviderRuntimeRecoveryService.ts";
 import { restartContinuationRun } from "./RestartContinuation.ts";
 
@@ -48,6 +49,7 @@ const layerRecoveryTest = ProviderRuntimeRecovery.layer.pipe(
         Layer.mergeAll(
           EventStore.layer,
           ProjectionStore.layer,
+          ProjectStore.layer,
           EffectOutbox.layer,
           IdAllocator.layer,
         ).pipe(Layer.provideMerge(SqlitePersistence.layerMemory)),

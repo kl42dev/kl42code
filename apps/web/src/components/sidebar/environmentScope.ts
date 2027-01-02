@@ -1,5 +1,11 @@
 import {
+  sidebarThreadInGroup,
+  type SidebarGroupsState,
+} from "@t3tools/client-runtime/state/sidebar-groups";
+import {
+  effectiveProjectSnoozed,
   isPickableProjectMember,
+  projectsSnoozedUntil,
   selectGroupDefaultProject,
 } from "@t3tools/client-runtime/state/project-grouping";
 import { shouldHideScratchProjectInCodeView } from "@t3tools/client-runtime/state/chat-mode";
@@ -104,6 +110,7 @@ export function sidebarProjectOnEnvironment(
   return {
     ...group,
     ...target,
+    snoozedUntil: projectsSnoozedUntil(members),
     memberProjects: members,
     memberProjectRefs: group.memberProjectRefs.filter((ref) => ref.environmentId === environmentId),
   };
@@ -144,4 +151,29 @@ export function resolveSidebarNewThreadProjectRef(input: {
   return shouldCreateNewThreadInCurrentProject(shiftKey, openGroups.length, projectGroupCount)
     ? resolveThreadActionProjectRef(threadContext)
     : null;
+}
+
+export function snoozedSidebarProjects(
+  projects: readonly SidebarProjectSnapshot[],
+  input: {
+    readonly environmentId: EnvironmentId | null;
+    readonly groups: SidebarGroupsState | null;
+    readonly focusedId: string | null;
+    readonly now: string;
+  },
+) {
+  return projects.filter((group) =>
+    group.memberProjects.some(
+      (member) =>
+        (input.environmentId === null || member.environmentId === input.environmentId) &&
+        effectiveProjectSnoozed(member, input) &&
+        (!input.groups ||
+          !input.focusedId ||
+          sidebarThreadInGroup(
+            input.groups,
+            { environmentId: member.environmentId, projectId: member.id },
+            input.focusedId,
+          )),
+    ),
+  );
 }

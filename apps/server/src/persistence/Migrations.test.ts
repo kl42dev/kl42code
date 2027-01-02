@@ -129,7 +129,10 @@ describe("runMigrations", () => {
           ON orchestration_v2_projection_run_attempts(thread_id, root_node_id)
           WHERE status IN ('pending','starting','running','waiting')
         `;
-        assert.deepStrictEqual(yield* runMigrations(), [[138, "LiveWindowReadIndexes"]]);
+        assert.deepStrictEqual(yield* runMigrations(), [
+          [138, "LiveWindowReadIndexes"],
+          [139, "ProjectionProjectsSnoozed"],
+        ]);
         assert.deepStrictEqual(
           yield* existingIndexes,
           expectedIndexes.map((name) => ({ name })),
@@ -296,6 +299,7 @@ describe("runMigrations", () => {
               [136, "OrchestrationRosterAndLaunchNotices"],
               [137, "TeamHostFullAccess"],
               [138, "LiveWindowReadIndexes"],
+              [139, "ProjectionProjectsSnoozed"],
             ],
           );
           if (from === 128 || from === 129 || from === 130) {

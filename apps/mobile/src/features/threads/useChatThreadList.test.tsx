@@ -1,3 +1,4 @@
+import { buildHomeProjectScopes } from "../home/homeThreadList";
 import { SIDEBAR_UNGROUPED_ID } from "@t3tools/client-runtime/state/sidebar-groups";
 import { asLaunchingThread } from "@t3tools/client-runtime/state/thread-inbox";
 import { act, useLayoutEffect } from "react";
@@ -327,6 +328,8 @@ function modeListHarness() {
     readonly threads?: typeof threads;
     readonly workingShelfEnabled?: boolean;
     readonly focused?: boolean;
+    readonly projectUntil?: string;
+    readonly now?: string;
     readonly teamScope?: TeamScope;
   };
   const everywhere: TeamScope = { team: null, includes: () => true, settled: true };
@@ -338,13 +341,21 @@ function modeListHarness() {
     );
   }
   function Inner(props: ProbeProps) {
+    const selectedProjects = props.projectUntil
+      ? [scratchProject, { ...codeProject, snoozedUntil: props.projectUntil }]
+      : projects;
     const result = useMobileModeThreadList({
+      projectScopes: buildHomeProjectScopes({
+        projects: selectedProjects,
+        environmentId: null,
+        projectGroupingMode: "repository",
+      }),
       teamScope: props.teamScope ?? everywhere,
       sidebarMode: props.mode,
       savedConnections,
       showChatEnvironmentBadge: false,
       threads: props.threads ?? (props.hasLiveChat ? threads : [codeThread]),
-      projects,
+      projects: selectedProjects,
       pendingTasks: props.pendingTasks ?? [],
       classificationContext:
         props.connected === false
@@ -364,13 +375,13 @@ function modeListHarness() {
       queuedThreadKeys: emptySet,
       settledVisibleCount: 25,
       onShowMoreCodeSettled: () => {},
-      now: "2026-11-22T12:00:00.000Z",
+      now: props.now ?? "2026-11-22T12:00:00.000Z",
       pendingOrder: null,
       shelfPreferencesLoaded: true,
       workingShelfEnabled: props.workingShelfEnabled ?? false,
       workingShelfExpanded: false,
-      snoozedShelfExpanded: false,
-      settledShelfExpanded: false,
+      snoozedShelfExpanded: !!props.projectUntil,
+      settledShelfExpanded: !!props.projectUntil,
       selectedThreadKey: null,
       sidebarGroups: props.focused
         ? { groups: [{ id: "ops", name: "Ops" }], assignments: {} }
@@ -411,6 +422,59 @@ function modeListHarness() {
 
 it("counts collapsed snoozed and working shelves in group focus", async () => {
   using list = modeListHarness();
+  const projectUntil = "2026-11-22T12:00:10.000Z";
+  const scopes = vi.mocked(olderSettledThreads.shelfAtom).mockClear();
+  const before = "2026-11-01T00:00:00.000Z";
+  const history = (status: "ready" | "pending") =>
+    Atom.make(
+      new Map([
+        [
+          list.envId,
+          {
+            older: {
+              before,
+              beforeMs: Date.parse(before),
+              counts: new Map([[list.codeThread.projectId, 400]]),
+            },
+            pages: { reads: [], frontier: { settledAt: before }, status },
+          },
+        ],
+      ]),
+    );
+  const first = history("ready");
+  const pending = history("pending");
+  const empty = Atom.make<ReadonlyMap<EnvironmentId, OlderSettledShelfEnvironment>>(new Map());
+  scopes.mockImplementation((entries) =>
+    entries.length === 0 ? empty : entries.some((entry) => entry.pages > 0) ? pending : first,
+  );
+  await list.render({ mode: "code", projectUntil });
+  expect(list.rows().some((row) => row.type === "v2-settled-shelf")).toBe(false);
+  await list.render({ mode: "code", focused: true, projectUntil });
+  expect(scopes.mock.calls.flatMap(([entries]) => entries)).toEqual([]);
+  expect(list.rows().map((row) => row.type)).toEqual([
+    "v2-group",
+    "v2-snoozed-shelf",
+    "v2-project",
+  ]);
+  expect(list.focusEmpty()).toBe(false);
+  await list.render({
+    mode: "code",
+    projectUntil,
+    teamScope: { team: null, includes: () => false, settled: true },
+  });
+  expect(list.rows()).toHaveLength(0);
+  scopes.mockClear();
+  await list.render({ mode: "code", projectUntil, now: projectUntil });
+  expect(scopes.mock.calls.flatMap(([entries]) => entries)).toContainEqual({
+    scope: { environmentId: list.envId, projectIds: [list.codeThread.projectId] },
+    pages: 0,
+  });
+  expect(scopes.mock.calls.flatMap(([entries]) => entries).some((entry) => entry.pages === 1)).toBe(
+    true,
+  );
+  expect(list.rows().find((row) => row.type === "v2-settled-shelf")).toMatchObject({ count: 400 });
+  scopes.mockReturnValue(empty);
+  expect(list.ids()).toEqual([list.codeThread.id]);
   const member = {
     ...list.codeThread,
     snoozedAt: "2026-11-22T12:00:00.000Z",

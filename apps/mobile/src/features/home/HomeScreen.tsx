@@ -1,3 +1,4 @@
+import { SidebarProjectSnooze } from "../threads/SidebarProjectSnooze";
 import { useGT, useMessages } from "gt-react-native";
 
 import { useContentTopInset } from "../../components/ui/useBarInset";
@@ -417,7 +418,7 @@ function HomeThreadList(props: HomeScreenProps) {
     toggleSnoozedShelf,
     toggleWorkingShelf,
   } = useThreadListV2ShelfPreferences();
-  const now = useThreadListNow(props.threads);
+  const now = useThreadListNow([...props.threads, ...projects]);
   const listEnvironments = useAtomValue(threadListEnvironmentsAtom);
   const {
     providersByEnvironmentId,
@@ -446,6 +447,7 @@ function HomeThreadList(props: HomeScreenProps) {
     searchMatches: threadSearchMatchByKey,
     environmentLabelFor,
   } = useMobileModeThreadList({
+    projectScopes,
     teamScope: props.teamScope,
     sidebarMode: props.sidebarMode,
     savedConnections: props.savedConnectionsById,
@@ -592,6 +594,7 @@ function HomeThreadList(props: HomeScreenProps) {
         />
       );
     }
+    if (item.type === "v2-project") return <SidebarProjectSnooze scope={item.scope} shelf />;
     if (item.type === "v2-snoozed-shelf") {
       return (
         <ThreadListV2SnoozedShelfHeader
@@ -794,6 +797,7 @@ function HomeThreadList(props: HomeScreenProps) {
   const v2ListHeader = (
     <>
       {listHeader}
+      {!isChatMode && v2ScopedProjectGroup && <SidebarProjectSnooze scope={v2ScopedProjectGroup} />}
       <HomeChatHeader
         mode={props.sidebarMode}
         onModeChange={props.onSidebarModeChange}

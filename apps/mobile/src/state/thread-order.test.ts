@@ -1,3 +1,4 @@
+import { environmentProjects } from "./projects";
 import type { EnvironmentThreadShell } from "@t3tools/client-runtime/state/shell";
 import {
   assignSidebarThreads,
@@ -23,6 +24,10 @@ import { steadyNavigationThreadShellsAtom } from "./threads";
 vi.mock("./atom-registry", async () => {
   const { AtomRegistry } = await import("effect/reactivity");
   return { appAtomRegistry: AtomRegistry.make() };
+});
+vi.mock("./projects", async () => {
+  const { Atom } = await import("effect/reactivity");
+  return { environmentProjects: { projectsAtom: Atom.make([]).pipe(Atom.keepAlive) } };
 });
 vi.mock("./threads", async () => {
   const { Atom } = await import("effect/reactivity");
@@ -109,6 +114,24 @@ describe("shared mobile pending move", () => {
     expect(move.isPending()).toBe(false);
   });
 
+  it("releases the move when a project snooze removes its rows", () => {
+    const { rows, start } = fixture();
+    const move = start();
+    const atom = environmentProjects.projectsAtom as Atom.Writable<unknown, unknown>;
+    try {
+      appAtomRegistry.set(atom, [
+        {
+          id: rows[0]!.projectId,
+          environmentId: rows[0]!.environmentId,
+          snoozedUntil: "9999-12-31T23:59:59.999Z",
+        },
+      ]);
+      expect(appAtomRegistry.get(pendingThreadOrderAtom)).toBeNull();
+    } finally {
+      move.cancel();
+      appAtomRegistry.set(atom, []);
+    }
+  });
   it("keeps a move when threads outside its team change", () => {
     const { rows, start } = fixture();
     const move = start();

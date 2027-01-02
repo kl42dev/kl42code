@@ -1,3 +1,4 @@
+import { environmentProjects } from "../../state/projects";
 import { errorDisplayMessage } from "@t3tools/client-runtime/errors";
 import type { ThreadMoveDestination } from "../threads/threadOrder";
 import type { EnvironmentThreadShell } from "@t3tools/client-runtime/state/shell";
@@ -43,7 +44,7 @@ import {
   createThreadMovePlanner,
   threadDropLifecycle,
 } from "../threads/threadOrder";
-import { getThreadListV2OrderedSection } from "../threads/threadListV2";
+import { getThreadListV2OrderedSection, threadListProjectsByKey } from "../threads/threadListV2";
 import { threadCanArchive } from "./threadArchive";
 import { resolveThreadTitleRename } from "../threads/thread-title-rename";
 
@@ -710,6 +711,7 @@ export function useThreadListActions(): {
       return false;
     }
     const ordered = getThreadListV2OrderedSection({
+      projectByKey: threadListProjectsByKey(appAtomRegistry.get(environmentProjects.projectsAtom)),
       threads: inTeamScope(teamScope, shells),
       section,
       now: new Date().toISOString(),

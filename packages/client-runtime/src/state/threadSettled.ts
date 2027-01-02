@@ -1,10 +1,15 @@
 // @effect-diagnostics globalDate:off -- UI snooze presets use local calendar boundaries and Intl labels.
 import * as DateTime from "effect/DateTime";
-import { DEFAULT_SNOOZE_PRESETS, type SnoozePresetSetting } from "@t3tools/contracts/settings";
+import {
+  DEFAULT_SNOOZE_PRESETS,
+  INDEFINITE_SNOOZE_UNTIL,
+  type SnoozePresetSetting,
+} from "@t3tools/contracts/settings";
 
 import type { EnvironmentThreadShell, PendingSubagentRequest } from "./models.ts";
 import { mFallback, msg } from "gt-i18n";
 import type { MFunctionType } from "gt-i18n/types";
+import { effectiveProjectSnoozed, type ProjectSnooze } from "./projectGrouping.ts";
 
 interface SettlementRunLike {
   readonly turnId?: unknown;
@@ -155,10 +160,24 @@ export function canSnooze(
   return true;
 }
 
-export function effectiveSnoozed(
-  shell: ThreadSnoozeShell,
-  options: { readonly now: string },
-): boolean {
+export interface ThreadSnoozeOptions {
+  readonly now: string;
+  /** The thread's project, whose own snooze hides the thread too. */
+  readonly project?: ProjectSnooze | null | undefined;
+}
+
+function underProjectSnooze(shell: ThreadSnoozeShell, project: ProjectSnooze): ThreadSnoozeShell {
+  return {
+    ...shell,
+    snoozedUntil: project.snoozedUntil ?? null,
+    snoozedAt: project.snoozedAt ?? null,
+  };
+}
+
+/** Hidden by its own snooze or its project's; either way it returns once it needs the user. */
+export function effectiveSnoozed(shell: ThreadSnoozeShell, options: ThreadSnoozeOptions): boolean {
+  const { now, project } = options;
+  if (project != null && effectiveSnoozed(underProjectSnooze(shell, project), { now })) return true;
   if (shell.snoozedUntil == null) return false;
   const wakeAtMs = Date.parse(shell.snoozedUntil);
   if (Number.isNaN(wakeAtMs)) return false;
@@ -166,7 +185,32 @@ export function effectiveSnoozed(
   return !threadRaisedHandWhileSnoozed(shell);
 }
 
+/** An independently snoozed thread keeps its own shelf row and Wake thread action. */
+export function hiddenByProjectSnooze(
+  shell: ThreadSnoozeShell,
+  options: ThreadSnoozeOptions,
+): boolean {
+  return (
+    options.project?.snoozedUntil != null &&
+    effectiveSnoozed(shell, options) &&
+    !effectiveSnoozed(shell, { now: options.now })
+  );
+}
+
+/** A project's timer waking is not a thread's wake, so only a raised hand counts under its snooze. */
 export function threadWokeAt(
+  shell: ThreadSnoozeShell,
+  options: ThreadSnoozeOptions,
+): string | null {
+  const { now, project } = options;
+  const own = threadOwnWokeAt(shell, { now });
+  if (own !== null || project == null || !effectiveProjectSnoozed(project, { now })) return own;
+  return effectiveSnoozed(shell, options)
+    ? null
+    : threadOwnWokeAt(underProjectSnooze(shell, project), { now });
+}
+
+function threadOwnWokeAt(
   shell: ThreadSnoozeShell,
   options: { readonly now: string },
 ): string | null {
@@ -208,6 +252,10 @@ const WEEKDAY_INDEX = {
   friday: 5,
   saturday: 6,
 } as const;
+
+export function isIndefiniteSnooze(snoozedUntil: string): boolean {
+  return Date.parse(snoozedUntil) >= Date.parse(INDEFINITE_SNOOZE_UNTIL);
+}
 
 export interface SnoozePreset {
   readonly id: string;
@@ -363,6 +411,12 @@ export function resolveSnoozePresets(
         seen.add(wakeMinute(preset));
         return true;
       })
+      .concat({
+        id: "indefinite",
+        label: resolve(msg("Indefinitely", { $context: "snooze until woken by hand" })),
+        whenLabel: "",
+        snoozedUntil: INDEFINITE_SNOOZE_UNTIL,
+      })
   );
 }
 
@@ -394,6 +448,7 @@ export function snoozeWakeLabel(
   options: { readonly now: string },
   resolve: MFunctionType = mFallback,
 ): string {
+  if (isIndefiniteSnooze(snoozedUntil)) return "∞";
   const wakeMs = Date.parse(snoozedUntil);
   const nowMs = Date.parse(options.now);
   const now = () => resolve(msg("now", { $context: "a snoozed thread wakes now" }));

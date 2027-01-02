@@ -82,6 +82,7 @@ import * as EventSink from "./EventSink.ts";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import * as Orchestrator from "./Orchestrator.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
+import * as ProjectStore from "./ProjectStore.ts";
 import * as ProviderAdapterRegistry from "./ProviderAdapterRegistry.ts";
 import * as ProviderRuntimeRecoveryService from "./ProviderRuntimeRecoveryService.ts";
 import * as QueuedRunOrder from "./QueuedRunOrder.ts";
@@ -2010,7 +2011,7 @@ function makeIntegrationHarness(options?: {
     Layer.provide(Layer.mergeAll(layerTasks, layerProviderIssuer)),
   );
   const layerRecovery = Layer.fresh(ProviderRuntimeRecoveryService.layer).pipe(
-    Layer.provide(IdAllocator.layer),
+    Layer.provide(Layer.merge(ProjectStore.layer, IdAllocator.layer)),
   );
   const layerEffectWorkerWithStop = Layer.fresh(EffectWorker.layer).pipe(
     Layer.provide(

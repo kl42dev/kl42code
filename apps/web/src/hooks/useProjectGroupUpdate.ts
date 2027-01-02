@@ -1,6 +1,13 @@
 import { thrownErrorMessage } from "@t3tools/client-runtime/errors";
 import { type ProjectIconOverride } from "@t3tools/contracts";
 import {
+  buildProjectGroups,
+  effectiveProjectSnoozed,
+  projectGroupSnooze,
+  selectProjectGroupingSettings,
+} from "@t3tools/client-runtime/state/project-grouping";
+import type { EnvironmentProject } from "@t3tools/client-runtime/state/shell";
+import {
   isAtomCommandInterrupted,
   mapAtomCommandResult,
   squashAtomCommandFailure,
@@ -13,9 +20,10 @@ import { msg } from "gt-react";
 import { stackedThreadToast, toastManager } from "../components/ui/toast";
 import { m } from "../i18n/messages";
 import type { SidebarProjectGroupMember } from "../sidebarProjectGrouping";
-import { useProjects, useServerConfigs } from "../state/entities";
-import { readEnvironment } from "../state/environments";
+import { readProjects, useProjects, useServerConfigs } from "../state/entities";
+import { readEnvironment, useEnvironments } from "../state/environments";
 import { projectEnvironment } from "../state/projects";
+import { getClientSettings } from "./useSettings";
 import { readEnvironmentScope, useEnvironmentsWithScope } from "../state/session";
 import { HostOperateScope } from "@t3tools/client-runtime/state/session";
 import { useOrchestrationCommand } from "../state/use-orchestration-command";
@@ -26,6 +34,8 @@ export type ProjectGroupUpdate = Partial<{
   projectIcon: ProjectIconOverride | null;
   pinned: boolean;
   archived: boolean;
+  /** Null wakes the project. */
+  snoozedUntil: string | null;
 }>;
 
 type ProjectGroupMember = Pick<
@@ -136,6 +146,80 @@ export function useProjectPin() {
     canPinProjectGroup,
     setProjectGroupPinned,
     toggleProjectGroupPin: (group: PinnableGroup) => setProjectGroupPinned(group, !group.pinned),
+  };
+}
+
+/** Snooze for a project group. It reaches the connected machines only. */
+export function useProjectSnooze() {
+  const { updateProjectGroup } = useProjectGroupUpdate();
+  const connected = useEnvironments().environments.filter(
+    (environment) => environment.connection.phase === "connected" && environment.serverConfig,
+  );
+  const changeable = useEnvironmentsWithScope(connected, HostOperateScope);
+  const connectedById = new Map(connected.map((entry) => [entry.environmentId, entry]));
+  /** Whether this machine is connected, can snooze projects and lets this connection do it. */
+  const canChangeProjectSnooze = ({ environmentId }: Pick<EnvironmentProject, "environmentId">) =>
+    changeable.has(environmentId) &&
+    connectedById.get(environmentId)?.serverConfig?.environment.capabilities.projectSnooze === true;
+  /**
+   * An offline machine must not keep the rest awake, but a connected one that cannot snooze would,
+   * so then no snooze is offered. A wake is, for each checkout this connection can wake.
+   */
+  const readProjectGroupSnooze = (
+    members: ReadonlyArray<SidebarProjectGroupMember>,
+    now: string,
+  ) => {
+    const reachable = members.filter((member) => connectedById.has(member.environmentId));
+    const snooze = projectGroupSnooze(reachable, { now });
+    return {
+      ...snooze,
+      wakeable: snooze.snoozed.filter(canChangeProjectSnooze),
+      canSnooze: snooze.snoozable.length > 0 && snooze.snoozable.every(canChangeProjectSnooze),
+    };
+  };
+  const snoozeProjects = (members: ReadonlyArray<ProjectGroupMember>, snoozedUntil: string) =>
+    updateProjectGroup(members, { snoozedUntil }, m(msg("Failed to snooze project")));
+  /** Skips a snooze that has run out since the caller last read the clock. */
+  const wakeProjects = (
+    members: ReadonlyArray<ProjectGroupMember & Pick<EnvironmentProject, "snoozedUntil">>,
+  ) => {
+    const now = new Date().toISOString();
+    return updateProjectGroup(
+      members.filter((member) => effectiveProjectSnoozed(member, { now })),
+      { snoozedUntil: null },
+      m(msg("Failed to wake project")),
+    );
+  };
+  /** Wakes the whole project a thread belongs to, on every machine where it is still snoozed. */
+  const wakeProject = (project: Pick<EnvironmentProject, "environmentId" | "id">) => {
+    const group = buildProjectGroups({
+      projects: readProjects(),
+      settings: selectProjectGroupingSettings(getClientSettings()),
+    }).find((candidate) =>
+      candidate.members.some(
+        (member) =>
+          member.project.environmentId === project.environmentId &&
+          member.project.id === project.id,
+      ),
+    );
+    return wakeProjects(
+      (group?.members ?? [])
+        .map((member) => member.project)
+        .filter(canChangeProjectSnooze)
+        .map(({ environmentId, id, snoozedUntil }) => ({
+          environmentId,
+          id,
+          snoozedUntil,
+          environmentLabel: connectedById.get(environmentId)?.label ?? null,
+        })),
+    );
+  };
+  return {
+    canChangeProjectSnooze,
+    readProjectGroupSnooze,
+    snoozeProjects,
+    wakeProjects,
+    wakeProject,
   };
 }
 

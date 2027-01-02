@@ -202,6 +202,23 @@ describe("createThreadNotificationGate", () => {
     expect(notify).not.toHaveBeenCalled();
   });
 
+  it("asks again whether the thread is snoozed before releasing a waiting completion", () => {
+    using _timers = fakeTimers();
+    const notify = vi.fn();
+    let snoozedNow = true;
+    const gate = createThreadNotificationGate<string>(notify, () => snoozedNow);
+    gate.observe("thread", working, woke(1), visible);
+    vi.advanceTimersByTime(RELEASED_COMPLETION_GRACE_MS);
+    expect(notify).not.toHaveBeenCalled();
+    snoozedNow = false;
+    gate.observe("thread", woke(1), woke(1), visible);
+    vi.advanceTimersByTime(RELEASED_COMPLETION_GRACE_MS);
+    expect(notify).not.toHaveBeenCalled();
+    gate.observe("thread", waking, woke(2), visible);
+    vi.advanceTimersByTime(RELEASED_COMPLETION_GRACE_MS);
+    expect(notify.mock.calls).toEqual([["thread", "completion"]]);
+  });
+
   it("drops a pending wake completion when the thread is removed or the gate is cleared", () => {
     using _timers = fakeTimers();
     for (const reset of [
@@ -241,6 +258,11 @@ describe("isSnoozedForNotification", () => {
       false,
     ],
   ])("a completion %s is suppressed: %s", (_name, shell, completedAt, now, expected) => {
-    expect(isSnoozedForNotification(shell, completedAt, now)).toBe(expected);
+    const awake = { ...shell, snoozedAt: null, snoozedUntil: null };
+    const project = { snoozedAt: shell.snoozedAt, snoozedUntil: shell.snoozedUntil };
+    expect({
+      threadSnooze: isSnoozedForNotification(shell, completedAt, now),
+      projectSnooze: isSnoozedForNotification(awake, completedAt, now, project),
+    }).toEqual({ threadSnooze: expected, projectSnooze: expected });
   });
 });

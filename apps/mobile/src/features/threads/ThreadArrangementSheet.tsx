@@ -1,3 +1,5 @@
+import { awakeOlderSettledScopes } from "@t3tools/client-runtime/state/threads";
+import { useProjects } from "../../state/entities";
 import { LegendList, type LegendListRef } from "@legendapp/list/react-native";
 import { SheetHeader } from "../../components/ui/SheetHeader";
 import { appAtomRegistry } from "../../state/atom-registry";
@@ -5,7 +7,10 @@ import { useAtomValue } from "@effect/atom-react";
 import type { EnvironmentThreadShell } from "@t3tools/client-runtime/state/shell";
 import { partitionSidebarGroups } from "@t3tools/client-runtime/state/sidebar-groups";
 import { inTeamScope } from "@t3tools/client-runtime/state/team-scope";
-import { effectiveSnoozed } from "@t3tools/client-runtime/state/thread-settled";
+import {
+  effectiveSnoozed,
+  hiddenByProjectSnooze,
+} from "@t3tools/client-runtime/state/thread-settled";
 import { sortInboxThreadsByReturn } from "@t3tools/client-runtime/state/thread-inbox";
 import { msg, T, useGT, useMessages } from "gt-react-native";
 import { type ReactNode, useEffect, useMemo, useRef, useState } from "react";
@@ -40,6 +45,7 @@ import {
 } from "./threadOrder";
 import {
   getThreadListV2OrderedSection,
+  threadListProjectsByKey,
   THREAD_LIST_V2_SETTLED_INITIAL_COUNT,
   THREAD_LIST_V2_SETTLED_PAGE_COUNT,
   threadListInboxReturns,
@@ -199,22 +205,35 @@ function ThreadArrangementSheet(props: { onClose: () => void }) {
   const holdingRows = useAtomValue(steadyShellsHoldingAtom);
   const { moveThread } = useThreadListActions();
   const { workingShelfEnabled } = useThreadListV2ShelfPreferences();
-  const now = useThreadListNow(threads);
+  const projects = useProjects();
+  const now = useThreadListNow([...threads, ...projects]);
   const [expanded, setExpanded] = useState({ snoozed: false, settled: false });
   const [settledVisibleCount, setSettledVisibleCount] = useState(
     THREAD_LIST_V2_SETTLED_INITIAL_COUNT,
   );
   // Older settled threads load in pages, as in the thread list.
   const olderSettledShelf = useOlderSettledShelf({
-    scopes: [...configs.keys()]
-      .filter(teamScope.includes)
-      .map((environmentId) => ({ environmentId, projectIds: null })),
+    scopes: awakeOlderSettledScopes(
+      [...configs.keys()]
+        .filter(teamScope.includes)
+        .map((environmentId) => ({ environmentId, projectIds: null })),
+      projects,
+      now,
+    ),
     expanded: expanded.settled,
     visibleCount: settledVisibleCount,
   });
   const sections = useMemo(() => {
-    const ungrouped =
-      sidebarGroups === null ? threads : partitionSidebarGroups(sidebarGroups, threads).ungrouped;
+    const projectByKey = threadListProjectsByKey(projects);
+    const ungrouped = (
+      sidebarGroups === null ? threads : partitionSidebarGroups(sidebarGroups, threads).ungrouped
+    ).filter(
+      (thread) =>
+        !hiddenByProjectSnooze(thread, {
+          now,
+          project: projectByKey.get(`${thread.environmentId}:${thread.projectId}`),
+        }),
+    );
     const shared = {
       threads: ungrouped,
       now,
@@ -237,7 +256,16 @@ function ThreadArrangementSheet(props: { onClose: () => void }) {
       snoozed: parked.filter((thread) => effectiveSnoozed(thread, { now })),
       settled: sortSettledThreads(parked.filter((thread) => !effectiveSnoozed(thread, { now }))),
     };
-  }, [threads, configs, now, queuedThreadKeys, pendingOrder, workingShelfEnabled, sidebarGroups]);
+  }, [
+    projects,
+    threads,
+    configs,
+    now,
+    queuedThreadKeys,
+    pendingOrder,
+    workingShelfEnabled,
+    sidebarGroups,
+  ]);
   const listedSettled = sections.settled.filter(olderSettledShelf.isListed);
   useOlderSettledShelfGrowth(olderSettledShelf, listedSettled);
   const visibleSettled = listedSettled.slice(0, settledVisibleCount);

@@ -16,6 +16,7 @@ import {
   ThreadId,
   type ServerConfig,
 } from "@t3tools/contracts";
+import { INDEFINITE_SNOOZE_UNTIL } from "@t3tools/contracts/settings";
 import * as DateTime from "effect/DateTime";
 import { AsyncResult } from "effect/reactivity";
 import { act, type ReactNode } from "react";
@@ -43,6 +44,9 @@ const { Slot, mocks } = vi.hoisted(() => ({
     forceStopLegacy: vi.fn(),
     interruptTurn: vi.fn(),
     visitThread: vi.fn(),
+    project: null as { readonly snoozedUntil: string } | null,
+    wakeProject: vi.fn(),
+    canWakeProject: true,
     capturedStatusLines: [] as Array<{
       readonly key: string;
       readonly label: string;
@@ -173,7 +177,12 @@ vi.mock("../../state/device", () => ({ deviceEnvironment: { state: () => ({}) } 
 vi.mock("../../state/query", () => ({ useEnvironmentQuery: () => ({ data: null }) }));
 vi.mock("../../state/entities", () => ({
   useChildThreadInputs: () => [],
+  useProject: () => mocks.project,
   useThreadReportedModelSelection: () => null,
+}));
+vi.mock("../../state/use-wake-project", () => ({
+  useWakeProject: (project: unknown) =>
+    project !== null && mocks.canWakeProject ? () => mocks.wakeProject(project) : null,
 }));
 vi.mock("../../state/preferences", () => ({ mobilePreferencesAtom: { key: "preferences" } }));
 vi.mock("../../state/thread-composer-error", () => ({
@@ -549,6 +558,9 @@ beforeEach(() => {
   mocks.forceStopLegacy.mockReset();
   mocks.interruptTurn.mockReset();
   mocks.visitThread.mockReset();
+  mocks.project = null;
+  mocks.wakeProject.mockReset();
+  mocks.canWakeProject = true;
   mocks.capturedStatusLines = [];
   mocks.capturedFloatingStatus = null;
   mocks.capturedStopFeedback = null;
@@ -939,6 +951,35 @@ describe("ThreadDetailScreen retained Tasks controls", () => {
       guardedStopHandlesPress: false,
       stopPending: true,
     });
+  });
+
+  it("wakes the project of a thread its snooze hides, after the thread's own snooze", async () => {
+    mocks.project = { snoozedUntil: INDEFINITE_SNOOZE_UNTIL };
+    mocks.wakeProject.mockResolvedValue({ _tag: "Success" });
+    const props = makeProps();
+    const renderSnoozed = (snoozedUntil: string | null) =>
+      act(() =>
+        root.render(
+          <ThreadDetailScreen
+            {...props}
+            selectedThread={{ ...props.selectedThread, snoozedUntil }}
+          />,
+        ),
+      );
+    renderSnoozed(INDEFINITE_SNOOZE_UNTIL);
+    expect(mocks.capturedStatusLines).toMatchObject([
+      { label: "Snoozed", action: { label: "Wake now" } },
+    ]);
+    renderSnoozed(null);
+    expect(mocks.capturedStatusLines).toMatchObject([
+      { label: "Project snoozed", action: { label: "Wake project", disabled: false } },
+    ]);
+    await act(async () => mocks.capturedStatusLines[0]!.action.onPress());
+    expect(mocks.wakeProject).toHaveBeenCalledExactlyOnceWith(mocks.project);
+    // A team host guest can use the thread, but its host refuses project changes.
+    mocks.canWakeProject = false;
+    renderSnoozed(null);
+    expect(mocks.capturedStatusLines).toMatchObject([{ label: "Project snoozed", action: null }]);
   });
 
   it("retains a newer Dismiss request when an older model-owned background Stop succeeds", async () => {

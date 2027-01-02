@@ -1,4 +1,9 @@
-import type { OlderSettledScope } from "@t3tools/client-runtime/state/threads";
+import type { HomeProjectScope } from "../home/homeThreadList";
+import type { EnvironmentProject } from "@t3tools/client-runtime/state/shell";
+import {
+  awakeOlderSettledScopes,
+  type OlderSettledScope,
+} from "@t3tools/client-runtime/state/threads";
 import {
   sidebarThreadInGroup,
   type SidebarGroupsState,
@@ -51,6 +56,8 @@ function observeInbox(
  */
 export function useThreadListV2(input: {
   readonly enabled?: boolean;
+  readonly projectByKey?: ReadonlyMap<string, EnvironmentProject>;
+  readonly snoozedProjects?: readonly HomeProjectScope[] | undefined;
   readonly threads: LayoutInput["threads"];
   readonly reorderThreads: LayoutInput["threads"];
   readonly allThreads: LayoutInput["threads"];
@@ -84,8 +91,15 @@ export function useThreadListV2(input: {
   const { threads, reorderThreads, workingShelfEnabled, enabled = true } = input;
   const { now, searchQuery } = input;
   const layoutTime = useMemo(
-    () => threadListV2LayoutTime({ threads: reorderThreads, now, searchQuery }),
-    [reorderThreads, now, searchQuery],
+    () =>
+      threadListV2LayoutTime({
+        threads: input.projectByKey
+          ? [...reorderThreads, ...input.projectByKey.values()]
+          : reorderThreads,
+        now,
+        searchQuery,
+      }),
+    [reorderThreads, input.projectByKey, now, searchQuery],
   );
   // A thread can stop working when the threads change, or when its exit grace expires.
   const inboxVersion = useSyncExternalStore(
@@ -109,6 +123,7 @@ export function useThreadListV2(input: {
         reorderableEnvironmentIds:
           section === "pinned" ? input.pinReorderEnvironmentIds : input.activeReorderEnvironmentIds,
         ordered: getThreadListV2OrderedSection({
+          projectByKey: input.projectByKey,
           threads: reorderThreads,
           section,
           pendingOrder: input.pendingOrder,
@@ -124,6 +139,7 @@ export function useThreadListV2(input: {
       ...(workingShelfEnabled ? [] : sectionAvailability("active")),
     ]);
   }, [
+    input.projectByKey,
     input.allThreads,
     reorderThreads,
     input.pendingOrder,
@@ -137,7 +153,7 @@ export function useThreadListV2(input: {
     workingShelfEnabled,
   ]);
   // Older settled threads load in pages; the shelf lists them only as far as they are loaded.
-  const scopes = useMemo(
+  const historyScopes = useMemo(
     () =>
       input.olderSettledScopes ??
       olderSettledScopes({
@@ -151,6 +167,13 @@ export function useThreadListV2(input: {
       input.projectRefs,
       input.settlementEnvironmentIds,
     ],
+  );
+  const scopes = useMemo(
+    () =>
+      input.projectByKey
+        ? awakeOlderSettledScopes(historyScopes, input.projectByKey.values(), layoutTime)
+        : historyScopes,
+    [historyScopes, input.projectByKey, layoutTime],
   );
   const olderSettledShelf = useOlderSettledShelf({
     scopes,
@@ -176,6 +199,7 @@ export function useThreadListV2(input: {
   const layout = useMemo(
     () =>
       buildThreadListV2Items({
+        projectByKey: input.projectByKey,
         pendingOrder: input.pendingOrder,
         threads: threads.filter((thread) => thread.archivedAt === null),
         reorderThreads,
@@ -211,6 +235,7 @@ export function useThreadListV2(input: {
         ),
       }),
     [
+      input.projectByKey,
       input.pendingOrder,
       threads,
       reorderThreads,
@@ -281,6 +306,7 @@ export function useThreadListV2(input: {
         workingCount: layout.workingCount,
         workingShelfExpanded: input.workingShelfExpanded,
         workingShelfHeaderIndex: layout.workingShelfHeaderIndex,
+        snoozedProjects: input.snoozedProjects,
         snoozedCount: layout.snoozedCount,
         snoozedShelfExpanded: input.snoozedShelfExpanded,
         snoozedShelfHeaderIndex: layout.snoozedShelfHeaderIndex,
@@ -296,6 +322,7 @@ export function useThreadListV2(input: {
       }),
     [
       layout,
+      input.snoozedProjects,
       pendingTasks,
       input.workingShelfExpanded,
       input.snoozedShelfExpanded,

@@ -756,6 +756,7 @@ describe("getFallbackThreadIdAfterDelete", () => {
       "snoozed",
       { snoozedUntil: "2099-01-01T00:00:00.000Z", snoozedAt: "2026-03-09T10:06:00.000Z" },
     ],
+    ["project-snoozed", {}],
     ["delegated", { id: ThreadId.make("thread-delegated") }],
     ["settled", { settledOverride: "settled", settledAt: "2026-03-09T10:06:00.000Z" }],
     [
@@ -781,9 +782,11 @@ describe("getFallbackThreadIdAfterDelete", () => {
     ],
   ] as const)("skips a %s thread the sidebar does not list", (_state, parked) => {
     const fallbackThreadId = getFallbackThreadIdAfterDelete({
+      project: _state === "project-snoozed" ? { snoozedUntil: "2099-01-01T00:00:00.000Z" } : null,
       threads: [
         makeThread({
           id: ThreadId.make("thread-visible"),
+          hasPendingApprovals: true,
           createdAt: "2026-03-09T10:01:00.000Z",
           updatedAt: "2026-03-09T10:01:00.000Z",
         }),
