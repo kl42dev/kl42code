@@ -60,6 +60,8 @@ export type ThreadToolsGroupId = typeof ThreadToolsGroupId.Type;
 export const ThreadToolsToolName = Schema.Literals([
   "t3_submit_output",
   "send_to_user",
+  "message_user",
+  "user_status_update",
   "request_secret",
   "t3_background_wait",
   "tool_search",
@@ -81,6 +83,7 @@ export const ThreadToolsToolName = Schema.Literals([
   "t3_orchestration_roster",
   "t3_thread_search",
   "t3_thread_organize",
+  "t3_captain_thread",
   "t3_thread_configure",
   "t3_thread_transfer",
   "t3_queue",
@@ -212,6 +215,8 @@ const AttachmentCapabilities = Schema.Struct({
   browser: CapabilityState,
   devices: CapabilityState,
   backgroundWait: CapabilityState,
+  /** Present only for a captain, whose groups hold its restricted tools. */
+  captain: ForwardCompatibleOptional(CapabilityState),
 });
 
 const CallGate = Schema.Literals([

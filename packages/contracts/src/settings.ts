@@ -1753,6 +1753,11 @@ export const ServerSettings = Schema.Struct({
   linkedEnvironmentsEnabled: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(false))),
   /** Beta: Claude and Codex predict the next prompt after completed turns. Codex follows a change at once; open Claude threads after they restart. */
   promptSuggestionsEnabled: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(false))),
+  /**
+   * Labs: captains, threads that delegate their work and message the user on purpose. Off stops new
+   * promotions; a thread that is already a captain stays one.
+   */
+  captainsEnabled: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(false))),
   /** Labs: skills a thread pins apply as standing instructions on its later turns. Off keeps pins but injects nothing. */
   activePromptsEnabled: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(false))),
   /** Labs: default active prompt skill names inherited by threads without a per-thread override. Projects can override this. */
@@ -2260,6 +2265,7 @@ export const ServerSettingsPatch = Schema.Struct({
   linkedEnvironmentsEnabled: Schema.optionalKey(Schema.Boolean),
   promptSuggestionsEnabled: Schema.optionalKey(Schema.Boolean),
   activePromptsEnabled: Schema.optionalKey(Schema.Boolean),
+  captainsEnabled: Schema.optionalKey(Schema.Boolean),
   defaultActivePromptSkills: Schema.optionalKey(ActivePromptSkillNames),
   backgroundActivity: Schema.optionalKey(
     Schema.Struct({

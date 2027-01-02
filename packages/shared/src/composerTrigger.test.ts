@@ -4,6 +4,7 @@ import { describe, expect, it } from "vite-plus/test";
 
 import {
   detectComposerTrigger,
+  parseCaptainCommand,
   parseSideChatCommand,
   serializeComposerFileLink,
 } from "./composerTrigger.ts";
@@ -178,5 +179,16 @@ describe("parseSideChatCommand", () => {
     expect(parseSideChatCommand("/sidebar")).toBeNull();
     expect(parseSideChatCommand("/btwx")).toBeNull();
     expect(parseSideChatCommand("ask /side later")).toBeNull();
+  });
+});
+
+describe("parseCaptainCommand", () => {
+  it("reads an optional prompt, and ignores other commands", () => {
+    expect(parseCaptainCommand(" /captain ")).toEqual({ prompt: "" });
+    expect(parseCaptainCommand("/Captain\nship the release")).toEqual({
+      prompt: "ship the release",
+    });
+    expect(parseCaptainCommand("/captains")).toBeNull();
+    expect(parseCaptainCommand("ask /captain later")).toBeNull();
   });
 });
