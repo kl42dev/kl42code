@@ -2,6 +2,81 @@
 
 Pre-cutover `900011.x` links refer to archived private WS repositories and may require access.
 
+## 0.1.12-nightly.20261121.kl42-900012.4
+
+Shared Desktop, Server, and iOS release on the same upstream baseline
+`v0.1.12-nightly.20261121.5064` (series `900012`, revision `4`; iOS build `900012.4`), compared with
+`0.1.12-nightly.20261121.kl42-900012.3` (`afd43eab54`) for Desktop and Server and
+`0.1.12-nightly.20261121.kl42-900012.1` (`e4c238c824`) for iOS (no iOS `900012.3` build was
+shipped).
+[PR #98](https://github.com/kl42dev/kl42code/pull/98) ·
+[PR #101](https://github.com/kl42dev/kl42code/pull/101) ·
+[PR #102](https://github.com/kl42dev/kl42code/pull/102) ·
+[PR #104](https://github.com/kl42dev/kl42code/pull/104) ·
+[PR #105](https://github.com/kl42dev/kl42code/pull/105) ·
+[PR #106](https://github.com/kl42dev/kl42code/pull/106) ·
+[PR #107](https://github.com/kl42dev/kl42code/pull/107) ·
+[PR #108](https://github.com/kl42dev/kl42code/pull/108) ·
+[PR #109](https://github.com/kl42dev/kl42code/pull/109) ·
+[PR #110](https://github.com/kl42dev/kl42code/pull/110) ·
+[PR #111](https://github.com/kl42dev/kl42code/pull/111) ·
+[PR #112](https://github.com/kl42dev/kl42code/pull/112) ·
+[PR #113](https://github.com/kl42dev/kl42code/pull/113) ·
+[PR #114](https://github.com/kl42dev/kl42code/pull/114) ·
+[PR #115](https://github.com/kl42dev/kl42code/pull/115) ·
+[PR #118](https://github.com/kl42dev/kl42code/pull/118) ·
+[PR #119](https://github.com/kl42dev/kl42code/pull/119) ·
+[PR #121](https://github.com/kl42dev/kl42code/pull/121) ·
+[PR #122](https://github.com/kl42dev/kl42code/pull/122) ·
+[PR #124](https://github.com/kl42dev/kl42code/pull/124) ·
+[PR #128](https://github.com/kl42dev/kl42code/pull/128) ·
+[PR #129](https://github.com/kl42dev/kl42code/pull/129) ·
+[PR #131](https://github.com/kl42dev/kl42code/pull/131)
+
+- **Shared environments, unified environment list & Personal/team switcher (`#98`, `#105`, `#106`,
+  `#108`, `#111`, `#129`, `#131`)**: brings shared team environments into the ordinary sidebar,
+  projects, search, and new-thread picker; merges local, personal Connect, and team environments
+  into one list showing access and provider sign-in state; adds a Personal / team switcher in the
+  thread list; lets owners share an environment with a team in one step with full access (SQLite
+  migration `137`, `137_TeamHostFullAccess`); refreshes team lists immediately after sharing
+  changes; and clears cached text and explains the page cleanly when access to a shared environment
+  ends.
+- **Orchestration roster, thread links & notes (`#101`, `#118`)**: adds thread notes, linked
+  threads, an agents/delegated-work roster, and launch notices across server (SQLite migration
+  `136`, `136_OrchestrationRosterAndLaunchNotices`), web, desktop, and mobile.
+- **Issues per project & Work on issue (`#119`, `#122`)**: lets each project choose GitHub Issues or
+  one of your Linear accounts as its main issue tracker (reporting clearly if the chosen tracker is
+  removed rather than silently picking another); adds **Work on issue** on web, desktop, and mobile
+  to start or continue a thread from an issue page with title, link, and description prefilled and
+  linked when sent.
+- **Access-mode safety & queued-message editing (`#121`, `#124`)**: verifies that every user message
+  runs with the access mode shown when it was sent (refusing silent escalation if another device
+  raised access or a change was pending) and holds a queued message while you edit it (`#124` needs
+  a `900012.4` server; against an older server, the draft returns to the composer if the message
+  starts first).
+- **Transport performance & faster recovery (`#102`, `#104`, `#107`, `#109`, `#110`, `#112`,
+  `#113`)**: streams text deltas instead of full reply bodies while agents write, removes duplicate
+  timeline rows from shared and linked opening snapshots, sends provider deltas to web and desktop,
+  routes live thread events only to listening threads, throttles busy thread-row updates and mobile
+  list rebuilds, opens long threads without scanning their whole history (SQLite migration `138`,
+  `138_LiveWindowReadIndexes`, which builds eight indexes on first startup after upgrade), and
+  recovers faster after Mac sleep, phone lock, and network changes.
+- **Mobile (iOS build `900012.4`; previous shipped iOS build was `900012.1`) (`#114`, `#115`,
+  `#118`, `#121`, `#122`, `#124`, `#128`, `#131`)**: rolls up all mobile changes since `900012.1`
+  (including `900012.3` mobile updates such as native iOS `URLSession` reconnects `#95`, Connect
+  naming `#90`, session sign-out `#91`, multi-account Linear `#94`, provider sign-in `#97`, shared
+  standing instructions `#99`, and mobile draft safety fixes `#100`), adds starting threads from
+  issues (`#122`), choosing a project's main issue tracker (`#119`), agents, notes, and linked
+  threads (`#101`, `#118`), Personal/team switching and keeping **Arrange threads** inside the
+  selected team (`#108`, `#115`), sharing an environment with a team with live list updates (`#111`,
+  `#131`), access-mode enforcement (`#121`), queued-message editing (`#124`), **Edit task** draft
+  restoration (`#128`), and three crash fixes: opening Settings over the project picker (`#114`),
+  tapping the row of an open thread on iPhone Duo (`#128`), and folding iPhone Duo with a page open
+  above a pull request (`#122`, which also restores Back in split view).
+- **Database upgrades**: upgrading a host from `900012.3` applies SQLite migrations `136`
+  (`136_OrchestrationRosterAndLaunchNotices`), `137` (`137_TeamHostFullAccess`), and `138`
+  (`138_LiveWindowReadIndexes`); no Connect relay database migrations are added.
+
 ## 0.1.12-nightly.20261121.kl42-900012.3
 
 kl42 Code release on the same upstream baseline `v0.1.12-nightly.20261121.5064` (series `900012`,
