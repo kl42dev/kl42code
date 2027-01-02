@@ -204,6 +204,11 @@ const RECOVERY_KINDS: ReadonlyArray<ProjectionStore.ProjectionRecoveryKind> = [
 
 const CLEARED_TABLES: ReadonlyArray<string> = [
   "scheduled_tasks",
+  // A dev copy must never post the developer's activity to real receivers.
+  "outbound_webhook_deliveries",
+  "outbound_webhooks",
+  "orchestration_event_spine",
+  "orchestration_event_spine_seen",
   "orchestration_v2_effect_outbox",
   "orchestration_v2_thread_launch_workflows",
   "orchestration_command_receipts",

@@ -543,6 +543,18 @@ import {
   ScheduledTaskUpsertInput,
   ScheduledTaskMutationResult,
 } from "./scheduledTask.ts";
+import {
+  OutboundWebhookDeleteResult,
+  OutboundWebhookError,
+  OutboundWebhookIdInput,
+  OutboundWebhookListDeliveriesResult,
+  OutboundWebhookListResult,
+  OutboundWebhookMutationResult,
+  OutboundWebhookSecretResult,
+  OutboundWebhookSetEnabledInput,
+  OutboundWebhookTestResult,
+  OutboundWebhookUpsertInput,
+} from "./outboundWebhook.ts";
 import { SecretRequestAnswerInput, SecretRequestError } from "./secretRequest.ts";
 import {
   ProjectCloneActionInput,
@@ -790,6 +802,14 @@ export const WS_METHODS = {
   guestShareCreate: "guestShare.create",
   scheduledTasksListWebhookDeliveries: "scheduledTasks.listWebhookDeliveries",
   scheduledTasksGetWebhookDelivery: "scheduledTasks.getWebhookDelivery",
+
+  outboundWebhooksSubscribe: "outboundWebhooks.subscribe",
+  outboundWebhooksListDeliveries: "outboundWebhooks.listDeliveries",
+  outboundWebhooksUpsert: "outboundWebhooks.upsert",
+  outboundWebhooksSetEnabled: "outboundWebhooks.setEnabled",
+  outboundWebhooksDelete: "outboundWebhooks.delete",
+  outboundWebhooksRotateSecret: "outboundWebhooks.rotateSecret",
+  outboundWebhooksTest: "outboundWebhooks.test",
 
   cloudGetRelayClientStatus: "cloud.getRelayClientStatus",
   cloudInstallRelayClient: "cloud.installRelayClient",
@@ -2904,6 +2924,49 @@ const WsScheduledTasksGetWebhookDeliveryRpc = Rpc.make(
   },
 );
 
+const WsOutboundWebhooksSubscribeRpc = Rpc.make(WS_METHODS.outboundWebhooksSubscribe, {
+  payload: Schema.Struct({}),
+  success: OutboundWebhookListResult,
+  error: Schema.Union([OutboundWebhookError, EnvironmentAuthorizationError]),
+  stream: true,
+});
+
+const WsOutboundWebhooksListDeliveriesRpc = Rpc.make(WS_METHODS.outboundWebhooksListDeliveries, {
+  payload: OutboundWebhookIdInput,
+  success: OutboundWebhookListDeliveriesResult,
+  error: Schema.Union([OutboundWebhookError, EnvironmentAuthorizationError]),
+});
+
+const WsOutboundWebhooksUpsertRpc = Rpc.make(WS_METHODS.outboundWebhooksUpsert, {
+  payload: OutboundWebhookUpsertInput,
+  success: OutboundWebhookSecretResult,
+  error: Schema.Union([OutboundWebhookError, EnvironmentAuthorizationError]),
+});
+
+const WsOutboundWebhooksSetEnabledRpc = Rpc.make(WS_METHODS.outboundWebhooksSetEnabled, {
+  payload: OutboundWebhookSetEnabledInput,
+  success: OutboundWebhookMutationResult,
+  error: Schema.Union([OutboundWebhookError, EnvironmentAuthorizationError]),
+});
+
+const WsOutboundWebhooksDeleteRpc = Rpc.make(WS_METHODS.outboundWebhooksDelete, {
+  payload: OutboundWebhookIdInput,
+  success: OutboundWebhookDeleteResult,
+  error: Schema.Union([OutboundWebhookError, EnvironmentAuthorizationError]),
+});
+
+const WsOutboundWebhooksRotateSecretRpc = Rpc.make(WS_METHODS.outboundWebhooksRotateSecret, {
+  payload: OutboundWebhookIdInput,
+  success: OutboundWebhookSecretResult,
+  error: Schema.Union([OutboundWebhookError, EnvironmentAuthorizationError]),
+});
+
+const WsOutboundWebhooksTestRpc = Rpc.make(WS_METHODS.outboundWebhooksTest, {
+  payload: OutboundWebhookIdInput,
+  success: OutboundWebhookTestResult,
+  error: Schema.Union([OutboundWebhookError, EnvironmentAuthorizationError]),
+});
+
 const WsSubscribeAuthAccessRpc = Rpc.make(WS_METHODS.subscribeAuthAccess, {
   payload: Schema.Struct({}),
   success: AuthAccessStreamEvent,
@@ -3026,6 +3089,13 @@ export const WsRpcGroup = RpcGroup.make(
   WsSecretsAnswerRequestRpc,
   WsScheduledTasksListWebhookDeliveriesRpc,
   WsScheduledTasksGetWebhookDeliveryRpc,
+  WsOutboundWebhooksSubscribeRpc,
+  WsOutboundWebhooksListDeliveriesRpc,
+  WsOutboundWebhooksUpsertRpc,
+  WsOutboundWebhooksSetEnabledRpc,
+  WsOutboundWebhooksDeleteRpc,
+  WsOutboundWebhooksRotateSecretRpc,
+  WsOutboundWebhooksTestRpc,
   WsServerReportClientActivityRpc,
   WsCloudGetRelayClientStatusRpc,
   WsCloudInstallRelayClientRpc,

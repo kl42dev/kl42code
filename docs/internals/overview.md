@@ -130,6 +130,10 @@ blocked work. It records the activity timestamp for stable
 sorting and detaches idle provider sessions. Clients render the persisted result; they do not
 derive settlement from their own clocks or PR caches.
 
+## Telling outsiders about changes
+
+Webhooks read a durable [event spine](./event-spine.md), not the live stream that clients follow.
+
 ## Waiting for asynchronous work
 
 Tests use [drainable workers](../../packages/shared/src/DrainableWorker.ts) to wait until both the

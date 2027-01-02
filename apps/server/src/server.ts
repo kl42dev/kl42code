@@ -16,6 +16,7 @@ import * as DatabaseStorage from "./persistence/DatabaseStorage.ts";
 import * as StorageCleanup from "./storageCleanup.ts";
 import * as PullRequestSyncReactor from "./orchestration-v2/PullRequestSyncReactor.ts";
 import * as PullRequestWatchReactor from "./orchestration-v2/PullRequestWatchReactor.ts";
+import * as OrchestrationEventSpine from "./eventSpine/OrchestrationEventSpine.ts";
 import * as DelegatedTaskQuestionReactor from "./orchestration-v2/DelegatedTaskQuestionReactor.ts";
 // Effect wraps this raw Node HTTP server after its startup and write-error guards attach.
 // @effect-diagnostics nodeBuiltinImport:off
@@ -135,6 +136,8 @@ import * as ServerRuntimeStartup from "./serverRuntimeStartup.ts";
 import * as ServerOwnership from "./serverOwnership.ts";
 import * as AgentAwarenessRelay from "./relay/AgentAwarenessRelay.ts";
 import { hasCloudPublicConfig } from "./cloud/publicConfig.ts";
+import * as OutboundWebhookService from "./outboundWebhooks/OutboundWebhookService.ts";
+import * as WebhookTransport from "./outboundWebhooks/webhookTransport.ts";
 import * as ServerSettings from "./serverSettings.ts";
 import * as ManagedLimits from "./policy/managedLimits.ts";
 import * as ManagedPolicy from "./policy/ManagedPolicy.ts";
@@ -751,9 +754,14 @@ const layerTaskFolders = TaskFolders.layer.pipe(
   Layer.provide(layerGitWorkflow),
 );
 
+const layerOutboundWebhooks = OutboundWebhookService.layer.pipe(
+  Layer.provide(WebhookTransport.layer),
+);
+
 const layerOrchestrationV2Runtime = RuntimeLayer.layerProduction.pipe(
   Layer.provideMerge(RuntimeLayer.layerComposerStopWorker),
   Layer.provideMerge(PeerLinks.layer),
+  Layer.provideMerge(layerOutboundWebhooks),
   Layer.provide(UsageService.layerProviderTurnPricing),
   // Shared ActivePrompts checks project folders against the same KnownWorkspaces instance as routes.
   Layer.provide(layerKnownWorkspaces),
@@ -887,6 +895,14 @@ const layerRuntimeCoreDependenciesBase = Layer.mergeAll(
       yield* service.start();
     }),
   ).pipe(Layer.provide(DelegatedTaskQuestionReactor.layer), Layer.provide(ProjectionStoreV2.layer)),
+  Layer.effectDiscard(
+    Effect.gen(function* () {
+      const webhooks = yield* OutboundWebhookService.OutboundWebhookService;
+      const spine = yield* OrchestrationEventSpine.OrchestrationEventSpine;
+      yield* webhooks.start();
+      yield* spine.start();
+    }),
+  ).pipe(Layer.provide(OrchestrationEventSpine.layer), Layer.provide(ProjectionStoreV2.layer)),
   ProviderUsageLimitsIngestion.layer,
   layerProviderInstallationRefresh,
   ProviderInstallation.layer,

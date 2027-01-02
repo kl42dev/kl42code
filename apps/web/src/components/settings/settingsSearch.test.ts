@@ -276,6 +276,7 @@ describe("searchSettings", () => {
     expect(SETTINGS_NAV_GROUPS.find((group) => group.heading === "Connections")?.paths).toEqual([
       "/settings/connections",
       "/settings/access",
+      "/settings/webhooks",
       "/settings/ws-connect",
     ]);
   });

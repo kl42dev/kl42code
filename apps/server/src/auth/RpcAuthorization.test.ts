@@ -7,7 +7,9 @@ import {
   AuthFilesystemWriteScope,
   AuthProvidersManageScope,
   AuthSettingsWriteScope,
+  AuthAccessReadScope,
   AuthAccessWriteScope,
+  AuthTeamHostClientScopes,
   DEFAULT_SERVER_SETTINGS,
   ProviderDriverKind,
   ProviderInstanceId,
@@ -70,6 +72,23 @@ describe("RPC authorization scopes", () => {
       WS_METHODS.scheduledTasksRotateWebhookToken,
     ]) {
       expect(requiredScopeForRpcMethod(method)).toBe(AuthOrchestrationOperateScope);
+    }
+  });
+
+  it("keeps outbound webhooks, which can post thread text anywhere, from team clients", () => {
+    const { outboundWebhooksSubscribe, outboundWebhooksListDeliveries } = WS_METHODS;
+    const reads: ReadonlyArray<string> = [
+      outboundWebhooksSubscribe,
+      outboundWebhooksListDeliveries,
+    ];
+    const methods = [...WsRpcGroup.requests.keys()].filter((tag) =>
+      tag.startsWith("outboundWebhooks."),
+    );
+    expect(methods).toHaveLength(7);
+    for (const method of methods) {
+      const scope = requiredScopeForRpcMethod(method);
+      expect(scope).toBe(reads.includes(method) ? AuthAccessReadScope : AuthAccessWriteScope);
+      expect(AuthTeamHostClientScopes).not.toContain(scope);
     }
   });
 
@@ -779,6 +798,11 @@ describe("settings mutation authorization", () => {
         expect(
           yield* client[WS_METHODS.serverUpdateSettings]({
             patch: { requireConnectDeviceApproval: false },
+          }).pipe(Effect.flip),
+        ).toMatchObject({ requiredPermission: AuthAccessWriteScope });
+        expect(
+          yield* client[WS_METHODS.serverUpdateSettings]({
+            patch: { outboundWebhookNetwork: { allowLoopback: true, allowed: [] } },
           }).pipe(Effect.flip),
         ).toMatchObject({ requiredPermission: AuthAccessWriteScope });
         // A reference names any secret the store holds, and the host entry names where it goes.

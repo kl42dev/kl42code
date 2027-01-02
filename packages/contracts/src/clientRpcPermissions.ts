@@ -151,6 +151,12 @@ export const CLIENT_GUARDED_RPC_SCOPES = {
   [ORCHESTRATION_V2_WS_METHODS.steerNativeChild]: AuthOrchestrationOperateScope,
   // A guest link hands thread access to someone outside, like a pairing link.
   [WS_METHODS.guestShareCreate]: AuthAccessWriteScope,
+  // A webhook sends thread activity to someone outside, for as long as it exists.
+  [WS_METHODS.outboundWebhooksUpsert]: AuthAccessWriteScope,
+  [WS_METHODS.outboundWebhooksSetEnabled]: AuthAccessWriteScope,
+  [WS_METHODS.outboundWebhooksDelete]: AuthAccessWriteScope,
+  [WS_METHODS.outboundWebhooksRotateSecret]: AuthAccessWriteScope,
+  [WS_METHODS.outboundWebhooksTest]: AuthAccessWriteScope,
   // clientRpcRequiredScopes overrides this with every standard-client scope.
   [WS_METHODS.peerLinksExportTransfer]: AuthAccessWriteScope,
   [WS_METHODS.peerLinksLink]: AuthAccessWriteScope,

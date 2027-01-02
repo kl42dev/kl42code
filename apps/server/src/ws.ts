@@ -154,6 +154,7 @@ import * as ProviderSessionManager from "./orchestration-v2/ProviderSessionManag
 import * as ThreadLaunchService from "./orchestration-v2/ThreadLaunchService.ts";
 import * as ThreadMessageIntake from "./orchestration-v2/ThreadMessageIntake.ts";
 import * as DocumentText from "./provider/DocumentText.ts";
+import * as OutboundWebhooks from "./outboundWebhooks/OutboundWebhookService.ts";
 import * as ScheduledTasks from "./scheduledTasks/ScheduledTaskService.ts";
 import * as SecretRequests from "./secrets/SecretRequests.ts";
 import * as GuestShareService from "./guest/GuestShareService.ts";
@@ -1616,6 +1617,7 @@ export const layerWsRpc = (
       const commandOutputHub = yield* CommandOutputHub.CommandOutputHub;
       const threadViewers = yield* ThreadViewers.ThreadViewers;
       const providerSessionManager = yield* ProviderSessionManager.ProviderSessionManagerV2;
+      const outboundWebhooks = yield* OutboundWebhooks.OutboundWebhookService;
       const scheduledTasks = yield* ScheduledTasks.ScheduledTaskService;
       const secretRequests = yield* SecretRequests.SecretRequests;
       const guestShares = yield* GuestShareService.GuestShareService;
@@ -2749,6 +2751,28 @@ export const layerWsRpc = (
         [WS_METHODS.scheduledTasksGetWebhookDelivery]: (input) =>
           Effect.annotateCurrentSpan({ "scheduled_task.id": input.id }).pipe(
             Effect.andThen(scheduledTasks.getWebhookDelivery(input)),
+          ),
+        [WS_METHODS.outboundWebhooksSubscribe]: (_input) => outboundWebhooks.subscribe(),
+        [WS_METHODS.outboundWebhooksUpsert]: (input) => outboundWebhooks.upsert(input),
+        [WS_METHODS.outboundWebhooksListDeliveries]: (input) =>
+          Effect.annotateCurrentSpan({ "webhook.id": input.id }).pipe(
+            Effect.andThen(outboundWebhooks.listDeliveries(input)),
+          ),
+        [WS_METHODS.outboundWebhooksSetEnabled]: (input) =>
+          Effect.annotateCurrentSpan({ "webhook.id": input.id }).pipe(
+            Effect.andThen(outboundWebhooks.setEnabled(input)),
+          ),
+        [WS_METHODS.outboundWebhooksDelete]: (input) =>
+          Effect.annotateCurrentSpan({ "webhook.id": input.id }).pipe(
+            Effect.andThen(outboundWebhooks.delete(input)),
+          ),
+        [WS_METHODS.outboundWebhooksRotateSecret]: (input) =>
+          Effect.annotateCurrentSpan({ "webhook.id": input.id }).pipe(
+            Effect.andThen(outboundWebhooks.rotateSecret(input)),
+          ),
+        [WS_METHODS.outboundWebhooksTest]: (input) =>
+          Effect.annotateCurrentSpan({ "webhook.id": input.id }).pipe(
+            Effect.andThen(outboundWebhooks.test(input)),
           ),
         [WS_METHODS.serverProbe]: (_input) => Effect.succeed({}),
         [WS_METHODS.serverGetConfig]: (_input) =>

@@ -5129,7 +5129,46 @@ it.effect("offerChat defaults to true and persists per-environment updates", () 
   }).pipe(
     Effect.provide(
       layerServerSettings().pipe(
-        Layer.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
+        Layer.provideMerge(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
+      ),
+    ),
+  ),
+);
+
+it.effect("persists outboundWebhookNetwork atomically when one field stays at its default", () =>
+  Effect.gen(function* () {
+    const service = yield* ServerSettingsModule.ServerSettingsService;
+    yield* service.start;
+    const config = yield* ServerConfig.ServerConfig;
+    const fs = yield* FileSystem.FileSystem;
+
+    const loopbackOnly = yield* service.updateSettings({
+      outboundWebhookNetwork: { allowLoopback: true, allowed: [] },
+    });
+    assert.deepEqual(loopbackOnly.outboundWebhookNetwork, { allowLoopback: true, allowed: [] });
+    const loopbackFile = yield* decodeServerSettingsJson(
+      yield* fs.readFileString(config.settingsPath),
+    );
+    assert.deepEqual(loopbackFile.outboundWebhookNetwork, { allowLoopback: true, allowed: [] });
+
+    const rangeOnly = yield* service.updateSettings({
+      outboundWebhookNetwork: { allowLoopback: false, allowed: ["100.64.0.0/10"] },
+    });
+    assert.deepEqual(rangeOnly.outboundWebhookNetwork, {
+      allowLoopback: false,
+      allowed: ["100.64.0.0/10"],
+    });
+    const rangeFile = yield* decodeServerSettingsJson(
+      yield* fs.readFileString(config.settingsPath),
+    );
+    assert.deepEqual(rangeFile.outboundWebhookNetwork, {
+      allowLoopback: false,
+      allowed: ["100.64.0.0/10"],
+    });
+  }).pipe(
+    Effect.provide(
+      layerServerSettings().pipe(
+        Layer.provideMerge(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
       ),
     ),
   ),

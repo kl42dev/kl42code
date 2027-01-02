@@ -420,6 +420,7 @@ export const make = Effect.gen(function* () {
       linkThreadStream: true,
       threadTasksV1: true,
       threadLinksV1: true,
+      outboundWebhooks: true,
       peerThreadTasksRelayV1: true,
       linkThreadTasksReadV1: true,
       linkClientPairing: true,
