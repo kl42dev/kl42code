@@ -176,6 +176,7 @@ export const EnvironmentInternalErrorReason = Schema.Literals([
   "orchestration_thread_snapshot_failed",
   "orchestration_thread_bounded_snapshot_failed",
   "orchestration_thread_history_failed",
+  "captain_release_failed",
   "internal_error",
 ]);
 export type EnvironmentInternalErrorReason = typeof EnvironmentInternalErrorReason.Type;
@@ -795,6 +796,15 @@ const EnvironmentOrchestrationThreadHistoryErrors = [
   EnvironmentInternalError,
 ] as const;
 
+/** What ending every captain did. A thread in `failed` is still one, with the threads it runs. */
+export const CaptainReleaseResult = Schema.Struct({
+  released: Schema.Array(Schema.Struct({ threadId: ThreadId, title: Schema.String })),
+  failed: Schema.Array(
+    Schema.Struct({ threadId: ThreadId, title: Schema.String, reason: Schema.String }),
+  ),
+});
+export type CaptainReleaseResult = typeof CaptainReleaseResult.Type;
+
 class EnvironmentOrchestrationHttpApi extends HttpApiGroup.make("orchestration")
   .add(
     HttpApiEndpoint.get("shellSnapshot", "/api/orchestration/shell", {
@@ -836,6 +846,13 @@ class EnvironmentOrchestrationHttpApi extends HttpApiGroup.make("orchestration")
       query: EnvironmentOrchestrationThreadHistoryQuery,
       success: OrchestrationV2ThreadHistoryPage,
       error: EnvironmentOrchestrationThreadHistoryErrors,
+    }).middleware(EnvironmentAuthenticatedAuth),
+  )
+  .add(
+    HttpApiEndpoint.post("releaseCaptains", "/api/orchestration/captains/release", {
+      headers: OptionalBearerHeaders,
+      success: CaptainReleaseResult,
+      error: [EnvironmentScopeRequiredError, EnvironmentInternalError],
     }).middleware(EnvironmentAuthenticatedAuth),
   ) {}
 

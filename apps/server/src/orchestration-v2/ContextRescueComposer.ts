@@ -2,10 +2,9 @@ import {
   type CommandId,
   type OrchestrationV2ServerCommand,
   parseGoalCommand,
+  isNativeMaintenanceCommand,
 } from "@t3tools/contracts";
 import * as Context from "effect/Context";
-
-import { isNativeMaintenanceCommand } from "./CommandPolicy.ts";
 
 export const AuthenticatedComposerCommand = Context.Reference<CommandId | undefined>(
   "t3/orchestration-v2/AuthenticatedComposerCommand",

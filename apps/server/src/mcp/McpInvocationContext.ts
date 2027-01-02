@@ -29,6 +29,7 @@ const ALL_MCP_CAPABILITIES = [
   "pull-requests",
   "issues",
   "background-wait",
+  "captain",
 ] as const;
 export type McpCapability = (typeof ALL_MCP_CAPABILITIES)[number];
 
@@ -223,7 +224,8 @@ type DiscoveryGate =
   | "delegated_child"
   | "links_off"
   | "no_forge"
-  | "missing_background_wait";
+  | "missing_background_wait"
+  | "captains_only";
 
 interface DiscoveryFacts {
   readonly thread: boolean;
@@ -231,6 +233,7 @@ interface DiscoveryFacts {
   readonly backgroundWait?: boolean | undefined;
   readonly links?: boolean | undefined;
   readonly forge?: boolean | undefined;
+  readonly captain?: boolean | undefined;
 }
 
 export function discoveryGateAllows(
@@ -248,6 +251,8 @@ export function discoveryGateAllows(
       return facts.links;
     case "no_forge":
       return facts.forge;
+    case "captains_only":
+      return facts.captain === true;
   }
 }
 
@@ -264,6 +269,7 @@ function discoveryPredicate(gate: DiscoveryGate): () => boolean {
         backgroundWait: scope.capabilities.has("background-wait"),
         links: scope.linkedEnvironments,
         forge: scope.forge,
+        captain: scope.capabilities.has("captain"),
       }) !== false
     );
   };
@@ -274,6 +280,8 @@ export const hiddenFromOutsideClients = discoveryPredicate("outside_client");
 export const hiddenWithoutBackgroundWait = discoveryPredicate("missing_background_wait");
 export const hiddenWhileLinksOff = discoveryPredicate("links_off");
 export const hiddenWithoutForge = discoveryPredicate("no_forge");
+/** For the tools only a captain has, such as the one way it speaks to the user. */
+export const captainsOnly = discoveryPredicate("captains_only");
 
 export type McpCapabilityError<C extends McpCapability> = C extends "preview"
   ? PreviewAutomationUnavailableError

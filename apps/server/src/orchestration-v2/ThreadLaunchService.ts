@@ -114,6 +114,8 @@ export interface ThreadLaunchInput {
   readonly interactionMode: ProviderInteractionMode;
   readonly workspaceStrategy: ThreadLaunchWorkspaceStrategy;
   readonly initialMessage?: ThreadLaunchInitialMessage;
+  /** Starts a new thread as a captain. */
+  readonly captain?: boolean;
   /** Linked to the thread once it exists. */
   readonly initialIssues?: ReadonlyArray<ThreadLaunchIssue>;
   readonly importedNativeThread?: {
@@ -1499,6 +1501,7 @@ const make = Effect.gen(function* () {
                 interactionMode: input.interactionMode,
                 branch: initialBranch,
                 worktreePath: initialWorktreePath,
+                ...(input.captain === true ? { captain: true } : {}),
                 ...(input.importedNativeThread === undefined
                   ? {}
                   : { importedNativeThread: input.importedNativeThread }),

@@ -11,6 +11,7 @@ import type {
   ShellSnapshotOptions,
 } from "./ProjectionStore.ts";
 import {
+  type CaptainReleaseResult,
   type ChatAttachment,
   CommandId,
   ContextRescueError,
@@ -64,6 +65,7 @@ import * as Schema from "effect/Schema";
 import * as Semaphore from "effect/Semaphore";
 import * as Stream from "effect/Stream";
 
+import { isRunBy } from "./captain.ts";
 import * as CommandReceiptStore from "./CommandReceiptStore.ts";
 import * as ContextRescueStore from "./ContextRescueStore.ts";
 import * as EventSink from "./EventSink.ts";
@@ -448,6 +450,11 @@ export interface ThreadManagementServiceShape {
     Orchestrator.OrchestratorV2DispatchResult,
     Orchestrator.OrchestratorV2Error | ThreadManagementProviderInstanceDisabledError
   >;
+  /**
+   * Ends every captain and gives the threads they took over back to the user. A server without
+   * captains would leave those threads hidden under a thread that no longer runs them.
+   */
+  readonly releaseCaptains: Effect.Effect<CaptainReleaseResult, Orchestrator.OrchestratorV2Error>;
   readonly getThreadHistoryPage: Orchestrator.OrchestratorV2["Service"]["getThreadHistoryPage"];
   readonly getTimelinePage: Orchestrator.OrchestratorV2["Service"]["getTimelinePage"];
   readonly getMessageCount: Orchestrator.OrchestratorV2["Service"]["getMessageCount"];
@@ -507,6 +514,19 @@ export interface ThreadManagementServiceShape {
   readonly sendToThread: (
     input: ThreadManagementSendInput,
   ) => Effect.Effect<ThreadManagementSendResult, ThreadManagementFailure>;
+  /** Asks a captain's user something its turn does not wait for. */
+  readonly askCaptainUser: (input: {
+    readonly threadId: ThreadId;
+    readonly commandId: CommandId;
+    readonly question: string;
+    readonly choices: ReadonlyArray<string>;
+  }) => Effect.Effect<void, Orchestrator.OrchestratorV2Error>;
+  /** Shows the user where a captain's work stands, on its card in the thread lists. */
+  readonly setCaptainStatus: (input: {
+    readonly threadId: ThreadId;
+    readonly commandId: CommandId;
+    readonly status: string;
+  }) => Effect.Effect<void, Orchestrator.OrchestratorV2Error>;
   /** Stores what the thread's running turn returns, once it fits the schema that turn declared. */
   readonly submitRunOutput: (input: {
     readonly threadId: ThreadId;
@@ -568,6 +588,8 @@ export interface ThreadManagementServiceShape {
     readonly threadId: ThreadId;
     readonly commandId: CommandId;
     readonly reason?: string | undefined;
+    /** Spares work the children started after the stop was asked for. */
+    readonly requestedAt?: string | undefined;
   }) => Effect.Effect<
     void,
     Orchestrator.OrchestratorV2Error | ThreadManagementProviderInstanceDisabledError
@@ -1086,6 +1108,37 @@ const make = Effect.gen(function* () {
     return { dispatch: dispatched, projection, message, run, turnItem, delivery };
   });
 
+  /** Untraced: the lookup is part of its caller's span. */
+  const activeCaptainRun = Effect.fnUntraced(function* (
+    input: { readonly threadId: ThreadId; readonly commandId: CommandId },
+    commandType: "captain_question.record" | "captain_status.record",
+  ) {
+    const { runs } = yield* orchestrator.getThreadRecords(input.threadId, ["runs"], {
+      runStatuses: ["preparing", "starting", "running", "waiting"],
+    });
+    const run = runs.toSorted((a, b) => b.ordinal - a.ordinal)[0];
+    if (run !== undefined) return run.id;
+    return yield* new Orchestrator.OrchestratorDispatchError({
+      commandId: input.commandId,
+      commandType,
+      cause: "The captain has no active turn.",
+    });
+  });
+
+  const askCaptainUser: ThreadManagementServiceShape["askCaptainUser"] = Effect.fn(
+    "ThreadManagementService.askCaptainUser",
+  )(function* (input) {
+    const type = "captain_question.record";
+    yield* orchestrator.dispatch({ type, runId: yield* activeCaptainRun(input, type), ...input });
+  });
+
+  const setCaptainStatus: ThreadManagementServiceShape["setCaptainStatus"] = Effect.fn(
+    "ThreadManagementService.setCaptainStatus",
+  )(function* (input) {
+    const type = "captain_status.record";
+    yield* orchestrator.dispatch({ type, runId: yield* activeCaptainRun(input, type), ...input });
+  });
+
   const submitRunOutput: ThreadManagementServiceShape["submitRunOutput"] = Effect.fn(
     "ThreadManagementService.submitRunOutput",
   )(function* (input) {
@@ -1579,6 +1632,20 @@ const make = Effect.gen(function* () {
                 providerTurnId: providerTurn.id,
                 reason: FORCE_STOP_REASON,
               });
+        // A run that had ended with work left in the background stays completed, so nothing else
+        // takes back what a captain said about that work.
+        const shell = yield* orchestrator.getThreadShell(input.threadId);
+        if (shell?.captain?.status !== undefined) {
+          yield* orchestrator
+            .dispatch({
+              type: "captain_status.record",
+              commandId: CommandId.make(`${commandId}:status`),
+              threadId: input.threadId,
+              runId: run.id,
+              status: null,
+            })
+            .pipe(Effect.ignore);
+        }
       }
       // The run-end reaction may still be waiting for the lock when settlement returns.
       yield* orchestrator.settleForceStopQueue(input.threadId);
@@ -1833,7 +1900,7 @@ const make = Effect.gen(function* () {
     const failures: Array<
       Orchestrator.OrchestratorV2Error | ThreadManagementProviderInstanceDisabledError
     > = [];
-    const stoppedChildThreadIds = new Set<ThreadId>();
+    const requestedAt = input.requestedAt ?? DateTime.formatIso(yield* DateTime.now);
     for (const task of subagents) {
       if (task.origin !== "app_owned") continue;
       if (task.childThreadId === null) {
@@ -1869,21 +1936,52 @@ const make = Effect.gen(function* () {
             }).pipe(Effect.andThen(Effect.sync(() => failures.push(error)))),
           ),
         );
-        continue;
       }
-      const threadId = task.childThreadId;
-      // Follow-up tasks reuse a child thread; walk its subtree only once.
-      if (stoppedChildThreadIds.has(threadId)) continue;
-      stoppedChildThreadIds.add(threadId);
-      yield* dispatch({
-        type: "thread.stop",
-        commandId: CommandId.make(`${input.commandId}:stop:${threadId}`),
-        threadId,
-        stopDelegatedTasks: false,
-        ...(input.reason === undefined ? {} : { reason: input.reason }),
+    }
+    // Those that work for it now. Its records also name threads the user took back, and none that
+    // was idle when a captain took it over.
+    for (const threadId of yield* orchestrator.listAppOwnedChildThreadIds(input.threadId)) {
+      yield* Effect.gen(function* () {
+        const { thread, runs, providerThreads } = yield* orchestrator.getThreadRecords(
+          threadId,
+          ["runs", "providerThreads"],
+          { runStatuses: ["queued", "preparing", "starting", "running", "waiting"] },
+        );
+        const takenOverAt = thread.takenOver?.at;
+        if (takenOverAt !== undefined && Date.parse(takenOverAt) > Date.parse(requestedAt)) return;
+        // The user's own idle thread has nothing to stop, and Stop would hold its queue.
+        if (
+          takenOverAt === undefined ||
+          runs.length > 0 ||
+          providerThreads.some((row) => (row.pendingBackgroundTasks?.length ?? 0) > 0)
+        ) {
+          yield* dispatch({
+            type: "thread.stop",
+            commandId: CommandId.make(`${input.commandId}:stop:${threadId}`),
+            threadId,
+            expectedParentThreadId: input.threadId,
+            stopDelegatedTasks: false,
+            ...(input.reason === undefined ? {} : { reason: input.reason }),
+          });
+        }
+        yield* stopDelegatedTasks({
+          threadId,
+          commandId: input.commandId,
+          requestedAt,
+          reason: input.reason,
+        });
       }).pipe(
-        Effect.andThen(
-          stopDelegatedTasks({ threadId, commandId: input.commandId, reason: input.reason }),
+        // The user can take it back at any moment, and then it goes on.
+        Effect.catch((error) =>
+          orchestrator
+            .getThreadShell(threadId)
+            .pipe(
+              Effect.flatMap((shell) =>
+                shell !== null && isRunBy(shell.lineage, input.threadId)
+                  ? Effect.fail(error)
+                  : Effect.void,
+              ),
+            ),
         ),
         Effect.catch((error) =>
           Effect.logWarning("Unable to stop a delegated task", {
@@ -1973,6 +2071,29 @@ const make = Effect.gen(function* () {
     getProjectThreadRecords,
     getAgentAwarenessSnapshot: orchestrator.getAgentAwarenessSnapshot,
     getShellSnapshot: orchestrator.getShellSnapshot,
+    releaseCaptains: Effect.gen(function* () {
+      const { snapshotSequence, threads, archivedThreads } = yield* orchestrator.getShellSnapshot();
+      const released: Array<CaptainReleaseResult["released"][number]> = [];
+      const failed: Array<CaptainReleaseResult["failed"][number]> = [];
+      for (const { id: threadId, title, captain } of [...threads, ...archivedThreads]) {
+        if (captain == null) continue;
+        yield* orchestrator
+          .dispatch({
+            type: "thread.captain.set",
+            // A busy captain is refused, and the same id would replay that after its turn ended.
+            commandId: CommandId.make(`captain-release:${threadId}:${snapshotSequence}`),
+            threadId,
+            captain: false,
+          })
+          .pipe(
+            Effect.match({
+              onSuccess: () => void released.push({ threadId, title }),
+              onFailure: (error) => void failed.push({ threadId, title, reason: error.message }),
+            }),
+          );
+      }
+      return { released, failed };
+    }).pipe(Effect.withSpan("ThreadManagementService.releaseCaptains")),
     listActiveSubagentThreadIds: orchestrator.listActiveSubagentThreadIds,
     countThreads: orchestrator.countThreads,
     listActiveShellIndex: orchestrator.listActiveShellIndex,
@@ -1991,6 +2112,8 @@ const make = Effect.gen(function* () {
     getOrchestrationRoster: orchestrator.getOrchestrationRoster,
     listProjectThreads,
     sendToThread,
+    askCaptainUser,
+    setCaptainStatus,
     submitRunOutput,
     assertProviderInstanceEnabled,
     isProviderInstanceEnabledForProject,

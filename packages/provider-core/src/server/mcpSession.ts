@@ -9,6 +9,9 @@ export const MCP_TOOL_EXPOSURE_HEADER = "t3-tool-exposure";
 
 export const T3_LINKED_ENVIRONMENTS_ENV = "T3_LINKED_ENVIRONMENTS";
 
+/** Tells the generated OMP and Pi extensions that their thread is a captain. */
+export const T3_CAPTAIN_ENV = "T3_CAPTAIN";
+
 /**
  * Below the T3 MCP endpoint, with the same bearer token: the caller thread's pinned Labs Active
  * prompts, as `ActivePromptsPull`. OMP and Pi extensions read it in `before_agent_start`, which OMP
@@ -31,6 +34,14 @@ export interface McpProviderSessionConfig {
   /** True while a delegated task this thread started will wake it with its result. */
   readonly hasPendingWake?: Effect.Effect<boolean>;
 }
+
+/**
+ * A captain only talks and coordinates. Its brief is all it hears from T3 Code, so adapters leave
+ * the general instructions out, and the agent's own tools too where the provider can.
+ */
+export const isCaptainSession = (
+  session: Pick<McpProviderSessionConfig, "capabilities"> | undefined,
+): boolean => session?.capabilities?.has("captain") === true;
 
 export function withAgentDeviceEnvironment(
   base: NodeJS.ProcessEnv,

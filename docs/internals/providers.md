@@ -116,6 +116,18 @@ Ownership is cached per instance and re-read immediately before an update runs. 
 changed since the advisory, and reports success only when the refreshed provider is still installed
 with a readable, current version.
 
+## Captains
+
+A captain only talks and coordinates. Leave out T3's general instructions and remove the agent's own
+tools where the provider allows it. Never narrow the modes of the threads it runs: they are ordinary
+threads that keep the user's permissions.
+
+An adapter learns the role from the `captain` capability on the thread's MCP session
+([`isCaptainSession`](../../packages/provider-core/src/server/mcpSession.ts)), which is fixed for the
+life of a provider session, so taking or ending the role replaces the session. Where a provider
+cannot drop its own tools, only the captain's brief keeps it from using them. T3's own tools are
+always enforced by the server, so no adapter has to filter them.
+
 ## Protocol traps
 
 Codex async questions arrive as notifications and are answered with a new user message. There is

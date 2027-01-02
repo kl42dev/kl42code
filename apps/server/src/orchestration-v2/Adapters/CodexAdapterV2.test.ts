@@ -339,6 +339,30 @@ describe("CodexAdapterV2 runtime policy", () => {
     }),
   );
 
+  it.effect("keeps a captain's turn read-only and unasked in every runtime mode", () =>
+    Effect.gen(function* () {
+      for (const runtimeMode of ["approval-required", "full-access"] as const) {
+        const params = yield* CodexAdapterV2.buildCodexTurnStartParams({
+          nativeThreadId: "native-captain",
+          codexInput: [{ type: "text", text: "fix the crash" }],
+          runtimePolicy: {
+            runtimeMode,
+            interactionMode: "default",
+            cwd: "/workspace",
+            approvalPolicy: "on-request",
+            sandboxPolicy: { type: "dangerFullAccess" },
+          },
+          modelSelection: CODEX_TEST_MODEL_SELECTION,
+          hasT3Mcp: true,
+          captain: true,
+        });
+        assert.equal(params.approvalPolicy, "never");
+        assert.deepEqual(params.sandboxPolicy, { type: "readOnly" });
+        assert.notInclude(JSON.stringify(params.additionalContext), "T3 Code orchestration");
+      }
+    }),
+  );
+
   it.effect("sends MCP app model context as untrusted Codex context", () =>
     Effect.gen(function* () {
       const policy = { runtimeMode: "full-access", interactionMode: "default", cwd: null } as const;
@@ -568,6 +592,61 @@ describe("CodexAdapterV2 Library projection", () => {
           ),
         ),
       ),
+  );
+
+  it.effect("starts a captain without Codex's own tools or the user's MCP servers", () =>
+    Effect.gen(function* () {
+      const { adapter, requests } = yield* makeLibraryAdapter(() => ["user-server"]);
+      const mcpSessions = yield* McpProviderSessions.McpProviderSessions;
+      const configOf = Effect.fnUntraced(function* (capabilities: ReadonlyArray<string>) {
+        const threadId = ThreadId.make(`thread-${capabilities.join("-")}`);
+        const providerSessionId = ProviderSessionId.make(`session-${capabilities.join("-")}`);
+        yield* mcpSessions.set({
+          environmentId: EnvironmentId.make("environment"),
+          threadId,
+          providerSessionId,
+          providerInstanceId: CodexAdapterV2.CODEX_DEFAULT_INSTANCE_ID,
+          endpoint: "http://127.0.0.1/mcp",
+          authorizationHeader: "Bearer fixture",
+          browserToolsAvailable: false,
+          capabilities: new Set(capabilities),
+        });
+        const policy = {
+          threadId,
+          modelSelection: CODEX_TEST_MODEL_SELECTION,
+          runtimePolicy: CODEX_TEST_RUNTIME_POLICY,
+        };
+        const runtime = yield* adapter.openSession({ ...policy, providerSessionId });
+        yield* runtime.ensureThread(policy);
+        const params = requests.findLast(({ method }) => method === "thread/start")?.params;
+        return (params as { readonly config: Record<string, unknown> }).config;
+      });
+      const withheld = {
+        "features.shell_tool": false,
+        "features.unified_exec": false,
+        "features.multi_agent": false,
+        web_search: "disabled",
+        "mcp_servers.user-server.enabled": false,
+      };
+      const captain = yield* configOf(["orchestration", "captain"]);
+      assert.deepInclude(captain, withheld);
+      const t3Server = (config: Record<string, unknown>) =>
+        config["mcp_servers.t3-code"] as Record<string, unknown>;
+      assert.equal(t3Server(captain).default_tools_approval_mode, "approve");
+      const worker = yield* configOf(["orchestration"]);
+      for (const key of Object.keys(withheld)) assert.notProperty(worker, key);
+      assert.notProperty(t3Server(worker), "default_tools_approval_mode");
+    }).pipe(
+      Effect.scoped,
+      Effect.provide(
+        Layer.mergeAll(
+          IdAllocator.layer,
+          McpProviderSessions.layer,
+          NodeServices.layer,
+          NodeCrypto.layer,
+        ),
+      ),
+    ),
   );
 
   it.effect("applies each projection on its own app-server without touching native config", () =>

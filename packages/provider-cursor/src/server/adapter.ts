@@ -1129,6 +1129,7 @@ export function buildCursorPrompt(input: {
   readonly hasT3Mcp: boolean;
   readonly hasDeviceTools: boolean;
   readonly linkedEnvironmentsEnabled: boolean;
+  readonly captain?: boolean;
   readonly model: string;
   readonly runtimePolicy: ProviderAdapter.ProviderAdapterV2RuntimePolicy;
   readonly activePrompts: string | undefined;
@@ -1141,6 +1142,7 @@ export function buildCursorPrompt(input: {
     hasT3Mcp: input.hasT3Mcp,
     device: input.hasDeviceTools,
     linkedEnvironmentsEnabled: input.linkedEnvironmentsEnabled,
+    captain: input.captain,
     model: input.model,
     runtimePolicy: input.runtimePolicy,
   });
@@ -3161,6 +3163,7 @@ export const makeCursorAdapterV2 = Effect.fn("makeCursorAdapterV2")(function* (
             linkedEnvironmentsEnabled:
               (yield* mcpSessions.read(turnInput.threadId, adapterOptions.instanceId))
                 ?.linkedEnvironmentsEnabled ?? false,
+            captain: turnInput.appThread.captain != null,
             model: turnInput.modelSelection.model,
             runtimePolicy: turnInput.runtimePolicy,
             activePrompts: turnInput.activePrompts,
@@ -3308,7 +3311,10 @@ export const makeCursorAdapterV2 = Effect.fn("makeCursorAdapterV2")(function* (
             // A send-time set replaces the create-time set, so the workspace servers go only here and are
             // read again each turn from mcp.json and mcp-disabled.json; both merge with settingSources.
             const turnMcpServers = {
-              ...(yield* resolveWorkspaceMcpServers(turnInput.runtimePolicy.cwd)),
+              // A captain only gets T3's tools.
+              ...(McpProviderSession.isCaptainSession(mcpSession)
+                ? {}
+                : yield* resolveWorkspaceMcpServers(turnInput.runtimePolicy.cwd)),
               ...mcpServers,
             };
             const sdkRun = yield* agent.session

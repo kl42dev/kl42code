@@ -1504,6 +1504,20 @@ it.effect("requires provider management to send /logout through chat", () =>
       ),
     );
     yield* manager[ORCHESTRATION_V2_WS_METHODS.dispatchCommand](message("manager", "/logout"));
+    // Someone who may only read, such as a viewer, can neither make a captain nor hand it a thread.
+    const reader = yield* RpcTest.makeClient(group).pipe(
+      Effect.provide(Layer.merge(handler, RpcAuthorization.layer([AuthOrchestrationReadScope]))),
+    );
+    const common = { commandId: CommandId.make("captain"), threadId: ThreadId.make("thread") };
+    for (const command of [
+      { ...common, type: "thread.captain.set" as const, captain: true },
+      { ...common, type: "thread.captain.assign" as const, captainThreadId: null },
+    ]) {
+      const refused = reader[ORCHESTRATION_V2_WS_METHODS.dispatchCommand](command);
+      expect(yield* refused.pipe(Effect.flip)).toMatchObject({
+        requiredPermission: AuthOrchestrationOperateScope,
+      });
+    }
     expect(handled).toEqual([
       "hello",
       "attached",

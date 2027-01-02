@@ -66,6 +66,7 @@ export async function loadMcpBridge(
     readonly runtimeMode?: string;
     readonly pathApi?: typeof NodePath;
     readonly linkedEnvironmentsEnabled?: boolean;
+    readonly captain?: boolean;
     readonly inputSchema?: Record<string, unknown>;
     /** The JSON T3 answers to each active-prompts pull; a thrown error is a failed pull. */
     readonly activePrompts?: () => unknown;
@@ -121,6 +122,7 @@ export async function loadMcpBridge(
         T3_PI_MCP_EXTENSION_PATH: "/fixture/pi-t3-extension.ts",
         T3_PI_RUNTIME_MODE: options.runtimeMode,
         T3_LINKED_ENVIRONMENTS: String(options.linkedEnvironmentsEnabled === true),
+        ...(options.captain === true ? { T3_CAPTAIN: "1" } : {}),
       },
     },
     AbortSignal,

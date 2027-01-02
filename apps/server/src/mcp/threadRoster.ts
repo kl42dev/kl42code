@@ -243,6 +243,7 @@ export const readOrchestrationRoster = Effect.fn("mcp.readOrchestrationRoster")(
     launchedFrom?.environmentId === undefined ? launchedFrom?.threadId : undefined;
   const {
     delegates: roster,
+    takenOver,
     links,
     activeLinks,
     shells,
@@ -278,6 +279,23 @@ export const readOrchestrationRoster = Effect.fn("mcp.readOrchestrationRoster")(
       linkedAt: DateTime.formatIso(link.createdAt),
     };
   };
+  const takenOverThreads = takenOver.flatMap(({ threadId, takenAt }) => {
+    const shell = shells.get(threadId);
+    return shell === undefined
+      ? []
+      : [
+          {
+            threadId,
+            title: shell.title,
+            link: formatThreadLink({ environmentId: scope.environmentId, threadId }, shell.title),
+            status: listedThreadStatus(shell),
+            ...(shell.archivedAt === null ? {} : { archived: true as const }),
+            ...(shell.settledOverride === "settled" ? { settled: true as const } : {}),
+            pendingRequestCount: roster.pendingRequestCounts.get(threadId) ?? 0,
+            linkedAt: takenAt,
+          },
+        ];
+  });
   const section = (kind: OrchestrationV2ThreadLink["kind"]) => {
     const listed = links.filter(({ link }) => link.kind === kind);
     const totalOf = (open: boolean) => listed.find((entry) => entry.open === open)?.total ?? 0;
@@ -343,6 +361,14 @@ export const readOrchestrationRoster = Effect.fn("mcp.readOrchestrationRoster")(
       })),
       omittedCount: (includeFinished ? roster.total : roster.active) - roster.delegates.length,
     },
+    ...(takenOver.length === 0
+      ? {}
+      : {
+          takenOver: {
+            items: takenOverThreads,
+            omittedCount: takenOver.length - takenOverThreads.length,
+          },
+        }),
     launched: launched.list,
     coordinated: coordinated.list,
   } satisfies OrchestratorMcpOrchestrationRosterResult;

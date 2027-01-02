@@ -30,6 +30,7 @@ import {
   RunAttemptId,
   NodeId,
   ThreadId,
+  isNativeMaintenanceCommand,
 } from "@t3tools/contracts";
 import * as Cause from "effect/Cause";
 import * as Context from "effect/Context";
@@ -41,6 +42,7 @@ import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as Predicate from "effect/Predicate";
 import * as Schema from "effect/Schema";
+import * as Struct from "effect/Struct";
 import { isImageAttachment } from "@t3tools/provider-core/server/attachmentPrompt";
 
 import * as ServerConfig from "../config.ts";
@@ -61,11 +63,16 @@ import { holdStartingProviderHostRun } from "./holdStartingProviderHostRun.ts";
 import * as ProviderUsageAnalytics from "../telemetry/ProviderUsageAnalytics.ts";
 import * as ContextRescueService from "./ContextRescueService.ts";
 import * as ContextHandoffService from "./ContextHandoffService.ts";
+import { canForkBusySourceNatively, isActiveRun } from "./CommandPolicy.ts";
 import {
-  canForkBusySourceNatively,
-  isActiveRun,
-  isNativeMaintenanceCommand,
-} from "./CommandPolicy.ts";
+  captainBrief,
+  makeReadCaptainInstructions,
+  markMovesTold,
+  readCompactedAt,
+  readUntoldMoves,
+  withCaptainNote,
+  withUntoldMoves,
+} from "./captain.ts";
 import { contextBoundaryOrdinal, isScheduledFreshRun } from "./contextBoundary.ts";
 import {
   DEFAULT_HANDOFF_TOKEN_CAP,
@@ -77,7 +84,11 @@ import {
   historicalMessage,
   latestNativeContextUsage,
 } from "@t3tools/provider-core/server/handoffBudget";
-import { deliverContextHandoffs, withInlineContext } from "./ContextHandoffDelivery.ts";
+import {
+  deliverContextHandoffs,
+  isSlashCommandMessage,
+  withInlineContext,
+} from "./ContextHandoffDelivery.ts";
 import { isProviderCommand, outputInstructions } from "./runOutput.ts";
 import * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
@@ -324,6 +335,7 @@ export const layer: Layer.Layer<
     );
     const providerSessions = yield* ProviderSessionManager.ProviderSessionManagerV2;
     const serverSettings = yield* ServerSettings.ServerSettingsService;
+    const readCaptainInstructions = yield* makeReadCaptainInstructions;
     const runExecution = yield* RunExecutionService.RunExecutionServiceV2;
     const runtimePolicy = yield* RuntimePolicy.RuntimePolicyV2;
     const restoreMissingWorktree = yield* makeRestoreMissingWorktree;
@@ -1474,10 +1486,67 @@ export const layer: Layer.Layer<
         session.providerSession.capabilities.turns.supportsNativeGoals === true;
       const goalCommand = goalDriver && parseGoalCommand(providerMessage) !== null;
       // Part of the user text, so every way a turn starts carries it, after the user's own words.
-      const userText =
-        run.outputSchema === undefined || goalCommand || isProviderCommand(providerMessage)
+      const plainText = goalCommand || isProviderCommand(providerMessage);
+      const askedText =
+        run.outputSchema === undefined || plainText
           ? messageText
           : `${messageText}\n\n${outputInstructions(run.outputSchema)}`;
+      const captain = projection.thread.captain ?? null;
+      const untoldMoves =
+        captain === null || plainText ? [] : yield* readUntoldMoves(projectionStore, run.threadId);
+      const captainInstructions = captain === null ? null : yield* readCaptainInstructions();
+      const notedText =
+        captain === null || plainText
+          ? askedText
+          : withUntoldMoves(
+              withCaptainNote(
+                manualResume && askedText === "" ? RESUME_PROMPT : askedText,
+                providerMessage,
+                captainInstructions,
+              ),
+              untoldMoves,
+            );
+      const compactedAt =
+        captain === null
+          ? null
+          : yield* readCompactedAt(projectionStore, run.threadId, providerThread.id);
+      const briefedAt = yield* DateTime.now;
+      const heardAttemptIds = new Set(projection.providerTurns.map((turn) => turn.runAttemptId));
+      const slashCommandIds = new Set(
+        projection.messages.filter(isSlashCommandMessage).map((candidate) => candidate.id),
+      );
+      const briefFor = (target: Pick<OrchestrationV2ProviderThread, "id" | "nativeThreadRef">) =>
+        isSlashCommandMessage(providerMessage)
+          ? ""
+          : captainBrief(
+              projection.thread,
+              projection.attempts.flatMap((source) => {
+                const heardIn = projection.runs.find((candidate) => candidate.id === source.runId);
+                return heardIn === undefined ||
+                  !heardAttemptIds.has(source.id) ||
+                  heardIn.ordinal > run.ordinal ||
+                  heardIn.status === "rolled_back" ||
+                  slashCommandIds.has(heardIn.userMessageId)
+                  ? []
+                  : [
+                      {
+                        startedAt: source.startedAt ?? heardIn.requestedAt,
+                        sameConversation:
+                          source.providerThreadId === target.id &&
+                          (source.nativeThreadId === undefined ||
+                            source.nativeThreadId === target.nativeThreadRef?.nativeId),
+                      },
+                    ];
+              }),
+              compactedAt,
+              briefedAt,
+              captainInstructions,
+            );
+      const brief = briefFor(providerThread);
+      const userText = brief === "" ? notedText : `${notedText}\n\n${brief}`;
+      // A native resume sends no text, so it cannot tell a captain what it has yet to hear.
+      const resumesUntold =
+        manualResume && captain !== null && (untoldMoves.length > 0 || brief !== "");
       // The provider turn marks cancellation work delivered; restart continuations use their own text or resume natively.
       const noteContinuation = isRestartNoteContinuation(
         run,
@@ -2591,7 +2660,8 @@ export const layer: Layer.Layer<
           nodeId: rootNode.id,
           providerInstanceId: run.providerInstanceId,
           occurredAt: now,
-          payload: runningRun,
+          // The thread can have moved to a captain since this start read its run.
+          payload: Struct.omit(runningRun, ["delegatedTaskId"]),
         },
         {
           id: yield* idAllocator.allocate.event({ threadId: projection.thread.id }),
@@ -2707,6 +2777,8 @@ export const layer: Layer.Layer<
           ],
         });
       });
+      // A session replaced on the way here has not heard the brief that the lost one had.
+      const lostBrief = brief === "" ? briefFor(runningProviderThread) : "";
       const startWithHandoffs = Effect.fn("ProviderTurnStartService.startWithHandoffs")(
         function* (turnInput: Parameters<typeof session.startTurn>[0], compact = false) {
           const handoffs = handoffsForPrompt(effectiveHandoffs, retryHandoff);
@@ -2765,7 +2837,7 @@ export const layer: Layer.Layer<
             sideChatHandoff === undefined || compact || goalCommand
               ? ""
               : sideChatHandoff.summaryText;
-          const context = [delivery.context, sideChatContext, restartNote]
+          const context = [delivery.context, sideChatContext, restartNote, compact ? "" : lostBrief]
             .filter((part) => part !== "")
             .join("\n\n");
           const { restartContinuationOfRunId: _resumedRunId, ...promptedInput } = preparedInput;
@@ -2773,7 +2845,7 @@ export const layer: Layer.Layer<
           const { resume: _resume, ...contextInput } = startInput;
           const { message: resumeMessage, resume: _resumeIntent, ...resumeInput } = startInput;
           // Like pending history, pending images need a prompt; native resume carries none.
-          const prompted = context !== "" || missedAttachments.length > 0;
+          const prompted = resumesUntold || context !== "" || missedAttachments.length > 0;
           // A resume that must be prompted still needs a request, or the agent has nothing to do.
           const requestText =
             turnInput.resume && prompted && userText === "" ? RESUME_PROMPT : userText;
@@ -2848,6 +2920,8 @@ export const layer: Layer.Layer<
         retryHandoff.attachments.length === 0 &&
         sideChatHandoff === undefined &&
         restartNote === "" &&
+        lostBrief === "" &&
+        !resumesUntold &&
         !noteContinuation
           ? session
           : makeDeliverySession(session, startWithHandoffs);
@@ -2877,6 +2951,30 @@ export const layer: Layer.Layer<
                   }),
                 ),
             };
+      // The message is out. Saying it twice is better than failing the turn.
+      const recordTold = markMovesTold(projectionStore, providerMessage, untoldMoves).pipe(
+        Effect.flatMap((events) =>
+          events.length === 0 ? Effect.void : eventSink.write({ events }),
+        ),
+        Effect.catchCause((cause) =>
+          Effect.logWarning("Could not record what a captain was told", {
+            threadId: run.threadId,
+            cause,
+          }),
+        ),
+      );
+      const { resumeTurn } = linkedDeliverySession;
+      const tellingSession: ProviderAdapter.ProviderAdapterV2SessionRuntime =
+        untoldMoves.length === 0
+          ? linkedDeliverySession
+          : {
+              ...linkedDeliverySession,
+              startTurn: (turn) =>
+                linkedDeliverySession.startTurn(turn).pipe(Effect.tap(() => recordTold)),
+              ...(resumeTurn === undefined
+                ? {}
+                : { resumeTurn: (turn) => resumeTurn(turn).pipe(Effect.tap(() => recordTold)) }),
+            };
       return runExecution.startRootRun({
         commandId: CommandId.make(`command:effect:provider-turn.start:${run.id}`),
         appThread: projection.thread,
@@ -2884,7 +2982,7 @@ export const layer: Layer.Layer<
           ? {}
           : { deliveryRequestId: input.deliveryRequestId }),
         providerSessionId,
-        session: linkedDeliverySession,
+        session: tellingSession,
         ...(piDurableDelivery === undefined ? {} : { piDurableDelivery }),
         ...(seedClaim === undefined || rescue === undefined
           ? {}

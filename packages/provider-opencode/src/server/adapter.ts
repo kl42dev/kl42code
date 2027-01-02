@@ -63,6 +63,7 @@ import * as Stream from "effect/Stream";
 import { brokenVersionDetail } from "@t3tools/provider-core/server/compatibility";
 import * as ProviderHost from "@t3tools/provider-core/server/ProviderHost";
 import { mcpToolPresentation } from "@t3tools/provider-core/server/mcpToolPresentation";
+import * as McpProviderSession from "@t3tools/provider-core/server/mcpSession";
 import * as McpProviderSessions from "@t3tools/provider-core/server/McpProviderSessions";
 import * as ProviderEventLoggers from "@t3tools/provider-core/server/ProviderEventLoggers";
 import {
@@ -1287,6 +1288,7 @@ export function buildOpenCodeOrchestrationSystemPrompt(input: {
   readonly hasT3Mcp: boolean;
   readonly device: boolean;
   readonly linkedEnvironmentsEnabled: boolean | undefined;
+  readonly captain?: boolean;
 }): string | undefined {
   return t3OrchestrationSystemPrompt(
     t3InstructionSections({ driver: OPENCODE_PROVIDER, ...input }),
@@ -1298,6 +1300,7 @@ export function buildOpenCodePromptSystem(input: {
   readonly model: string;
   readonly runtimePolicy: ProviderAdapter.ProviderAdapterV2RuntimePolicy;
   readonly activePrompts: string | undefined;
+  readonly captain?: boolean;
 }): string {
   return [
     input.orchestrationSystemPrompt,
@@ -1306,6 +1309,7 @@ export function buildOpenCodePromptSystem(input: {
         driver: OPENCODE_PROVIDER,
         model: input.model,
         runtimePolicy: input.runtimePolicy,
+        captain: input.captain,
       }),
     ),
     input.activePrompts,
@@ -1374,6 +1378,7 @@ export const makeOpenCodeAdapterV2 = Effect.fn("makeOpenCodeAdapterV2")(function
           hasT3Mcp,
           device: mcpSession?.capabilities?.has("device") === true,
           linkedEnvironmentsEnabled: mcpSession?.linkedEnvironmentsEnabled,
+          captain: McpProviderSession.isCaptainSession(mcpSession),
         });
         if (hasT3Mcp) {
           yield* OpenCodeRuntime.runOpenCodeSdk("mcp.add", () =>
@@ -4244,6 +4249,7 @@ export const makeOpenCodeAdapterV2 = Effect.fn("makeOpenCodeAdapterV2")(function
               model: turn.modelSelection.model,
               runtimePolicy: turn.runtimePolicy,
               activePrompts: turn.activePrompts,
+              captain: turn.appThread.captain != null,
             }),
           };
         };

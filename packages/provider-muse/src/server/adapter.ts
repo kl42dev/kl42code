@@ -308,6 +308,7 @@ export function buildMuseRuntimePrompt(input: {
   readonly model: string | undefined;
   readonly reasoningEffort: string | undefined;
   readonly runtimePolicy: ProviderAdapter.ProviderAdapterV2RuntimePolicy;
+  readonly captain?: boolean;
 }): string {
   return t3RuntimePrompt(t3InstructionSections({ driver: MUSE_PROVIDER, ...input }));
 }
@@ -2243,6 +2244,7 @@ export const makeMuseAdapterV2 = Effect.fn("makeMuseAdapterV2")(function* (
                       model: session.model ?? undefined,
                       reasoningEffort: effort,
                       runtimePolicy: turnInput.runtimePolicy,
+                      captain: turnInput.appThread.captain != null,
                     }),
                   },
                   ...(sendActivePrompts === undefined

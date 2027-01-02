@@ -2451,6 +2451,23 @@ const commandReadsSkipSettledLeafNodes = Effect.gen(function* () {
     running: ThreadId.make("thread:settled-subagents:child-a"),
     "no-delivery": ThreadId.make("thread:settled-subagents:child-b"),
   };
+  for (const childThreadId of new Set(Object.values(childThreadIds))) {
+    yield* store.apply({
+      id: EventId.make(`event:${childThreadId}:created`),
+      type: "thread.created",
+      threadId: childThreadId,
+      occurredAt: now,
+      payload: {
+        ...(yield* store.getThread(threadId)),
+        id: childThreadId,
+        lineage: {
+          parentThreadId: threadId,
+          relationshipToParent: "subagent",
+          rootThreadId: threadId,
+        },
+      },
+    });
+  }
   for (const [index, [name, run, status, delivery]] of subagents.entries()) {
     const id = NodeId.make(`node:settled-subagents:${name}`);
     const childThreadId = childThreadIds[name] ?? null;

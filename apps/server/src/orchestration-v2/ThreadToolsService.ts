@@ -67,6 +67,7 @@ const issuedCapabilities = (capabilities: ReadonlySet<string> | undefined) => ({
   browser: capability(capabilities?.has("preview")),
   devices: capability(capabilities?.has("device")),
   backgroundWait: capability(capabilities?.has("background-wait")),
+  ...(capabilities?.has("captain") ? { captain: "granted" as const } : {}),
 });
 
 function observedDeviceReadiness(
@@ -216,6 +217,7 @@ const make = Effect.gen(function* () {
         attachment: state,
         capabilities: live?.capabilities,
         delegated: thread.delegated,
+        captain: thread.captain,
         forge: forge?.available,
         links,
         plain: list.plain,

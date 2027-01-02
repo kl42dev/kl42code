@@ -912,11 +912,20 @@ const isProviderAdapterRuntimeRequestResponseError = Schema.is(
   ProviderAdapter.ProviderAdapterRuntimeRequestResponseError,
 );
 
-function codexRuntimeModeTurnDefaults(runtimeMode: RuntimeMode): {
+interface CodexTurnPermissions {
   readonly approvalPolicy: CodexSchema.V2TurnStartParams__AskForApproval;
   readonly approvalsReviewer: CodexSchema.V2TurnStartParams__ApprovalsReviewer;
   readonly sandboxPolicy: CodexSchema.V2TurnStartParams__SandboxPolicy;
-} {
+}
+
+/** Codex always offers `apply_patch`; only the sandbox keeps a captain from editing. */
+const CODEX_CAPTAIN_PERMISSIONS: CodexTurnPermissions = {
+  approvalPolicy: "never",
+  approvalsReviewer: "user",
+  sandboxPolicy: { type: "readOnly" },
+};
+
+function codexRuntimeModeTurnDefaults(runtimeMode: RuntimeMode): CodexTurnPermissions {
   switch (runtimeMode) {
     case "approval-required":
       return {
@@ -992,6 +1001,7 @@ export const buildCodexTurnStartParams = Effect.fn("CodexAdapterV2.buildCodexTur
     readonly runtimePolicy: ProviderAdapter.ProviderAdapterV2RuntimePolicy;
     readonly modelSelection: ModelSelection;
     readonly hasT3Mcp?: boolean;
+    readonly captain?: boolean;
     readonly browserToolsAvailable?: boolean;
     readonly deviceToolsAvailable?: boolean;
     readonly linkedEnvironmentsEnabled?: boolean;
@@ -1008,13 +1018,16 @@ export const buildCodexTurnStartParams = Effect.fn("CodexAdapterV2.buildCodexTur
     /** The user's `model_reasoning_summary` from the Codex config, when set. */
     readonly configuredReasoningSummary?: CodexSchema.V2TurnStartParams__ReasoningSummary;
   }) {
-    const runtimeModeDefaults = codexRuntimeModeTurnDefaults(input.runtimePolicy.runtimeMode);
+    const captain = input.captain === true;
+    const runtimeModeDefaults = captain
+      ? CODEX_CAPTAIN_PERMISSIONS
+      : codexRuntimeModeTurnDefaults(input.runtimePolicy.runtimeMode);
     const approvalPolicy =
-      input.runtimePolicy.approvalPolicy === undefined
+      captain || input.runtimePolicy.approvalPolicy === undefined
         ? runtimeModeDefaults.approvalPolicy
         : yield* decodeTurnApprovalPolicy(input.runtimePolicy.approvalPolicy);
     const baseSandboxPolicy =
-      input.runtimePolicy.sandboxPolicy === undefined
+      captain || input.runtimePolicy.sandboxPolicy === undefined
         ? runtimeModeDefaults.sandboxPolicy
         : yield* decodeTurnSandboxPolicy(input.runtimePolicy.sandboxPolicy);
     const extraRoots = input.runtimePolicy.workspace?.extraRoots ?? [];
@@ -1053,6 +1066,7 @@ export const buildCodexTurnStartParams = Effect.fn("CodexAdapterV2.buildCodexTur
         browser: input.browserToolsAvailable ?? true,
         device: input.deviceToolsAvailable ?? false,
         linkedEnvironmentsEnabled: input.linkedEnvironmentsEnabled ?? false,
+        captain,
       },
       input.runtimePolicy,
       input.hasT3Mcp === true,
@@ -1741,6 +1755,19 @@ export class CodexAppServerClientFactory extends Context.Service<
   CodexAppServerClientFactoryShape
 >()("t3/orchestration-v2/Adapters/CodexAdapterV2/CodexAppServerClientFactory") {}
 
+/** Codex still offers `apply_patch` and its subagents, which run without a shell and read-only. */
+const CODEX_CAPTAIN_CONFIG = {
+  "features.shell_tool": false,
+  "features.unified_exec": false,
+  "features.view_image": false,
+  "features.image_generation": false,
+  "features.multi_agent": false,
+  "features.multi_agent_v2": false,
+  "features.apps": false,
+  "features.plugins": false,
+  web_search: "disabled",
+} as const;
+
 /** MCP startup grace in milliseconds; the 1 s default excludes cold npx/uvx servers from the first model request. */
 export const CODEX_THREAD_CONFIG = {
   "tools.update_plan.enabled": true,
@@ -1772,10 +1799,19 @@ function codexStdioMcpServerNames(mcpServers: unknown): ReadonlyArray<string> {
     .map(([name]) => name);
 }
 
+/** The configured MCP servers a thread config can name. Codex splits override keys on every dot. */
+function codexMcpServerNames(mcpServers: unknown): ReadonlyArray<string> {
+  return mcpServers === null || typeof mcpServers !== "object"
+    ? []
+    : Object.keys(mcpServers).filter((name) => !name.includes("."));
+}
+
 function codexThreadRuntimeParams(input: {
   readonly threadId: ThreadId | null;
   readonly mcpSession: McpProviderSession.McpProviderSessionConfig | undefined;
   readonly stdioMcpServers?: ReadonlyArray<string>;
+  /** Every server the user's config defines. */
+  readonly mcpServerNames?: ReadonlyArray<string>;
   readonly modelSelection?: { readonly model: string };
   readonly contextPolicyLimit?: number | undefined;
   readonly cwd: string | null;
@@ -1787,6 +1823,7 @@ function codexThreadRuntimeParams(input: {
   readonly config: Readonly<Record<string, Schema.Json>>;
 } {
   const { mcpSession } = input;
+  const captain = McpProviderSession.isCaptainSession(mcpSession);
   const t3Server =
     mcpSession === undefined
       ? undefined
@@ -1794,12 +1831,22 @@ function codexThreadRuntimeParams(input: {
           url: mcpSession.endpoint,
           tool_timeout_sec: CODEX_T3_MCP_TOOL_TIMEOUT_SEC,
           http_headers: { Authorization: mcpSession.authorizationHeader },
+          // Nothing else can approve a captain's calls: its turns never ask.
+          ...(captain ? { default_tools_approval_mode: "approve" } : {}),
         };
   return {
     ...(input.cwd === null ? {} : { cwd: input.cwd }),
     ...(input.modelSelection === undefined ? {} : { model: input.modelSelection.model }),
     config: {
       ...CODEX_THREAD_CONFIG,
+      ...(captain
+        ? {
+            ...CODEX_CAPTAIN_CONFIG,
+            ...Object.fromEntries(
+              (input.mcpServerNames ?? []).map((name) => [`mcp_servers.${name}.enabled`, false]),
+            ),
+          }
+        : {}),
       ...(input.contextPolicyLimit === undefined
         ? {}
         : {
@@ -2545,6 +2592,7 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
               cwd,
               library,
               stdioMcpServers: codexStdioMcpServerNames(servers),
+              mcpServerNames: codexMcpServerNames(servers),
             }),
             ...(endpoint ? { modelProvider: endpoint.modelProvider } : {}),
           };
@@ -8590,6 +8638,7 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
               runtimePolicy: turnInput.runtimePolicy,
               modelSelection: turnInput.modelSelection,
               hasT3Mcp: mcpSession !== undefined,
+              captain: McpProviderSession.isCaptainSession(mcpSession),
               browserToolsAvailable: mcpSession?.browserToolsAvailable ?? true,
               deviceToolsAvailable: mcpSession?.capabilities?.has("device") ?? false,
               linkedEnvironmentsEnabled: mcpSession?.linkedEnvironmentsEnabled ?? false,

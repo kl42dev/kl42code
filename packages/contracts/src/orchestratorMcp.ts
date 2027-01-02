@@ -689,6 +689,13 @@ export const OrchestratorMcpOrchestrationRosterResult = Schema.Struct({
     items: Schema.Array(OrchestratorMcpRosterDelegate),
     omittedCount: NonNegativeInt,
   }),
+  /** Threads a captain took over that have no task yet, as they were idle. `linkedAt` is when. */
+  takenOver: Schema.optional(
+    Schema.Struct({
+      items: Schema.Array(OrchestratorMcpRosterThread),
+      omittedCount: NonNegativeInt,
+    }),
+  ),
   launched: Schema.Struct({
     items: Schema.Array(OrchestratorMcpRosterThread),
     omittedCount: NonNegativeInt,

@@ -1035,6 +1035,7 @@ it.effect.each([
       ),
       Layer.provide(
         Layer.mock(Orchestrator.OrchestratorV2)({
+          getThreadShell: () => Effect.succeed(null),
           getThreadRecords: () =>
             Effect.succeed({
               thread: { id: threadId, deletedAt: null },

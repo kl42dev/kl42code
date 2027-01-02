@@ -222,6 +222,15 @@ type WithOptionalCommandId<Command> = Command extends unknown
   ? Omit<Command, "commandId"> & Pick<CommandMetadata, "commandId">
   : never;
 
+export interface SetThreadCaptainInput extends ThreadCommandInput {
+  readonly captain: boolean;
+}
+
+export interface AssignThreadCaptainInput extends ThreadCommandInput {
+  /** The captain to move it to, or the one to take it back from. */
+  readonly move: { readonly to: ThreadId } | { readonly from: ThreadId };
+}
+
 interface StartThreadBootstrap {
   readonly createThread?: {
     readonly projectId: ProjectId;
@@ -232,6 +241,8 @@ interface StartThreadBootstrap {
     readonly branch: string | null;
     readonly worktreePath: string | null;
     readonly createdAt: string;
+    /** Starts the thread as a captain. */
+    readonly captain?: boolean;
     readonly initialIssues?: ReadonlyArray<ThreadLaunchIssue>;
   };
   readonly prepareWorktree?: {
@@ -936,6 +947,30 @@ export const setThreadActivePrompts = Effect.fn("EnvironmentCommands.setThreadAc
   },
 );
 
+export const setThreadCaptain = Effect.fn("EnvironmentCommands.setThreadCaptain")(function* (
+  input: SetThreadCaptainInput,
+) {
+  return yield* dispatch({
+    type: "thread.captain.set",
+    commandId: yield* allocateCommandId(input),
+    threadId: input.threadId,
+    captain: input.captain,
+  });
+});
+
+export const assignThreadCaptain = Effect.fn("EnvironmentCommands.assignThreadCaptain")(function* (
+  input: AssignThreadCaptainInput,
+) {
+  return yield* dispatch({
+    type: "thread.captain.assign",
+    commandId: yield* allocateCommandId(input),
+    threadId: input.threadId,
+    ...("to" in input.move
+      ? { captainThreadId: input.move.to }
+      : { captainThreadId: null, expectedCaptainThreadId: input.move.from }),
+  });
+});
+
 // Servers without native resume dispatch command.text verbatim; newer ones clear
 // it when manualContinuationOfRunId is set.
 const MANUAL_CONTINUATION_FALLBACK_TEXT = "Continue where you left off.";
@@ -1027,6 +1062,7 @@ export const startThreadTurn = Effect.fn("EnvironmentCommands.startThreadTurn")(
       runtimeMode: input.runtimeMode,
       interactionMode: input.interactionMode,
       workspaceStrategy,
+      ...(bootstrap?.captain === true ? { captain: true } : {}),
       ...(bootstrap?.initialIssues === undefined ? {} : { initialIssues: bootstrap.initialIssues }),
       initialMessage: {
         messageId: input.message.messageId,

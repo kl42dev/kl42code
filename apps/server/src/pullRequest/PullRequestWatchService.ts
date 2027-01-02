@@ -115,7 +115,15 @@ const make = Effect.gen(function* () {
         (link) => link.source !== "stack-dismissed" && threadPullRequestKeysEqual(link, target),
       );
     if (watching && thread.lineage.relationshipToParent === "subagent") {
-      return yield* new PullRequestWatchFromSubagentError();
+      const { parentThreadId } = thread.lineage;
+      const parent =
+        parentThreadId === null
+          ? null
+          : yield* engine
+              .getThreadShell(parentThreadId)
+              .pipe(Effect.mapError((cause) => new PullRequestWatchFailedError({ cause })));
+      // A captain's threads see their own pull requests through.
+      if (parent?.captain == null) return yield* new PullRequestWatchFromSubagentError();
     }
     const before = watchedLink(thread);
     const wasWatching = before?.watch !== undefined;

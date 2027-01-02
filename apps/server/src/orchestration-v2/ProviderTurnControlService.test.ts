@@ -1,9 +1,13 @@
-import { noExactWork } from "./testkit/ProviderSessionManagerFixtures.ts";
+import {
+  layerNoCaptainInstructions,
+  noExactWork,
+} from "./testkit/ProviderSessionManagerFixtures.ts";
 import { assert, it } from "@effect/vitest";
 import {
   MessageId,
   type ModelSelection,
   NodeId,
+  type OrchestrationV2AppThread,
   type OrchestrationV2ProviderThread,
   type OrchestrationV2Run,
   type OrchestrationV2ThreadProjection,
@@ -156,7 +160,7 @@ function layerProjectionStore(
       getThreadTitles: () => Effect.die("unused getThreadTitles"),
       getThreadLinkMetadata: () => Effect.die("unused getThreadLinkMetadata"),
       findGuestShareThreadId: () => Effect.die("unused findGuestShareThreadId"),
-      getThread: () => Effect.die("unused getThread"),
+      getThread: () => Effect.succeed({} as OrchestrationV2AppThread),
       findThread: () => Effect.die("unused findThread"),
       getSettlementCandidates: () => Effect.die("unused getSettlementCandidates"),
       getThreadsWithPullRequests: () => Effect.die("unused getThreadsWithPullRequests"),
@@ -188,6 +192,7 @@ function layerProjectionStore(
       getSubagentCount: () => Effect.die("unused subagent count"),
       getRunCount: () => Effect.die("unused run count"),
       listAppOwnedChildThreadIds: () => Effect.die("unused listAppOwnedChildThreadIds"),
+      listLiveNestedThreads: () => Effect.die("unused listLiveNestedThreads"),
       getNextTurnItemOrdinal: () => Effect.die("unused ordinal read"),
       getTurnItem: () => Effect.die("unused turn item read"),
       getMessagesById: () => Effect.die("unused getMessagesById"),
@@ -352,6 +357,7 @@ it.effect(
             layerSessionManager,
             Layer.mock(EventSink.EventSinkV2)({}),
             McpAppModelContext.layerEmpty,
+            layerNoCaptainInstructions,
           ),
         ),
       );
@@ -451,6 +457,7 @@ it.effect("steers a running turn with its sender and the thread's MCP app model 
             }),
           ),
           layerSessions(sessionId, runtime),
+          layerNoCaptainInstructions,
           Layer.mock(EventSink.EventSinkV2)({}),
           Layer.mock(McpAppModelContext.McpAppModelContext)({
             forThread: () =>
@@ -500,6 +507,7 @@ it.effect("resolves a protected target without a projected provider turn or live
       Layer.provide(
         Layer.mergeAll(
           McpAppModelContext.layerEmpty,
+          layerNoCaptainInstructions,
           Layer.mock(ProjectionStore.ProjectionStoreV2)({}),
           Layer.mock(ProviderSessionManager.ProviderSessionManagerV2)(noExactWork),
           Layer.mock(EventSink.EventSinkV2)({

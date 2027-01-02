@@ -2805,6 +2805,7 @@ it.effect("hides unavailable tools from tool_search as well as tools/list and to
           "parentToken",
           scopeFor("parentToken", { capabilities: ["orchestration", "background-wait"] }),
         ],
+        ["captainToken", scopeFor("captainToken", { capabilities: ["orchestration", "captain"] })],
       ]);
       const tool = (name: string, description: string) =>
         Tool.make(name, {
@@ -2829,6 +2830,11 @@ it.effect("hides unavailable tools from tool_search as well as tools/list and to
           McpSchema.EnabledWhen,
           McpInvocationContext.hiddenWithoutForge,
         ),
+        tool("message_user", "Tells the user.").annotate(
+          McpSchema.EnabledWhen,
+          McpInvocationContext.captainsOnly,
+        ),
+        tool("t3_orchestration_roster", "Reads this thread's roster."),
         tool("t3_background_wait", "Waits for background tasks to finish.").annotate(
           McpSchema.EnabledWhen,
           McpInvocationContext.hiddenWithoutBackgroundWait,
@@ -2852,6 +2858,8 @@ it.effect("hides unavailable tools from tool_search as well as tools/list and to
               watch_pull_request: reads,
               t3_environment_links: reads,
               pull_request_merge: reads,
+              message_user: reads,
+              t3_orchestration_roster: reads,
               t3_background_wait: reads,
               profile_only_tool: reads,
             }),
@@ -2978,6 +2986,7 @@ it.effect("hides unavailable tools from tool_search as well as tools/list and to
         "watch",
         "t3_environment_links",
         "t3_background_wait",
+        "message_user",
         "profile_only_tool",
       ]) {
         expect(yield* subagent.search(query), query).toEqual({ tools: [], listChanged: false });
@@ -3020,6 +3029,24 @@ it.effect("hides unavailable tools from tool_search as well as tools/list and to
         isError: false,
         structuredContent: {},
       });
+
+      // A captain lists its own short set at once, and cannot call a tool it knew before.
+      const captain = yield* session("captainToken");
+      expect(yield* captain.listed).toEqual([
+        "delegate_task",
+        "message_user",
+        "t3_orchestration_roster",
+        "watch_pull_request",
+      ]);
+      expect((yield* captain.callRaw("message_user"))?.result).toMatchObject({ isError: false });
+      expect((yield* captain.callRaw("t3_orchestration_roster"))?.result).toMatchObject({
+        isError: false,
+      });
+      for (const name of ["preview_open", "link_pull_request", "tool_search"]) {
+        expect((yield* captain.callRaw(name))?.error?.message, name).toContain(
+          "Captains cannot use this tool",
+        );
+      }
 
       // A thread without a forge cannot discover forge tools via tool_search.
       const noForge = yield* session("noForgeToken");

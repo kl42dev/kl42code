@@ -158,6 +158,7 @@ export interface T3AcpInstructionState {
   readonly hasBrowserTools: boolean;
   readonly hasDeviceTools: boolean;
   readonly linkedEnvironmentsEnabled?: boolean;
+  readonly captain?: boolean;
   /** Labs Active prompts block; resent with the rest whenever it changes. */
   readonly activePrompts?: string;
 }
@@ -184,6 +185,7 @@ export function t3AcpPromptWithInstructions(
     input.previousState.hasBrowserTools === input.state.hasBrowserTools &&
     input.previousState.hasDeviceTools === input.state.hasDeviceTools &&
     input.previousState.linkedEnvironmentsEnabled === input.state.linkedEnvironmentsEnabled &&
+    (input.previousState.captain === true) === (input.state.captain === true) &&
     input.previousState.activePrompts === input.state.activePrompts
   ) {
     return input.prompt;
@@ -268,6 +270,8 @@ interface T3InstructionInput extends T3InstructionOverrides {
   readonly browser?: boolean;
   readonly device?: boolean;
   readonly linkedEnvironmentsEnabled?: boolean | undefined;
+  /** A captain's brief comes with its messages, so it gets none of the general sections. */
+  readonly captain?: boolean | undefined;
   readonly interactionMode?: ProviderInteractionMode;
   readonly modelName?: string | undefined;
   readonly runtimePolicy?: T3RuntimeInstructionInput["runtimePolicy"];
@@ -278,6 +282,13 @@ const orchestrationIds = [
   "orchestration.threads",
   "orchestration.preview",
 ] as const;
+const CAPTAIN_SECTIONS: ReadonlySet<ThreadInstructionId> = new Set([
+  "runtime-info",
+  "workspace-folders",
+  "acp.interaction-mode",
+  // How some ACP agents reach the T3 tools at all.
+  "acp.mcp-fallback",
+]);
 const acpHarnesses = new Map<T3InstructionDriver, string>([
   [T3_INSTRUCTION_DRIVERS.antigravity, "Antigravity"],
   [T3_INSTRUCTION_DRIVERS.grok, "Grok"],
@@ -288,6 +299,15 @@ const acpHarnesses = new Map<T3InstructionDriver, string>([
 
 export function t3InstructionSections(
   input: T3InstructionInput,
+): ReadonlyArray<InstructionSection> {
+  const { captain, ...general } = input;
+  return captain === true
+    ? generalInstructionSections(general).filter(({ id }) => CAPTAIN_SECTIONS.has(id))
+    : generalInstructionSections(general);
+}
+
+function generalInstructionSections(
+  input: Omit<T3InstructionInput, "captain">,
 ): ReadonlyArray<InstructionSection> {
   const sections: Array<InstructionSection> = [];
   const mcp = input.hasT3Mcp === true && input.mcpUnavailable !== true;

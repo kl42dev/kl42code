@@ -6,6 +6,7 @@ import {
 import * as Context from "effect/Context";
 import { McpSchema, Tool } from "effect/ai";
 
+import { CAPTAIN_TOOLS } from "./captainTools.ts";
 import * as McpInvocationContext from "./McpInvocationContext.ts";
 import * as McpToolExposure from "./McpToolExposure.ts";
 import { AttachmentToolkit } from "./toolkits/attachment/tools.ts";
@@ -84,6 +85,8 @@ const groups = {
   core: [
     descriptor("t3_submit_output", "write", "own_run", live, run),
     descriptor("send_to_user", "write", "own_run", live),
+    descriptor("message_user", "write", "own_run", live, run),
+    descriptor("user_status_update", "write", "own_run", live, run),
     descriptor("request_secret", "write", "own_run", live, run),
     descriptor("t3_background_wait", "read", "passive_state", live),
     descriptor("tool_search", "read", "passive_state", live),
@@ -109,6 +112,7 @@ const groups = {
     descriptor("t3_orchestration_roster", "read", "none"),
     descriptor("t3_thread_search", "read", "none"),
     descriptor("t3_thread_organize", "write", "resource", live, mode, origin),
+    descriptor("t3_captain_thread", "write", "resource", live, mode, origin),
     descriptor("t3_thread_configure", "mixed", "depends_on_action", mode, origin, input),
     descriptor("t3_thread_transfer", "mixed", "depends_on_action", input),
     descriptor("t3_queue", "mixed", "depends_on_action", mode, origin, input),
@@ -222,10 +226,21 @@ export const mcpToolkitRegistry = ThreadToolsGroupId.literals.map(
     }) satisfies Pick<Group, "id" | "control"> & { tools: ReadonlyArray<Descriptor> },
 );
 
+const captainOnlyTools: ReadonlySet<string> = new Set(
+  Object.values(declarations).flatMap((tool) =>
+    Context.getOrUndefined(tool.annotations, McpSchema.EnabledWhen) ===
+    McpInvocationContext.captainsOnly
+      ? [tool.name]
+      : [],
+  ),
+);
+
 export interface ToolkitListingFacts {
   readonly attachment: ThreadToolsSnapshot["attachment"]["state"];
   readonly capabilities?: ReadonlySet<string> | undefined;
   readonly delegated: boolean;
+  /** A captain has its own short tool list, whatever the other facts say. */
+  readonly captain?: boolean | undefined;
   readonly forge?: boolean | undefined;
   readonly links?: boolean | undefined;
   readonly plain: boolean;
@@ -236,13 +251,14 @@ export interface ToolkitListingFacts {
 
 const discoveryGates = new Map<
   typeof McpSchema.EnabledWhen.Service,
-  ListingGate | "outside_client"
+  ListingGate | "outside_client" | "captains_only"
 >([
   [McpInvocationContext.hiddenFromOutsideClients, "outside_client"],
   [McpInvocationContext.hiddenFromSubagents, "delegated_child"],
   [McpInvocationContext.hiddenWithoutBackgroundWait, "missing_background_wait"],
   [McpInvocationContext.hiddenWithoutForge, "no_forge"],
   [McpInvocationContext.hiddenWhileLinksOff, "links_off"],
+  [McpInvocationContext.captainsOnly, "captains_only"],
 ]);
 
 function listingGate(
@@ -253,7 +269,8 @@ function listingGate(
   if (enabledWhen === undefined) return;
   // Every inventory row describes a managed thread, never an outside-client catalog.
   const gate = discoveryGates.get(enabledWhen);
-  if (gate === "outside_client") return;
+  // Rows for the other role never get here; see describeMcpToolkits.
+  if (gate === "outside_client" || gate === "captains_only") return;
   if (gate === undefined) return "unknown";
   const visible = McpInvocationContext.discoveryGateAllows(gate, {
     thread: true,
@@ -327,10 +344,21 @@ function describeTool(
 }
 
 export function describeMcpToolkits(facts: ToolkitListingFacts): ThreadToolsSnapshot["groups"] {
-  return mcpToolkitRegistry.map(({ id, control, tools }) => ({
-    id,
-    control,
-    choice: "default",
-    tools: tools.map((tool) => describeTool(tool, id, facts)),
-  }));
+  // Older clients refuse a snapshot with an unknown reason for a tool they know, so the rows a role
+  // cannot have are left out instead of explained.
+  return mcpToolkitRegistry.flatMap(({ id, control, tools }) => {
+    const rows = tools.filter(({ name }) =>
+      facts.captain === true ? CAPTAIN_TOOLS.has(name) : !captainOnlyTools.has(name),
+    );
+    return rows.length === 0
+      ? []
+      : [
+          {
+            id,
+            control,
+            choice: "default" as const,
+            tools: rows.map((tool) => describeTool(tool, id, facts)),
+          },
+        ];
+  });
 }

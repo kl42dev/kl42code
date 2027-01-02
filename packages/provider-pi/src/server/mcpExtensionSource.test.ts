@@ -304,6 +304,25 @@ describe("Pi MCP tool exposure", () => {
     assert.equal(bridge.requests.at(-1)?.method, "tools/call");
   });
 
+  it("loads every T3 tool up front for a captain and adds no general guidance", async () => {
+    const bridge = await loadMcpBridge({
+      modern: true,
+      toolSearchAvailable: true,
+      activatesOnRegistration: true,
+      captain: true,
+    });
+    await bridge.handlers.get("session_start")!({ systemPrompt: "" }, discoveryContext);
+    const start = bridge.handlers.get("before_agent_start")!;
+    assert.isUndefined(await start({ systemPrompt: "Pi system prompt" }, discoveryContext));
+    assert.deepEqual(
+      bridge.tools
+        .filter((tool) => tool.name.startsWith("mcp__t3-code__") && tool.exposure !== "direct")
+        .map((tool) => tool.name),
+      [],
+    );
+    assert.include(bridge.declaredTools(), "mcp__t3-code__preview_snapshot");
+  });
+
   it("restores gateway declarations after model switches and older tree loadouts without excluded tools", async () => {
     const bridge = await loadMcpBridge({
       modern: true,

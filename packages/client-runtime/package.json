@@ -479,6 +479,10 @@
       "types": "./src/state/threadRelationships.ts",
       "default": "./src/state/threadRelationships.ts"
     },
+    "./state/captain": {
+      "types": "./src/state/captain.ts",
+      "default": "./src/state/captain.ts"
+    },
     "./state/thread-roster": {
       "types": "./src/state/threadRoster.ts",
       "default": "./src/state/threadRoster.ts"

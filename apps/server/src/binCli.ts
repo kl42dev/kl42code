@@ -27,6 +27,7 @@ import {
 import { extendConnectionAttemptTimeout, keepOutboundFetchOnHttp1 } from "./outboundHttp.ts";
 import { sharedServerCommandFlags } from "./cli/config.ts";
 import { projectCommand } from "./cli/project.ts";
+import { captainCommand } from "./cli/captain.ts";
 import { threadCommand } from "./cli/thread.ts";
 import { runDefaultServerCommand, serveCommand, startCommand } from "./cli/server.ts";
 import { migrateFromT3Command } from "./cli/migrateFromT3.ts";
@@ -100,6 +101,7 @@ export const makeCli = ({ cloudEnabled = hasCloudPublicConfig } = {}) =>
       browserCommand,
       projectCommand,
       threadCommand,
+      captainCommand,
       upCommand,
       statusCommand,
       serviceCommand,

@@ -48,7 +48,9 @@ import {
   respondToThreadUserInput,
   dismissThreadUserInput,
   revertThreadCheckpoint,
+  assignThreadCaptain,
   setThreadActivePrompts,
+  setThreadCaptain,
   setThreadInteractionMode,
   setThreadRuntimeMode,
   pinThread,
@@ -363,6 +365,18 @@ export function createThreadEnvironmentAtoms<R, E>(
     setActivePrompts: createEnvironmentCommand(runtime, {
       label: "environment-data:commands:thread:set-active-prompts",
       execute: setThreadActivePrompts,
+      scheduler,
+      concurrency,
+    }),
+    setCaptain: createEnvironmentCommand(runtime, {
+      label: "environment-data:commands:thread:set-captain",
+      execute: setThreadCaptain,
+      scheduler,
+      concurrency,
+    }),
+    assignCaptain: createEnvironmentCommand(runtime, {
+      label: "environment-data:commands:thread:assign-captain",
+      execute: assignThreadCaptain,
       scheduler,
       concurrency,
     }),
