@@ -21,6 +21,7 @@
 - [WSurf Agent Micro Window](./user/wsurf-preview.md)
 - [Devices](./user/devices.md)
 - [Usage and limits](./user/usage.md)
+- [MCP servers](./user/tools.md)
 - [Secrets](./user/secrets.md)
 - [Product usage data](./user/telemetry.md)
 - [Remote access](./user/remote-access.md)

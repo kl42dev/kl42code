@@ -1594,6 +1594,19 @@ export function createServerEnvironmentAtoms<R, E>(
       ]);
     }).pipe(Atom.withLabel(`environment-data:server:usage-scan-settings:${environmentId}`)),
   );
+  /** Changes when a server, a project's servers or a variable's name does. Values stay redacted. */
+  const mcpServerSettingsAtom = Atom.family((environmentId: EnvironmentId) =>
+    Atom.make((get) => {
+      const settings = get(settingsValueAtom(environmentId));
+      return JSON.stringify([
+        settings?.mcpServers,
+        Object.entries(settings?.projectSettingsOverrides ?? {}).map(([id, overrides]) => [
+          id,
+          overrides.mcpServers,
+        ]),
+      ]);
+    }).pipe(Atom.withLabel(`environment-data:server:mcp-server-settings:${environmentId}`)),
+  );
   // Settings snapshots rebuild the filter object; only a changed filter should touch the Usage tab.
   const usageModelFilterAtom = Atom.family((environmentId: EnvironmentId) =>
     Atom.make((get) => get(settingsValueAtom(environmentId))?.usageModelFilter).pipe(
@@ -2325,9 +2338,12 @@ export function createServerEnvironmentAtoms<R, E>(
       label: "environment-data:thread:read-instructions",
       tag: WS_METHODS.threadInstructionsRead,
     }),
-    listAgentTools: createEnvironmentRpcCommand(runtime, {
+    agentTools: createEnvironmentQueryAtomFamily(runtime, {
       label: "environment-data:tools:list",
-      tag: WS_METHODS.toolsList,
+      staleTimeMs: 5_000,
+      refreshTrigger: ({ environmentId }) => mcpServerSettingsAtom(environmentId),
+      execute: (input: EnvironmentRpcInput<typeof WS_METHODS.toolsList>) =>
+        requestGuarded(WS_METHODS.toolsList, input),
     }),
     listThreadContextFiles: createEnvironmentRpcCommand(runtime, {
       label: "environment-data:thread:list-context-files",

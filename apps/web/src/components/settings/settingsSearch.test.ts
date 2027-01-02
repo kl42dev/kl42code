@@ -167,6 +167,11 @@ describe("searchSettings", () => {
         hasActivePromptsEnvironment: true,
       }).some((item) => item.id === "active-prompts-beta"),
     ).toBe(true);
+    expect(
+      filterAvailableSettingsSearchItems({ ...availability, hasMcpServersEnvironment: true }).some(
+        (item) => item.id === "mcp-servers" && item.to === "/settings/tools",
+      ),
+    ).toBe(true);
 
     const gatedIds = new Set<string>([
       "app-icon",
@@ -188,6 +193,7 @@ describe("searchSettings", () => {
       "days-before-auto-settle",
       "linked-environments",
       "active-prompts-beta",
+      "mcp-servers",
     ]);
     expect(available.map((item) => item.id).filter((id) => gatedIds.has(id))).toEqual([]);
   });
