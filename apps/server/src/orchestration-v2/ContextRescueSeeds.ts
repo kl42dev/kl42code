@@ -769,7 +769,7 @@ function unavailable(
   };
 }
 
-function knownRescueCredentials(settings: Settings) {
+export function knownRescueCredentials(settings: Settings) {
   const credentials = new Set<string>();
   let remaining = 16_384;
   mapSettingsSecrets(settings, (secret) => {

@@ -150,6 +150,7 @@ import * as DeviceHost from "../device/DeviceHost.ts";
 import * as DeviceService from "../device/DeviceService.ts";
 import * as PreviewManager from "../preview/Manager.ts";
 import * as TerminalManager from "../terminal/Manager.ts";
+import * as OutboundWebhookService from "../outboundWebhooks/OutboundWebhookService.ts";
 import * as ResourceCleanupService from "./ResourceCleanupService.ts";
 import * as AnalyticsService from "../telemetry/AnalyticsService.ts";
 import * as TextGeneration from "../textGeneration/TextGeneration.ts";
@@ -527,6 +528,7 @@ it.effect("production preflight offers Shake from the composed rescue seed layer
           ProjectStore.layer,
           Layer.mock(ProviderRegistry.ProviderRegistry)({}),
           Layer.mock(CloudManagedEndpointRuntime)({}),
+          Layer.mock(OutboundWebhookService.OutboundWebhookService)({}),
           Layer.mock(DocumentText.DocumentText)({}),
           Layer.mock(AnalyticsService.AnalyticsService)({}),
           Layer.mock(TerminalManager.TerminalManager)({}),
@@ -620,6 +622,7 @@ it.effect(
             ProjectStore.layer,
             Layer.mock(ProviderRegistry.ProviderRegistry)({}),
             Layer.mock(CloudManagedEndpointRuntime)({}),
+            Layer.mock(OutboundWebhookService.OutboundWebhookService)({}),
             Layer.mock(DocumentText.DocumentText)({}),
             Layer.mock(AnalyticsService.AnalyticsService)({}),
             Layer.mock(TerminalManager.TerminalManager)({}),
@@ -2559,6 +2562,9 @@ const layerResourceCleanupTest = ResourceCleanupService.layer.pipe(
   Layer.provide(
     Layer.mergeAll(
       Layer.mock(PreviewManager.PreviewManager)({ close: () => Effect.void }),
+      Layer.mock(OutboundWebhookService.OutboundWebhookService)({
+        deleteForThread: () => Effect.void,
+      }),
       Layer.mock(TerminalManager.TerminalManager)({ close: () => Effect.void }),
     ),
   ),

@@ -102,6 +102,10 @@ const resetDatabaseIdentity = Effect.fn("BackupDatabase.resetIdentity")(function
       yield* sql`DELETE FROM auth_personal_host_replay_uses`;
       yield* sql`DELETE FROM auth_personal_host_enrollments`;
       yield* sql`DELETE FROM peer_environment_links`;
+      // The original host still sends these events; two hosts must not.
+      yield* sql`UPDATE outbound_webhooks SET enabled = 0, disabled_reason = 'restored'`;
+      yield* sql`DELETE FROM outbound_webhook_deliveries WHERE state = 'pending'`;
+      yield* sql`DELETE FROM orchestration_event_spine`;
       const hooks = yield* sql<{ readonly task_id: string }>`
         SELECT task_id FROM scheduled_tasks WHERE webhook_token IS NOT NULL
       `;

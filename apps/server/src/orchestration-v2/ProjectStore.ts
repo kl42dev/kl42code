@@ -277,6 +277,9 @@ export const make = Effect.gen(function* () {
       if (Option.isNone(existing)) return;
       const row = existing.value;
       if (event.type === "project.deleted") {
+        yield* sql`
+          DELETE FROM outbound_webhooks WHERE project_id = ${event.payload.projectId}
+        `.pipe(mapError("apply"));
         return yield* upsertRow({
           ...row,
           deletedAt: event.payload.deletedAt,

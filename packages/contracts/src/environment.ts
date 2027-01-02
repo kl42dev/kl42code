@@ -228,6 +228,8 @@ export const ExecutionEnvironmentCapabilities = Schema.Struct({
   threadTasksV1: Schema.optionalKey(Schema.Literal(true)),
   /** Stores thread links and thread notes, and serves both on the thread projection. */
   threadLinksV1: Schema.optionalKey(Schema.Literal(true)),
+  /** Serves `outboundWebhooks.*`; hide webhooks where it is absent. */
+  outboundWebhooks: Schema.optionalKey(Schema.Literal(true)),
   threadTaskActionsV1: Schema.optionalKey(Schema.Literal(true)),
   peerThreadTasksRelayV1: Schema.optionalKey(Schema.Literal(true)),
   linkThreadTasksReadV1: Schema.optionalKey(Schema.Literal(true)),

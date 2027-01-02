@@ -2555,6 +2555,16 @@ it.layer(fixtureLayer)("EnvironmentBackup", (it) => {
                 linked_at, expires_at)
               VALUES ('peer-fixture', 'peer-link-fixture', 'Peer fixture', '[]', 'read-only',
                 '2026-09-01T00:00:00.000Z', '2099-09-01T00:00:00.000Z');
+            INSERT INTO outbound_webhooks (webhook_id, label, url, scope, events_json, created_at,
+                updated_at)
+              VALUES ('whk_fixture', 'Fixture', 'https://hooks.example/fixture', 'environment', '[]',
+                '2026-09-01T00:00:00.000Z', '2026-09-01T00:00:00.000Z');
+            INSERT INTO outbound_webhook_deliveries (webhook_id, event_id, event, body, state,
+                expires_at, created_at)
+              VALUES ('whk_fixture', 'evt_fixture', 'thread.idle', '{}', 'pending',
+                '2026-09-01T01:00:00.000Z', '2026-09-01T00:00:00.000Z');
+            INSERT INTO orchestration_event_spine (id, sequence, updated_at)
+              VALUES (1, 7, '2026-09-01T00:00:00.000Z');
             INSERT INTO scheduled_tasks (task_id, title, prompt, enabled, schedule_json, project_id,
                 workspace_strategy_json, model_selection_json, runtime_mode, interaction_mode,
                 created_by, creation_source, created_at, updated_at, last_run_status, run_count,
@@ -2672,11 +2682,23 @@ it.layer(fixtureLayer)("EnvironmentBackup", (it) => {
           ["auth_personal_host_enrollments", 1],
           ["auth_personal_host_replay_uses", 1],
           ["peer_environment_links", 1],
+          ["outbound_webhook_deliveries", 1],
+          ["orchestration_event_spine", 1],
         ] as const) {
           expect
             .soft(db.prepare(`SELECT count(*) AS rows FROM ${table}`).get()?.rows, table)
             .toBe(clone ? 0 : originalRows);
         }
+        expect
+          .soft(
+            db.prepare("SELECT enabled, disabled_reason FROM outbound_webhooks").get(),
+            "a clone does not send what the original still sends",
+          )
+          .toEqual(
+            clone
+              ? { enabled: 0, disabled_reason: "restored" }
+              : { enabled: 1, disabled_reason: null },
+          );
         const webhook = db
           .prepare("SELECT webhook_token, webhook_secret FROM scheduled_tasks WHERE task_id = ?")
           .get("task-fixture");
