@@ -22,14 +22,14 @@ T3 Code treats the URL as a password and shows only its host and last characters
 
 ## Choose events
 
-| Event                   | Sent when                                                                |
-| ----------------------- | ------------------------------------------------------------------------ |
-| `thread.idle`           | The thread is done: nothing is queued, delegated or about to continue it |
-| `thread.needs_input`    | The agent asks a question, needs an approval, or has a plan to review    |
-| `thread.input_resolved` | That question or approval was settled                                    |
-| `run.completed`         | One turn finished. The thread may still have more to do                  |
-| `run.failed`            | One turn failed                                                          |
-| `run.stopped`           | One turn was stopped                                                     |
+| Event                   | Sent when                                                                                                                                   |
+| ----------------------- | ------------------------------------------------------------------------------------------------------------------------------------------- |
+| `thread.idle`           | The thread is done: nothing is queued, delegated or about to continue it (includes `"needs": "plan_review"` when a plan is ready to review) |
+| `thread.needs_input`    | The agent asks a question or needs an approval                                                                                              |
+| `thread.input_resolved` | That question or approval was settled                                                                                                       |
+| `run.completed`         | One turn finished. The thread may still have more to do                                                                                     |
+| `run.failed`            | One turn failed                                                                                                                             |
+| `run.stopped`           | One turn was stopped                                                                                                                        |
 
 To learn when work is finished, use `thread.idle`. It waits for queued messages and
 delegated work, which the `run.*` events do not.

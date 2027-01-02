@@ -275,21 +275,29 @@ const make = Effect.gen(function* () {
     // Requests that overlap are one wait: it starts with the first and ends with the last.
     if (opened) {
       if (request.status !== "pending") return [];
-      const joins = others.some(
-        (other) =>
-          other.status === "pending" && DateTime.isLessThan(other.createdAt, request.createdAt),
-      );
+      const createdMs = DateTime.toEpochMillis(request.createdAt);
+      const joins = others.some((other) => {
+        if (other.status !== "pending") return false;
+        const otherCreatedMs = DateTime.toEpochMillis(other.createdAt);
+        return (
+          otherCreatedMs < createdMs || (otherCreatedMs === createdMs && other.id < request.id)
+        );
+      });
       if (joins) return [];
     } else {
       const { resolvedAt } = request;
-      const continues = others.some(
-        (other) =>
-          other.status === "pending" ||
-          (resolvedAt !== null &&
-            other.resolvedAt !== null &&
-            DateTime.isLessThan(other.createdAt, resolvedAt) &&
-            DateTime.isGreaterThan(other.resolvedAt, resolvedAt)),
-      );
+      const resolvedMs = resolvedAt === null ? null : DateTime.toEpochMillis(resolvedAt);
+      const continues = others.some((other) => {
+        if (other.status === "pending") return true;
+        if (resolvedMs === null || other.resolvedAt === null) return false;
+        const otherCreatedMs = DateTime.toEpochMillis(other.createdAt);
+        const otherResolvedMs = DateTime.toEpochMillis(other.resolvedAt);
+        return (
+          otherCreatedMs <= resolvedMs &&
+          (otherResolvedMs > resolvedMs ||
+            (otherResolvedMs === resolvedMs && other.id > request.id))
+        );
+      });
       if (continues) return [];
     }
     const runId = event.runId ?? null;

@@ -500,6 +500,21 @@ describe("OutboundWebhookService", () => {
             [off.webhook.id]: "user",
             [everything.webhook.id]: null,
           });
+          // A retry that became due while archived wakes the worker as soon as the thread returns.
+          yield* webhooks.setEnabled({ id: everything.webhook.id, enabled: false });
+          world.answer = () => Effect.succeed(status(500));
+          yield* enqueue(webhooks, event("retry-archived"), { threadId });
+          yield* webhooks.drain;
+          assert.equal(world.requests.length, 1);
+          yield* webhooks.setThreadArchived(threadId, true);
+          yield* TestClock.adjust("6 seconds");
+          yield* webhooks.drain;
+          assert.equal(world.requests.length, 1);
+          const retried = yield* Deferred.make<void>();
+          world.answer = () => Deferred.succeed(retried, undefined).pipe(Effect.as(status(200)));
+          yield* webhooks.setThreadArchived(threadId, false);
+          yield* Deferred.await(retried);
+          assert.equal(world.requests.length, 2);
           yield* webhooks.deleteForThread(threadId);
           assert.deepEqual(
             (yield* listed(webhooks)).map(({ id }) => id),
