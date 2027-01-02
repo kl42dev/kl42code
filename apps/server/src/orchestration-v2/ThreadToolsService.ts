@@ -5,6 +5,7 @@ import {
   type ThreadId,
   ThreadToolsReadError,
   type ThreadToolsReadInput,
+  ThreadToolsProviderName,
   type ThreadToolsSnapshot,
 } from "@t3tools/contracts";
 import type { ProviderThreadToolsFacts } from "@t3tools/provider-core/server/ProviderAdapter";
@@ -13,6 +14,7 @@ import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
+import * as Schema from "effect/Schema";
 
 import type * as EnvironmentAuth from "../auth/EnvironmentAuth.ts";
 import * as DeviceService from "../device/DeviceService.ts";
@@ -87,11 +89,31 @@ function observedDeviceReadiness(
   return "unknown";
 }
 
+const MAX_MCP_SERVER_ROWS = 32;
+const isRowName = Schema.is(ThreadToolsProviderName);
+
+/** One row per server T3 routes for the session: its name and state, never tools, URLs or headers. */
+export function routedMcpServers(userMcp: {
+  readonly names: ReadonlyArray<string>;
+  readonly delivered: boolean;
+}): Owner["mcp"] {
+  return {
+    coverage: "configured",
+    servers: userMcp.names.slice(0, MAX_MCP_SERVER_ROWS).map((name, index) => ({
+      ordinal: index + 1,
+      ...(isRowName(name) ? { name } : {}),
+      state: userMcp.delivered ? "configured" : "failed",
+    })),
+    ...(userMcp.names.length > MAX_MCP_SERVER_ROWS ? { truncated: true } : {}),
+  };
+}
+
 function ownerProvider(
   driver: Owner["driver"],
   live: ProviderThreadToolsFacts | undefined,
   configured: ProviderThreadToolsFacts | undefined,
   activityCount: number | null,
+  routed?: Owner["mcp"],
 ): Owner {
   const extensions = live?.extensions ??
     configured?.extensions ?? { coverage: "unknown", plugins: [] };
@@ -100,7 +122,10 @@ function ownerProvider(
     driver,
     delivery: live?.delivery ?? "unknown",
     native: live?.native ?? { coverage: "unknown", knownNames: [] },
-    mcp: live?.mcp ?? configured?.mcp ?? { coverage: "unknown", servers: [] },
+    mcp: (live?.mcp?.servers.length ? live.mcp : undefined) ??
+      routed ??
+      live?.mcp ??
+      configured?.mcp ?? { coverage: "unknown", servers: [] },
     extensions:
       activityCount === null
         ? extensions
@@ -271,6 +296,9 @@ const make = Effect.gen(function* () {
               live?.facts !== undefined && (driver === "pi" || driver === "omp")
                 ? thread.extensionActivityCount
                 : null,
+              live?.userMcp === undefined || live.userMcp.names.length === 0
+                ? undefined
+                : routedMcpServers(live.userMcp),
             )
           : { visibility: "restricted" },
         unknownDescriptorCount: 0,

@@ -79,6 +79,12 @@ export class PortDiscovery extends Context.Service<
  */
 export const AGENT_THREAD_ENV = "T3CODE_THREAD_ID";
 
+/**
+ * Set on a command MCP server T3 starts for agents. Such a process serves several threads, so it
+ * carries no thread and its listeners are never taken for a thread's dev server.
+ */
+export const AGENT_MCP_SERVER_ENV = "T3CODE_MCP_SERVER";
+
 export interface AgentCommandStopWatcher {
   /** The variable the CLI sets on each command it starts, naming that command. */
   readonly variable: string;
@@ -373,12 +379,14 @@ const lsofProcessIds = (raw: string): ReadonlyArray<number> => {
 };
 
 const AGENT_THREAD_ASSIGNMENT = new RegExp(`(?:^|\\s)${AGENT_THREAD_ENV}=(\\S+)`);
+const AGENT_MCP_SERVER_ASSIGNMENT = new RegExp(`(?:^|\\s)${AGENT_MCP_SERVER_ENV}=`);
 
 /** Reads `/proc/<pid>/environ`, whose entries are NUL-separated. */
 const parseProcEnvironThread = (raw: string): ThreadId | null => {
   const prefix = `${AGENT_THREAD_ENV}=`;
-  const value = raw
-    .split("\0")
+  const entries = raw.split("\0");
+  if (entries.some((entry) => entry.startsWith(`${AGENT_MCP_SERVER_ENV}=`))) return null;
+  const value = entries
     .find((entry) => entry.startsWith(prefix))
     ?.slice(prefix.length)
     .trim();
@@ -417,7 +425,9 @@ const parsePsEnvironmentThreads = (
   for (const line of raw.split("\n")) {
     const match = /^\s*(\d+)\s+(\d+)\s(.*)$/.exec(line);
     if (!match) continue;
-    const value = AGENT_THREAD_ASSIGNMENT.exec(match[3]!)?.[1];
+    const value = AGENT_MCP_SERVER_ASSIGNMENT.test(match[3]!)
+      ? undefined
+      : AGENT_THREAD_ASSIGNMENT.exec(match[3]!)?.[1];
     threads.set(
       Number(match[1]),
       value ? { threadId: ThreadId.make(value), isAgentCli: Number(match[2]) === serverPid } : null,

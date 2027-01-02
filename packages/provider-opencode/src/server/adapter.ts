@@ -63,6 +63,7 @@ import * as Stream from "effect/Stream";
 import { brokenVersionDetail } from "@t3tools/provider-core/server/compatibility";
 import * as ProviderHost from "@t3tools/provider-core/server/ProviderHost";
 import { mcpToolPresentation } from "@t3tools/provider-core/server/mcpToolPresentation";
+import * as McpProviderSession from "@t3tools/provider-core/server/mcpSession";
 import * as McpProviderSessions from "@t3tools/provider-core/server/McpProviderSessions";
 import * as ProviderEventLoggers from "@t3tools/provider-core/server/ProviderEventLoggers";
 import {
@@ -1386,6 +1387,28 @@ export const makeOpenCodeAdapterV2 = Effect.fn("makeOpenCodeAdapterV2")(function
                 oauth: false,
               },
             }),
+          );
+          // Optional, unlike T3's own: a server OpenCode rejects is logged and the session opens.
+          yield* Effect.forEach(
+            McpProviderSession.userMcpServers(mcpSession),
+            (server) =>
+              OpenCodeRuntime.runOpenCodeSdk("mcp.add", () =>
+                client.mcp.add({
+                  name: server.name,
+                  config: {
+                    type: "remote",
+                    url: server.url,
+                    headers: { Authorization: server.authorizationHeader },
+                    oauth: false,
+                  },
+                }),
+              ).pipe(Effect.ignore({ log: true })),
+            { discard: true },
+          );
+        } else if (McpProviderSession.userMcpServers(mcpSession).length > 0) {
+          yield* Effect.logWarning(
+            "MCP servers from settings are unavailable on an external OpenCode server.",
+            { servers: McpProviderSession.userMcpServers(mcpSession).map((server) => server.name) },
           );
         }
 

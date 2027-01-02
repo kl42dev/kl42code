@@ -45,6 +45,7 @@ import {
   type ProviderInstanceId,
   type RunId,
   type RuntimeRequestId,
+  type ThreadId,
 } from "@t3tools/contracts";
 import type * as Cause from "effect/Cause";
 import * as DateTime from "effect/DateTime";
@@ -68,6 +69,7 @@ import * as OpenCode2Client from "./OpenCode2Client.ts";
 import * as OpenCode2Server from "./OpenCode2Server.ts";
 import * as OpenCodeRuntime from "../OpenCodeRuntime.ts";
 import { readableProviderErrorMessage } from "../providerErrorMessage.ts";
+import * as McpProviderSession from "@t3tools/provider-core/server/mcpSession";
 import * as McpProviderSessions from "@t3tools/provider-core/server/McpProviderSessions";
 import {
   t3InstructionSections,
@@ -401,6 +403,12 @@ interface ThreadState {
   mcp:
     | { readonly name: string; readonly directory: string; readonly credential: string }
     | undefined;
+  /** The user's MCP servers registered for this thread, each behind T3. */
+  userMcp: Array<{
+    readonly name: string;
+    readonly directory: string;
+    readonly credential: string;
+  }>;
   mcpRegistrationFailed: boolean;
   instructions: string | undefined;
 }
@@ -448,20 +456,41 @@ export const t3McpServerName = Effect.fn("t3McpServerName")(function* (threadId:
   return `t3-code-${Hex.encode(digest).slice(0, 16)}`;
 });
 
+/**
+ * The user's MCP servers are registered per thread under this prefix, inside the `t3-code-*`
+ * names every other thread is denied. With a 48-character server name it stays within 64.
+ */
+const userMcpServerPrefix = Effect.fn("userMcpServerPrefix")(function* (threadId: string) {
+  const crypto = yield* Digest.Digest;
+  const digest = yield* crypto
+    .digest(Digest.sha256, new TextEncoder().encode(threadId))
+    .pipe(Effect.orDie);
+  return `t3-code-u${Hex.encode(digest).slice(0, 6)}`;
+});
+
+interface McpServerNames {
+  readonly t3: string;
+  /** Set while the thread has MCP servers from settings. */
+  readonly userPrefix: string | undefined;
+}
+
 // Last match wins: deny all threads' T3 servers, then allow only this thread's.
-const mcpRules = (mcpServerName: string | null): ReadonlyArray<Rule> =>
-  mcpServerName === null
+const mcpRules = (names: McpServerNames | null): ReadonlyArray<Rule> =>
+  names === null
     ? []
     : [
         { action: "t3-code-*", resource: "*", effect: "deny" },
-        { action: `${mcpServerName}_*`, resource: "*", effect: "allow" },
+        { action: `${names.t3}_*`, resource: "*", effect: "allow" },
+        ...(names.userPrefix === undefined
+          ? []
+          : [{ action: `${names.userPrefix}-*`, resource: "*", effect: "allow" as const }]),
       ];
 
 const sessionRules = (
   policy: RulesPolicy,
   paths: ReadonlyArray<Rule>,
   grants: ReadonlyArray<Rule>,
-  mcpServerName: string | null,
+  mcpServerNames: McpServerNames | null,
 ): ReadonlyArray<Rule> => [
   ...(policy.runtimeMode === "full-access"
     ? [rule("*", "allow")]
@@ -483,7 +512,7 @@ const sessionRules = (
   // Plan edits are re-allowed only for plan paths; free-tier sessions refuse denied shell/read.
   ...(policy.interactionMode === "plan" ? [rule("edit", "deny")] : []),
   ...paths,
-  ...mcpRules(mcpServerName),
+  ...mcpRules(mcpServerNames),
 ];
 
 function withGitMetadataEditRules(rules: ReadonlyArray<Rule>): ReadonlyArray<Rule> {
@@ -899,6 +928,8 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (instanceId: Pr
   let nativeGoalSupport: boolean | undefined;
   const mcpServerNameFor = (threadId: string) =>
     t3McpServerName(threadId).pipe(Effect.provideService(Digest.Digest, crypto));
+  const userMcpPrefixFor = (threadId: string) =>
+    userMcpServerPrefix(threadId).pipe(Effect.provideService(Digest.Digest, crypto));
 
   const borrow = Effect.gen(function* () {
     const lent = yield* Deferred.make<
@@ -1017,6 +1048,7 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (instanceId: Pr
       externalPrompts: new Map(),
       mcpRegistrationFailed: false,
       mcp: undefined,
+      userMcp: [],
       instructions: undefined,
     });
 
@@ -3982,6 +4014,7 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (instanceId: Pr
       // The gap may have started a pending prompt unseen, so none may set a later wake's boundary.
       for (const state of threads.values()) {
         state.mcp = undefined;
+        state.userMcp = [];
         state.goalFresh = false;
         state.goalRefreshing = false;
         state.goalRevision += 1;
@@ -4192,9 +4225,14 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (instanceId: Pr
     const rulesFor = Effect.fnUntraced(function* (
       thread: Pick<ThreadState, "directory" | "agent" | "grants">,
       policy: RulesPolicy,
-      appThreadId: string | null,
+      appThreadId: ThreadId | null,
     ) {
       const plan = policy.interactionMode === "plan";
+      const hasUserMcp =
+        appThreadId !== null &&
+        !connection.external &&
+        McpProviderSession.userMcpServers(yield* mcpSessions.read(appThreadId, instanceId)).length >
+          0;
       const paths =
         policy.runtimeMode === "full-access" && !plan
           ? []
@@ -4204,7 +4242,12 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (instanceId: Pr
           policy,
           paths,
           policy.runtimeMode === "full-access" ? [] : thread.grants,
-          appThreadId === null ? null : yield* mcpServerNameFor(appThreadId),
+          appThreadId === null
+            ? null
+            : {
+                t3: yield* mcpServerNameFor(appThreadId),
+                userPrefix: hasUserMcp ? yield* userMcpPrefixFor(appThreadId) : undefined,
+              },
         ),
       );
     });
@@ -4495,7 +4538,10 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (instanceId: Pr
 
     yield* Effect.addFinalizer(() =>
       Effect.forEach(
-        [...threads.values()].flatMap((state) => (state.mcp === undefined ? [] : [state.mcp])),
+        [...threads.values()].flatMap((state) => [
+          ...(state.mcp === undefined ? [] : [state.mcp]),
+          ...state.userMcp,
+        ]),
         removeMcp,
         { concurrency: 8, discard: true },
       ),
@@ -4554,6 +4600,55 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (instanceId: Pr
           yield* Effect.sleep(MCP_TOOL_RELOAD_SETTLE);
         }
       }
+      // The user's servers reach T3 too, so an external server gets none of them either.
+      const userPrefix = yield* userMcpPrefixFor(turnInput.threadId);
+      const wantedUser = (
+        connection.external ? [] : McpProviderSession.userMcpServers(mcpSession)
+      ).map((server) => ({
+        name: `${userPrefix}-${server.name}`,
+        directory,
+        credential: server.authorizationHeader,
+        url: server.url,
+      }));
+      const keptUser = (entry: ThreadState["userMcp"][number]) =>
+        wantedUser.some(
+          (wantedEntry) =>
+            wantedEntry.name === entry.name &&
+            wantedEntry.directory === entry.directory &&
+            wantedEntry.credential === entry.credential,
+        );
+      yield* Effect.forEach(
+        state.userMcp.filter((entry) => !keptUser(entry)),
+        removeMcp,
+        { concurrency: 8, discard: true },
+      );
+      // Each is optional: one OpenCode rejects is logged and the turn still runs.
+      state.userMcp = yield* Effect.filter(
+        wantedUser,
+        (entry) =>
+          client.mcp
+            .add({
+              server: entry.name,
+              location: { directory },
+              config: new Mcp.RemoteConfig({
+                type: "remote",
+                url: entry.url,
+                headers: { Authorization: entry.credential },
+                oauth: false,
+              }),
+            })
+            .pipe(
+              Effect.timeout(INVENTORY_TIMEOUT),
+              Effect.as(true),
+              Effect.catchCause((cause) =>
+                Effect.logWarning("Could not add an MCP server from settings to OpenCode.", {
+                  server: entry.name,
+                  cause,
+                }).pipe(Effect.as(false)),
+              ),
+            ),
+        { concurrency: 8 },
+      );
       input.observeThreadTools?.({
         threadId: turnInput.threadId,
         providerThreadId: turnInput.providerThread.id,
@@ -5450,6 +5545,7 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (instanceId: Pr
           threads.delete(child);
         }
         if (state.mcp !== undefined) yield* removeMcp(state.mcp);
+        yield* Effect.forEach(state.userMcp, removeMcp, { concurrency: 8, discard: true });
       }),
       respondToRuntimeRequest: Effect.fn("OpenCode2Adapter.respondToRuntimeRequest")(
         function* (requestInput) {

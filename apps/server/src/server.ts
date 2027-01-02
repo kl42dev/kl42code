@@ -105,6 +105,7 @@ import * as TerminalManager from "./terminal/Manager.ts";
 import * as McpCatalogEvidence from "./mcp/McpCatalogEvidence.ts";
 import * as ThreadToolsService from "./orchestration-v2/ThreadToolsService.ts";
 import * as LaunchNotices from "./mcp/LaunchNotices.ts";
+import * as McpGatewayHttp from "./mcp/McpGatewayHttp.ts";
 import * as McpHttpServer from "./mcp/McpHttpServer.ts";
 import * as PeerForwarding from "./peer/PeerForwarding.ts";
 import * as RemoteDelegation from "./peer/RemoteDelegation.ts";
@@ -1090,6 +1091,11 @@ const layerMakeRoutes = Layer.mergeAll(
     Layer.provide(ProjectionStoreV2.layer),
   ),
   McpHttpServer.layerActivePromptsRoute,
+  McpGatewayHttp.layer.pipe(
+    Layer.provide(RuntimeLayer.layerMcpGateway),
+    Layer.provide(RuntimeLayer.layerAgentTools),
+    Layer.provide(ProjectionStoreV2.layer),
+  ),
   // Follows delegated tasks running in linked environments, including after a restart.
   Layer.effectDiscard(
     RemoteDelegation.RemoteDelegation.pipe(Effect.flatMap((remote) => remote.start())),

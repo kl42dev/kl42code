@@ -6,6 +6,7 @@ import {
   AgentToolsListError,
   type AgentToolsListInput,
   type AgentToolsMcpServer,
+  managedPolicyDeniedMessage,
   type McpServerConfig,
   mcpServerRefusalMessage,
   type ProjectId,
@@ -30,6 +31,7 @@ import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 import * as ProjectionStore from "../orchestration-v2/ProjectionStore.ts";
 import { readLoginShellVariables } from "../os-jank.ts";
 import * as TeamHostEnrollments from "../persistence/TeamHostEnrollments.ts";
+import * as ManagedPolicy from "../policy/ManagedPolicy.ts";
 import * as ServerSettingsModule from "../serverSettings.ts";
 import {
   environmentReferenceNames,
@@ -147,6 +149,8 @@ export class AgentTools extends Context.Service<
     readonly list: (
       input: AgentToolsListInput,
     ) => Effect.Effect<AgentToolsList, AgentToolsListError>;
+    /** Why no thread gets a server now: a team host or an administrator's policy. */
+    readonly withheld: Effect.Effect<string | undefined>;
   }
 >()("t3/mcp/resolveAgentTools/AgentTools") {}
 
@@ -157,10 +161,17 @@ const make = Effect.gen(function* () {
   const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
   const environment = yield* HostProcess.Environment;
 
-  const readSettings = Effect.gen(function* () {
-    if (yield* isTeamHost(enrollments)) {
-      return { disabledReason: mcpServerRefusalMessage("team-host") };
+  const deniedByPolicy = ManagedPolicy.deniedBy(yield* ManagedPolicy.ManagedPolicy, "mcpGateway");
+  const withheld = Effect.gen(function* () {
+    if (deniedByPolicy !== undefined) {
+      return managedPolicyDeniedMessage(deniedByPolicy, "MCP servers");
     }
+    return (yield* isTeamHost(enrollments)) ? mcpServerRefusalMessage("team-host") : undefined;
+  });
+
+  const readSettings = Effect.gen(function* () {
+    const disabledReason = yield* withheld;
+    if (disabledReason !== undefined) return { disabledReason };
     return yield* settingsService.getSettings.pipe(
       Effect.map((settings) => ({ settings })),
       Effect.catch((error) =>
@@ -226,7 +237,7 @@ const make = Effect.gen(function* () {
     return { mcpServers: listMcpServers(read.settings, projectId, overrides, unavailable) };
   });
 
-  return AgentTools.of({ resolve, list });
+  return AgentTools.of({ resolve, list, withheld });
 });
 
 export const layer = Layer.effect(AgentTools, make);

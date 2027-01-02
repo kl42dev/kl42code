@@ -16,6 +16,7 @@ import * as Layer from "effect/Layer";
 import * as ProjectionStore from "../orchestration-v2/ProjectionStore.ts";
 import { PersistenceSqlError } from "../persistence/Errors.ts";
 import * as TeamHostEnrollments from "../persistence/TeamHostEnrollments.ts";
+import * as ManagedPolicy from "../policy/ManagedPolicy.ts";
 import * as ServerSettingsModule from "../serverSettings.ts";
 import { liveThreadShell } from "./McpToolAccess.testkit.ts";
 import { AgentTools, layer, resolveAgentTools } from "./resolveAgentTools.ts";
@@ -88,11 +89,15 @@ it("fingerprints the full configuration without holding its secrets", () => {
 });
 
 const threadId = ThreadId.make("thread-a");
-const agentTools = (current: TeamHostEnrollments.TeamHostEnrollments["Service"]["current"]) =>
+const agentTools = (
+  current: TeamHostEnrollments.TeamHostEnrollments["Service"]["current"],
+  policy?: Parameters<typeof ManagedPolicy.layerTest>[0],
+) =>
   layer.pipe(
     Layer.provide(
       Layer.mergeAll(
         NodeServices.layer,
+        ManagedPolicy.layerTest(policy),
         ServerSettingsModule.layerTest({
           mcpServers: {
             off: { ...http("https://off.example.com"), enabled: false },
@@ -167,4 +172,22 @@ it.effect.each([
     assert.deepEqual(resolved.servers, []);
     assert.equal(resolved.disabledReason, disabledReason);
   }).pipe(Effect.provide(agentTools(current))),
+);
+
+it.effect("withholds every server when an administrator's policy turns MCP servers off", () =>
+  Effect.gen(function* () {
+    const tools = yield* AgentTools;
+    const disabledReason = "Example Corp's policy does not allow MCP servers.";
+    assert.equal(yield* tools.withheld, disabledReason);
+    assert.deepEqual(yield* tools.list({ threadId }), { mcpServers: [], disabledReason });
+    assert.deepEqual((yield* tools.resolve({ projectId, overrides: undefined })).servers, []);
+  }).pipe(
+    Effect.provide(
+      agentTools(Effect.succeedNone, {
+        schemaVersion: 1,
+        organization: "Example Corp",
+        limits: { mcpGateway: false },
+      }),
+    ),
+  ),
 );

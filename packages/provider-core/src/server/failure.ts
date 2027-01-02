@@ -101,6 +101,11 @@ const CODEX_GOAL_VALIDATION_MESSAGE =
 const CODEX_ACCESS_REQUIREMENT_REJECTION =
   /invalid value for `(approval_policy|sandbox_mode)`: `([A-Za-z]{1,32})` is not in the allowed set /u;
 
+// ACP has no error code for an agent that refuses client MCP servers, only its wording:
+// "mcpServers declarations are not supported", "does not support per-session MCP servers".
+const ACP_MCP_SERVERS_REFUSAL =
+  /\bmcp ?servers(?: \w+){0,3} (?:is|are) not supported\b|\bnot support(?: [\w-]+){0,3} mcp ?servers\b/iu;
+
 const PROVIDER_FAILURE_REASONS: Partial<Record<ProviderAdapterFailureReason, string>> = {
   previous_turn_active: "the previous turn is still running",
   attachment_unreadable: "an attachment could not be read",
@@ -156,6 +161,7 @@ function curatedCauseMessages(cause: unknown): {
         case "CursorModelUnavailableError":
         case "CodexGoalObjectiveTooLongError":
         case "ProviderSetupError":
+        case "McpServerNameConflictError":
         case "ProviderAdapterThreadInUseError":
         case "ProviderCompactionUnsupportedError":
           return { known: stringField(cause, "message"), category: categoryMessage() };
@@ -191,13 +197,31 @@ function curatedCauseMessages(cause: unknown): {
           };
         }
         // ACP reserves -32000 for auth_required; the agent's own text is not shown.
-        case "AcpRequestError":
-          if ((cause as Record<string, unknown>).code !== -32000) break;
+        case "AcpRequestError": {
+          const request = cause as Record<string, unknown>;
+          // The agent's wording can contain private configuration, so it is recognized, not shown.
+          if (
+            (request.code === -32602 || request.code === -32603) &&
+            (request.method === "session/new" ||
+              request.method === "session/load" ||
+              request.method === "session/resume") &&
+            [stringField(cause, "errorMessage"), stringField(request.data, "details")].some(
+              (text) => text !== undefined && ACP_MCP_SERVERS_REFUSAL.test(text),
+            )
+          ) {
+            return {
+              known:
+                "This agent does not accept the MCP servers T3 Code sends, so T3 Code cannot open a session with it. The agent has to add support for them.",
+              category: categoryMessage(),
+            };
+          }
+          if (request.code !== -32000) break;
           return {
             known:
               "The provider needs you to sign in. Sign in from its provider settings or with its own CLI or app, then retry the turn.",
             category: categoryMessage(),
           };
+        }
         case "ContextHandoffDeliveryUncertainError":
           return {
             known:
@@ -253,7 +277,10 @@ export function knownProviderFailureMessage(cause: unknown): string | undefined 
   return curatedCauseMessages(cause).known;
 }
 
-function stringField(value: unknown, key: "message" | "code"): string | undefined {
+function stringField(
+  value: unknown,
+  key: "message" | "errorMessage" | "code" | "details",
+): string | undefined {
   if (typeof value !== "object" || value === null) return undefined;
   try {
     const candidate = (value as Record<string, unknown>)[key];

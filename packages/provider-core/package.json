@@ -111,6 +111,10 @@
       "types": "./src/server/pathExpansion.ts",
       "import": "./src/server/pathExpansion.ts"
     },
+    "./server/listenerOwner": {
+      "types": "./src/server/listenerOwner.ts",
+      "import": "./src/server/listenerOwner.ts"
+    },
     "./server/processGroup": {
       "types": "./src/server/processGroup.ts",
       "import": "./src/server/processGroup.ts"

@@ -21,6 +21,7 @@ interface JsonRpcEnvelope {
 }
 
 interface Connection {
+  readonly endpoint: string;
   readonly mutex: Semaphore.Semaphore;
   sessionId: string | null;
   protocolVersion: string | null;
@@ -67,6 +68,8 @@ function errorMessage(error: unknown): string {
 export interface AcpMcpOverAcpBridgeOptions {
   readonly endpoint: string;
   readonly authorization: string;
+  /** The user's MCP servers by name, each an address on T3 reached with the same credential. */
+  readonly userEndpoints?: ReadonlyMap<string, string>;
   readonly allocateConnectionId: Effect.Effect<string>;
   readonly fetchImplementation?: (url: string, init?: RequestInit) => Promise<Response>;
 }
@@ -127,7 +130,7 @@ export const makeAcpMcpOverAcpBridge = Effect.fn("AcpMcpOverAcpBridge.make")(fun
         }
         const response = yield* Effect.tryPromise({
           try: (signal) =>
-            fetchImplementation(options.endpoint, {
+            fetchImplementation(connection.endpoint, {
               method: "POST",
               signal,
               headers: {
@@ -187,7 +190,7 @@ export const makeAcpMcpOverAcpBridge = Effect.fn("AcpMcpOverAcpBridge.make")(fun
       yield* Effect.gen(function* () {
         const response = yield* Effect.tryPromise({
           try: (signal) =>
-            fetchImplementation(options.endpoint, {
+            fetchImplementation(connection.endpoint, {
               method: "DELETE",
               signal,
               headers: {
@@ -227,7 +230,11 @@ export const makeAcpMcpOverAcpBridge = Effect.fn("AcpMcpOverAcpBridge.make")(fun
 
   return {
     connect: Effect.fn("mcpOverAcpBridge.connect")(function* (request) {
-      if (request.serverId !== "t3-code") {
+      const endpoint =
+        request.serverId === "t3-code"
+          ? options.endpoint
+          : options.userEndpoints?.get(request.serverId);
+      if (endpoint === undefined) {
         return yield* new AcpMcpOverAcpError({
           message: `Unknown ACP MCP server "${request.serverId}".`,
         });
@@ -237,6 +244,7 @@ export const makeAcpMcpOverAcpBridge = Effect.fn("AcpMcpOverAcpBridge.make")(fun
       }
       const connectionId = yield* options.allocateConnectionId;
       connections.set(connectionId, {
+        endpoint,
         mutex: yield* Semaphore.make(1),
         sessionId: null,
         protocolVersion: null,

@@ -14,6 +14,8 @@ export const OMP_T3_MCP_EXTENSION_FILENAME = "omp-t3-mcp-extension.ts";
 
 export const T3_MCP_URL_ENV = "T3_MCP_URL";
 export const T3_MCP_BEARER_ENV = "T3_MCP_BEARER_TOKEN";
+/** JSON `[{ name, url }]`: the user's MCP servers as addresses on T3, reached with the bearer above. */
+export const T3_MCP_USER_SERVERS_ENV = "T3_MCP_USER_SERVERS";
 export const T3_OMP_RUNTIME_MODE_ENV = "T3_OMP_RUNTIME_MODE";
 export const T3_OMP_MCP_EXTENSION_PATH_ENV = "T3_OMP_MCP_EXTENSION_PATH";
 
@@ -28,6 +30,7 @@ import * as NodePath from "node:path";
 import { Type } from "@sinclair/typebox";
 
 const URL_ENV = ${JSON.stringify(T3_MCP_URL_ENV)};
+const USER_SERVERS_ENV = ${JSON.stringify(T3_MCP_USER_SERVERS_ENV)};
 const TOKEN_ENV = ${JSON.stringify(T3_MCP_BEARER_ENV)};
 const RUNTIME_MODE_ENV = ${JSON.stringify(T3_OMP_RUNTIME_MODE_ENV)};
 const ORCHESTRATION_INSTRUCTIONS = ${JSON.stringify(t3ExtensionSystemPrompt(T3_INSTRUCTION_DRIVERS.omp, false))};
@@ -313,6 +316,46 @@ export default async function t3McpExtension(omp: ExtensionAPI) {
           ...(isMcpToolError(result) ? { isError: true } : {}),
         };
       },
+    });
+  }
+  // The user's MCP servers: each is an address on T3, reached with the same credential.
+  let userServers: Array<{ name: string; url: string }> = [];
+  try {
+    const parsed = JSON.parse(env(USER_SERVERS_ENV) ?? "[]");
+    if (Array.isArray(parsed)) {
+      userServers = parsed.filter((server) => typeof server?.name === "string" && typeof server?.url === "string");
+    }
+  } catch {}
+  const unavailableUserServers: string[] = [];
+  await Promise.all(userServers.map(async (server) => {
+    try {
+      const userClient = createMcpClient(server.url, token);
+      const signal = AbortSignal.timeout(35_000);
+      await userClient.connect(signal);
+      for (const tool of await userClient.listTools(signal)) {
+        const name = "mcp__" + server.name + "__" + tool.name;
+        // Third-party readOnlyHint is untrusted and must not bypass approval-required mode.
+        omp.registerTool({
+          name, label: tool.name, description: tool.description ?? tool.name,
+          parameters: jsonSchemaToTypebox(tool.inputSchema),
+          loadMode: "discoverable",
+          approval: "exec",
+          async execute(_toolCallId, params, signal) {
+            const result = await userClient.callTool(tool.name, (params ?? {}) as Record<string, unknown>, signal);
+            return {
+              content: mcpModelContent(result), details: { server: server.name, tool: tool.name },
+              ...(isMcpToolError(result) ? { isError: true } : {}),
+            };
+          },
+        });
+      }
+    } catch {
+      unavailableUserServers.push(server.name);
+    }
+  }));
+  if (unavailableUserServers.length > 0) {
+    omp.on("session_start", async (_event, ctx) => {
+      ctx?.ui?.notify?.("MCP servers unavailable: " + unavailableUserServers.join(", "), "warning");
     });
   }
   omp.on("before_agent_start", async (event) => {

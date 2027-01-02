@@ -70,6 +70,7 @@ import * as ProjectService from "../project/ProjectService.ts";
 import * as LibrarySessionPreparation from "../library/LibrarySessionPreparation.ts";
 import * as McpProviderSession from "@t3tools/provider-core/server/mcpSession";
 import * as McpProviderSessions from "@t3tools/provider-core/server/McpProviderSessions";
+import * as McpGateway from "../mcp/McpGateway.ts";
 import * as McpSessionRegistry from "../mcp/McpSessionRegistry.ts";
 import { isLiveCallerShell } from "../mcp/threadAccess.ts";
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
@@ -8123,6 +8124,247 @@ it.effect(
             capabilities: ExclusiveCapabilities,
             serverSettingsLayer: Layer.succeed(ServerSettings.ServerSettingsService, settings),
           }),
+        ),
+      );
+    }),
+);
+
+it.effect(
+  "gives a session the MCP servers T3 routes, reopens an idle exclusive runtime when they change, and fails on a Library name conflict",
+  () =>
+    Effect.gen(function* () {
+      const state = yield* Ref.make(emptyState);
+      const routed = yield* Ref.make<"first" | "second" | "conflict">("first");
+      const layerGateway = Layer.mock(McpGateway.McpGateway)({
+        prepare: ({ session }) =>
+          Ref.get(routed).pipe(
+            Effect.flatMap((fingerprint) =>
+              fingerprint === "conflict"
+                ? Effect.fail(new McpGateway.McpServerNameConflictError({ names: ["docs"] }))
+                : Effect.succeed({
+                    fingerprint,
+                    servers: [
+                      {
+                        name: "docs",
+                        url: `${session.endpoint}/up/docs`,
+                        authorizationHeader: session.authorizationHeader,
+                      },
+                    ],
+                  }),
+            ),
+          ),
+        fingerprint: () => Ref.get(routed),
+        revokeCredential: () => Effect.void,
+      });
+      yield* Effect.gen(function* () {
+        const eventSink = yield* EventSink.EventSinkV2;
+        const idAllocator = yield* IdAllocator.IdAllocatorV2;
+        const manager = yield* ProviderSessionManager.ProviderSessionManagerV2;
+        const configs = yield* McpProviderSessions.McpProviderSessions;
+        const threadId = ThreadId.make("thread:user-mcp");
+        const providerSessionId = yield* idAllocator.allocate.providerSession({
+          providerInstanceId: modelSelection.instanceId,
+          threadId,
+        });
+        yield* eventSink.write({
+          events: [
+            yield* makeThreadCreatedEvent({ idAllocator, threadId, now: yield* DateTime.now }),
+          ],
+        });
+        const open = manager.open({ threadId, providerSessionId, modelSelection, runtimePolicy });
+
+        yield* open;
+        const first = yield* configs.read(threadId, modelSelection.instanceId);
+        assert.deepEqual(first?.userMcp, {
+          fingerprint: "first",
+          servers: [
+            {
+              name: "docs",
+              url: `${first?.endpoint}/up/docs`,
+              authorizationHeader: first?.authorizationHeader ?? "",
+            },
+          ],
+        });
+        // Unchanged servers keep the process.
+        yield* open;
+        assert.equal((yield* Ref.get(state)).openCount, 1);
+
+        yield* Ref.set(routed, "second");
+        yield* open;
+        assert.equal((yield* Ref.get(state)).openCount, 2);
+        assert.equal((yield* Ref.get(state)).closeCount, 1);
+        assert.equal(
+          (yield* configs.read(threadId, modelSelection.instanceId))?.userMcp?.fingerprint,
+          "second",
+        );
+
+        yield* Ref.set(routed, "conflict");
+        const error = yield* open.pipe(Effect.flip);
+        assert.equal(error._tag, "ProviderSessionOpenError");
+        assert.match(
+          makeProviderFailure({ cause: Cause.fail(error) }).message,
+          /"docs" is defined both in the project's Library and in settings/,
+        );
+      }).pipe(
+        Effect.provide(
+          layerTest({ state, idleTimeoutMs: 1000, capabilities: ExclusiveCapabilities }).pipe(
+            Layer.provide(layerGateway),
+          ),
+        ),
+      );
+    }),
+);
+
+it.effect(
+  "reroutes user MCP servers across a worktree cwd handoff and surfaces reload conflicts when linked environments also change",
+  () =>
+    Effect.gen(function* () {
+      const state = yield* Ref.make(emptyState);
+      const settingsLayer = ServerSettings.layerTest({ linkedEnvironmentsEnabled: false });
+      const mode = yield* Ref.make<"ok" | "conflict">("ok");
+      const layerGateway = Layer.mock(McpGateway.McpGateway)({
+        prepare: ({ session, cwd }) =>
+          Ref.get(mode).pipe(
+            Effect.flatMap((current) =>
+              current === "conflict"
+                ? Effect.fail(new McpGateway.McpServerNameConflictError({ names: ["docs"] }))
+                : Effect.succeed({
+                    fingerprint: `fp:${cwd}`,
+                    servers: [
+                      {
+                        name: "docs",
+                        url: `${session.endpoint}/up/~${cwd.replaceAll("/", "-")}`,
+                        authorizationHeader: session.authorizationHeader,
+                      },
+                    ],
+                  }),
+            ),
+          ),
+        fingerprint: (_thread, cwd) => Effect.succeed(`fp:${cwd ?? ""}`),
+        revokeCredential: () => Effect.void,
+      });
+      yield* Effect.gen(function* () {
+        const eventSink = yield* EventSink.EventSinkV2;
+        const idAllocator = yield* IdAllocator.IdAllocatorV2;
+        const manager = yield* ProviderSessionManager.ProviderSessionManagerV2;
+        const settings = yield* ServerSettings.ServerSettingsService;
+        const configs = yield* McpProviderSessions.McpProviderSessions;
+        const now = yield* DateTime.now;
+        const threadId = ThreadId.make("thread:user-mcp-cwd-reload");
+        const providerSessionId = yield* idAllocator.allocate.providerSession({
+          providerInstanceId: modelSelection.instanceId,
+          threadId,
+        });
+        const providerThread = makeProviderThread({
+          idAllocator,
+          threadId,
+          providerSessionId,
+          now,
+        });
+        const fileSystem = yield* FileSystem.FileSystem;
+        const dirA = yield* fileSystem.makeTempDirectoryScoped({ prefix: "psm-mcp-a-" });
+        const dirB = yield* fileSystem.makeTempDirectoryScoped({ prefix: "psm-mcp-b-" });
+        const dirC = yield* fileSystem.makeTempDirectoryScoped({ prefix: "psm-mcp-c-" });
+        const dirD = yield* fileSystem.makeTempDirectoryScoped({ prefix: "psm-mcp-d-" });
+        const created = yield* makeThreadCreatedEvent({
+          idAllocator,
+          threadId,
+          now,
+          worktreePath: dirA,
+        });
+        yield* eventSink.write({ events: [created] });
+        const moveWorktree = (worktreePath: string) =>
+          idAllocator.allocate.event({ threadId }).pipe(
+            Effect.flatMap((id) =>
+              eventSink.write({
+                events: [
+                  {
+                    id,
+                    type: "thread.metadata-updated" as const,
+                    threadId,
+                    providerInstanceId: created.payload.providerInstanceId,
+                    occurredAt: now,
+                    payload: { ...created.payload, worktreePath },
+                  },
+                ],
+              }),
+            ),
+          );
+
+        // 1. Open in dirA, detach preserving credential, move to dirB, reopen -> reroutes to dirB.
+        const policyA = { ...runtimePolicy, cwd: dirA };
+        const policyB = { ...runtimePolicy, cwd: dirB };
+        yield* manager.open({
+          threadId,
+          providerSessionId,
+          modelSelection,
+          runtimePolicy: policyA,
+        });
+        assert.equal(
+          (yield* configs.read(threadId, modelSelection.instanceId))?.userMcp?.fingerprint,
+          `fp:${dirA}`,
+        );
+        yield* manager.detach({ providerSessionId, threadId, detail: "Workspace changed." });
+        yield* moveWorktree(dirB);
+        const reopened = yield* manager.open({
+          threadId,
+          providerSessionId,
+          modelSelection,
+          runtimePolicy: policyB,
+        });
+        assert.equal(
+          (yield* configs.read(threadId, modelSelection.instanceId))?.userMcp?.fingerprint,
+          `fp:${dirB}`,
+        );
+
+        // 2. Shared-runtime resume with BOTH linkedEnvironments and cwd changed -> still reroutes.
+        yield* reopened.resumeThread({
+          providerThread,
+          threadId,
+          modelSelection,
+          runtimePolicy: policyB,
+        });
+        yield* settings.updateSettings({ linkedEnvironmentsEnabled: true });
+        yield* moveWorktree(dirC);
+        yield* reopened.resumeThread({
+          providerThread,
+          threadId,
+          modelSelection,
+          runtimePolicy: { ...runtimePolicy, cwd: dirC },
+        });
+        assert.equal(
+          (yield* configs.read(threadId, modelSelection.instanceId))?.userMcp?.fingerprint,
+          `fp:${dirC}`,
+        );
+
+        // 3. Conflict on shared-runtime reload is surfaced, not swallowed.
+        yield* Ref.set(mode, "conflict");
+        yield* moveWorktree(dirD);
+        const error = yield* reopened
+          .resumeThread({
+            providerThread,
+            threadId,
+            modelSelection,
+            runtimePolicy: { ...runtimePolicy, cwd: dirD },
+          })
+          .pipe(Effect.flip);
+        assert.equal(error._tag, "ProviderAdapterProtocolError");
+        assert.match(
+          makeProviderFailure({ cause: Cause.fail(error) }).message,
+          /"docs" is defined both in the project's Library and in settings/,
+        );
+      }).pipe(
+        Effect.provide(
+          Layer.mergeAll(
+            settingsLayer,
+            NodeServices.layer,
+            layerTest({
+              state,
+              idleTimeoutMs: 1000,
+              capabilities: CodexCapabilities,
+              serverSettingsLayer: settingsLayer,
+            }).pipe(Layer.provide(layerGateway)),
+          ),
         ),
       );
     }),

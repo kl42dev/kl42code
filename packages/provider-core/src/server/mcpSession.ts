@@ -16,6 +16,17 @@ export const T3_LINKED_ENVIRONMENTS_ENV = "T3_LINKED_ENVIRONMENTS";
  */
 export const T3_MCP_ACTIVE_PROMPTS_PATH = "/active-prompts";
 
+/**
+ * A user's MCP server as every provider receives it: an address on T3's own endpoint, reached
+ * with this session's T3 credential. The upstream's address, headers and command never leave T3.
+ */
+export interface McpUserServer {
+  readonly name: string;
+  readonly url: string;
+  /** The `Authorization` header value: this session's T3 credential. */
+  readonly authorizationHeader: string;
+}
+
 export interface McpProviderSessionConfig {
   readonly environmentId: EnvironmentId;
   readonly threadId: ThreadId;
@@ -30,7 +41,23 @@ export interface McpProviderSessionConfig {
   readonly agentDeviceEnvironment?: Readonly<Record<string, string>>;
   /** True while a delegated task this thread started will wake it with its result. */
   readonly hasPendingWake?: Effect.Effect<boolean>;
+  /** The project's MCP servers for this thread; absent means none are configured. */
+  readonly userMcp?: McpUserServers;
 }
+
+export interface McpUserServers {
+  /** Each behind T3. Empty when `unavailable` is set. */
+  readonly servers: ReadonlyArray<McpUserServer>;
+  /** SHA-256 of the resolved servers, secrets included. A live process with another one is stale. */
+  readonly fingerprint: string;
+  /** Set when this provider cannot be given the servers, with what to tell the user. */
+  readonly unavailable?: { readonly reason: string; readonly names: ReadonlyArray<string> };
+}
+
+/** The user's servers to add next to `t3-code`. */
+export const userMcpServers = (
+  session: Pick<McpProviderSessionConfig, "userMcp"> | undefined,
+): ReadonlyArray<McpUserServer> => session?.userMcp?.servers ?? [];
 
 export function withAgentDeviceEnvironment(
   base: NodeJS.ProcessEnv,

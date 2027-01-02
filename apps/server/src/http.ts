@@ -75,6 +75,7 @@ import {
   DESKTOP_RENDERER_ORIGINS,
   MCP_HTTP_PATH,
 } from "./httpCors.ts";
+import { MCP_GATEWAY_PATH_PREFIX } from "./mcp/McpGateway.ts";
 import { requestUrl } from "./requestUrl.ts";
 
 const OTLP_TRACES_PROXY_PATH = "/api/observability/v1/traces";
@@ -320,9 +321,12 @@ export const layerBrowserApiCors = Layer.unwrap(
     return HttpRouter.middleware(
       (httpEffect) => {
         const withCors = cors(httpEffect);
-        return Effect.flatMap(HttpServerRequest.HttpServerRequest, (request) =>
-          request.url.split("?", 1)[0] === MCP_HTTP_PATH ? httpEffect : withCors,
-        );
+        return Effect.flatMap(HttpServerRequest.HttpServerRequest, (request) => {
+          const pathname = request.url.split("?", 1)[0] ?? "";
+          return pathname === MCP_HTTP_PATH || pathname.startsWith(MCP_GATEWAY_PATH_PREFIX)
+            ? httpEffect
+            : withCors;
+        });
       },
       { global: true },
     );

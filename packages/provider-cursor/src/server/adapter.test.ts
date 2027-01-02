@@ -3748,6 +3748,28 @@ describe("CursorAdapterV2", () => {
       },
     });
 
+    // A server from settings is an address on T3 with this session's T3 credential, nothing else.
+    assert.deepEqual(
+      cursorMcpServers({
+        ...mcpSession,
+        userMcp: {
+          fingerprint: "f",
+          servers: [
+            {
+              name: "docs",
+              url: "http://127.0.0.1:43123/mcp/up/docs",
+              authorizationHeader: mcpSession.authorizationHeader,
+            },
+          ],
+        },
+      })?.docs,
+      {
+        type: "http",
+        url: "http://127.0.0.1:43123/mcp/up/docs",
+        headers: { Authorization: "Bearer secret-cursor-mcp-token" },
+      },
+    );
+
     const options = makeCursorAgentOptions({
       apiKey: "secret-cursor-api-key",
       modelSelection: {

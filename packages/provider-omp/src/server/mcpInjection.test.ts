@@ -5,6 +5,8 @@ import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Path from "effect/Path";
+import { EnvironmentId, ProviderInstanceId, ThreadId } from "@t3tools/contracts";
+import { T3_MCP_BEARER_ENV, T3_MCP_USER_SERVERS_ENV } from "./mcpExtensionSource.ts";
 import {
   buildOmpRpcLaunch,
   materializeOmpContextPolicy,
@@ -189,3 +191,42 @@ it.effect.each(["extra file", "replacement config", "replacement directory"] as 
       expect(yield* fs.exists(overlayPath)).toBe(scenario === "replacement config");
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
 );
+
+it("gives the extension servers from settings as T3 addresses reached with the T3 bearer", () => {
+  const launch = buildOmpRpcLaunch({
+    launchArgs: [],
+    environment: { [T3_MCP_USER_SERVERS_ENV]: "inherited" },
+    extensionPath: "/tmp/cache/omp-t3-mcp-extension.ts",
+    mcpSession: {
+      environmentId: EnvironmentId.make("environment-omp"),
+      threadId: ThreadId.make("thread-omp"),
+      providerSessionId: "mcp-session-omp",
+      providerInstanceId: ProviderInstanceId.make("omp"),
+      endpoint: "http://127.0.0.1:43123/mcp",
+      authorizationHeader: "Bearer secret-omp-token",
+      browserToolsAvailable: true,
+      userMcp: {
+        fingerprint: "f",
+        servers: [
+          {
+            name: "docs",
+            url: "http://127.0.0.1:43123/mcp/up/docs",
+            authorizationHeader: "Bearer secret-omp-token",
+          },
+        ],
+      },
+    },
+  });
+  expect(launch.env[T3_MCP_BEARER_ENV]).toBe("secret-omp-token");
+  expect(launch.env[T3_MCP_USER_SERVERS_ENV]).toBe(
+    JSON.stringify([{ name: "docs", url: "http://127.0.0.1:43123/mcp/up/docs" }]),
+  );
+  expect(
+    buildOmpRpcLaunch({
+      launchArgs: [],
+      environment: { [T3_MCP_USER_SERVERS_ENV]: "inherited" },
+      extensionPath: undefined,
+      mcpSession: undefined,
+    }).env[T3_MCP_USER_SERVERS_ENV],
+  ).toBeUndefined();
+});

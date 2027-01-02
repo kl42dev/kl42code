@@ -1057,6 +1057,7 @@ interface AcpMcpContext {
   readonly processEnvironment?: NodeJS.ProcessEnv;
   readonly endpoint?: string;
   readonly authorization?: string;
+  readonly userEndpoints?: ReadonlyMap<string, string>;
 }
 
 // A GUI-subsystem executable (packaged Windows desktop) does not hold the console, so PowerShell
@@ -1102,21 +1103,33 @@ function acpMcpContext(
   if (session === undefined) {
     return { servers: [], acpServers: [], httpServers: [] };
   }
+  // Each of the user's servers is an address on T3, delivered the same three ways as T3's own.
+  const userServers = McpProviderSession.userMcpServers(session);
+  const bridged = (name: string, endpoint: string, authorization: string) => ({
+    name,
+    command: self.command,
+    args: [...selfInvocationArgs(self, ["acp-mcp-bridge"])],
+    env: [
+      { name: "ELECTRON_RUN_AS_NODE", value: "1" },
+      { name: "T3_ACP_MCP_ENDPOINT", value: endpoint },
+      { name: "T3_ACP_MCP_AUTHORIZATION", value: authorization },
+    ],
+  });
   // codex-acp 1.2.0 and pi-acp drop injected HTTP servers, so HTTP is opt-in per flavor.
   return {
     servers: [
-      {
-        name: "t3-code",
-        command: self.command,
-        args: [...selfInvocationArgs(self, ["acp-mcp-bridge"])],
-        env: [
-          { name: "ELECTRON_RUN_AS_NODE", value: "1" },
-          { name: "T3_ACP_MCP_ENDPOINT", value: session.endpoint },
-          { name: "T3_ACP_MCP_AUTHORIZATION", value: session.authorizationHeader },
-        ],
-      },
+      bridged("t3-code", session.endpoint, session.authorizationHeader),
+      ...userServers.map((server) => bridged(server.name, server.url, server.authorizationHeader)),
     ],
-    acpServers: [{ type: "acp", name: "t3-code", serverId: "t3-code" }],
+    acpServers: [
+      { type: "acp", name: "t3-code", serverId: "t3-code" },
+      ...userServers.map((server) => ({
+        type: "acp" as const,
+        name: server.name,
+        serverId: server.name,
+      })),
+    ],
+    userEndpoints: new Map(userServers.map((server) => [server.name, server.url])),
     httpServers:
       mcpOverHttp === true
         ? [
@@ -1131,6 +1144,12 @@ function acpMcpContext(
                   : []),
               ],
             },
+            ...userServers.map((server) => ({
+              type: "http" as const,
+              name: server.name,
+              url: server.url,
+              headers: [{ name: "Authorization", value: server.authorizationHeader }],
+            })),
           ]
         : [],
     endpoint: session.endpoint,
@@ -8657,6 +8676,9 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
           const mcpBridge = yield* makeAcpMcpOverAcpBridge({
             endpoint: mcpContext.endpoint,
             authorization: mcpContext.authorization,
+            ...(mcpContext.userEndpoints === undefined
+              ? {}
+              : { userEndpoints: mcpContext.userEndpoints }),
             allocateConnectionId: random.uuidV4(),
           });
           yield* Scope.addFinalizer(scope, mcpBridge.dispose);
