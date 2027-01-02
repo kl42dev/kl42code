@@ -64,15 +64,15 @@ shipped).
 - **Mobile (iOS build `900012.4`; previous shipped iOS build was `900012.1`) (`#114`, `#115`,
   `#118`, `#121`, `#122`, `#124`, `#128`, `#131`)**: rolls up all mobile changes since `900012.1`
   (including `900012.3` mobile updates such as native iOS `URLSession` reconnects `#95`, Connect
-  naming `#90`, session sign-out `#91`, multi-account Linear `#94`, provider sign-in `#97`, and
-  shared standing instructions `#99`), adds starting threads from issues (`#122`), choosing a
-  project's main issue tracker (`#119`), agents, notes, and linked threads (`#101`, `#118`),
-  Personal/team switching and keeping **Arrange threads** inside the selected team (`#108`, `#115`),
-  sharing an environment with a team with live list updates (`#111`, `#131`), access-mode enforcement
-  (`#121`), queued-message editing (`#124`), **Edit task** draft restoration (`#128`), and three crash
-  fixes: opening Settings over the project picker (`#114`), tapping the row of an open thread on
-  iPhone Duo (`#128`), and folding iPhone Duo with a hidden tab/page above a pull request (`#122`,
-  which also restores Back in split view).
+  naming `#90`, session sign-out `#91`, multi-account Linear `#94`, provider sign-in `#97`, shared
+  standing instructions `#99`, and mobile draft safety fixes `#100`), adds starting threads from
+  issues (`#122`), choosing a project's main issue tracker (`#119`), agents, notes, and linked
+  threads (`#101`, `#118`), Personal/team switching and keeping **Arrange threads** inside the
+  selected team (`#108`, `#115`), sharing an environment with a team with live list updates (`#111`,
+  `#131`), access-mode enforcement (`#121`), queued-message editing (`#124`), **Edit task** draft
+  restoration (`#128`), and three crash fixes: opening Settings over the project picker (`#114`),
+  tapping the row of an open thread on iPhone Duo (`#128`), and folding iPhone Duo with a page open
+  above a pull request (`#122`, which also restores Back in split view).
 - **Database upgrades**: upgrading a host from `900012.3` applies SQLite migrations `136`
   (`136_OrchestrationRosterAndLaunchNotices`), `137` (`137_TeamHostFullAccess`), and `138`
   (`138_LiveWindowReadIndexes`); no Connect relay database migrations are added.
