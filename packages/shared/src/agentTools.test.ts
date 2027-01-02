@@ -3,6 +3,7 @@ import {
   AuthSettingsWriteScope,
   DEFAULT_SERVER_SETTINGS,
   type McpServerConfig,
+  type McpServerProjectOverridesPatch,
   ProjectId,
   requiredScopesForServerSettingsPatch,
   type ServerSettings,
@@ -108,7 +109,7 @@ describe("MCP server settings", () => {
 
   it("needs provider authority to define or remove a server and settings authority to switch one", () => {
     const scopes = requiredScopesForServerSettingsPatch;
-    const project = (mcpServers: NonNullable<ServerSettingsPatch["mcpServers"]>) => ({
+    const project = (mcpServers: McpServerProjectOverridesPatch) => ({
       projectSettingsOverrides: { [projectId]: { mcpServers } },
     });
     const both = [AuthSettingsWriteScope, AuthProvidersManageScope];
