@@ -588,6 +588,7 @@ function ThreadWatches({
     <ThreadDetailsSection
       headingId="thread-details-watches-heading"
       title={gt("Ping sources")}
+      data-thread-watches-panel
       actions={
         canCreateHook && shell !== null ? (
           <Tooltip>

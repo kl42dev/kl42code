@@ -1750,6 +1750,7 @@ const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThreadRowP
                 </span>
               ) : null}
               {titleLineIcons}
+              <ThreadPingCountBadge environmentId={thread.environmentId} threadId={thread.id} />
             </div>
             {metaLine}
           </div>
