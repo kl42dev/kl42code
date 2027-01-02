@@ -26,6 +26,7 @@ import { museClient } from "@t3tools/provider-muse/client";
 import { openCodeClient } from "@t3tools/provider-opencode/client";
 import { piClient } from "@t3tools/provider-pi/client";
 import { piDurableClient } from "@t3tools/provider-pi-durable/client";
+import { mapMcpServerSecrets, withoutRedirectedMcpSecrets } from "./mcpServerSecrets.ts";
 import { DEFAULT_OMLX_SERVER_URL } from "./provider/OmlxClient.ts";
 import {
   readSecretFieldValues,
@@ -107,7 +108,7 @@ export function mapSettingsSecrets(
     return next;
   };
 
-  return mapSecretFieldGroups(settings, mapFields, (instanceId, environment) =>
+  const mapped = mapSecretFieldGroups(settings, mapFields, (instanceId, environment) =>
     environment.map((variable) => {
       const { valueRedacted: _omit, ...rest } = variable;
       // A secret reference is not itself secret; storage sees the value cleared.
@@ -129,6 +130,7 @@ export function mapSettingsSecrets(
       };
     }),
   );
+  return { ...mapped, ...mapMcpServerSecrets(settings, map) };
 }
 
 /**
@@ -368,6 +370,7 @@ export function withoutRedirectedSecrets(
   const simlockHosts = new Map(current.simlockDeviceHosts.map((host) => [host.id, host]));
   return {
     ...next,
+    ...withoutRedirectedMcpSecrets(current, next),
     providerInstances: Object.fromEntries(
       Object.entries(next.providerInstances).map(([instanceId, instance]) => {
         const fields = providerSecretDestinations.get(instance.driver);

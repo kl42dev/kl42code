@@ -10,6 +10,7 @@ import {
   ContextRescueStartInput,
   ContextRescueStatusInput,
 } from "./contextRescue.ts";
+import { AgentToolsList, AgentToolsListError, AgentToolsListInput } from "./agentTools.ts";
 import {
   ThreadContextFilesListError,
   ThreadContextFilesListInput,
@@ -619,6 +620,7 @@ export const WS_METHODS = {
   activePromptsSetProjectHarnessPins: SKILLS_S1_WS_METHODS.activePromptsSetProjectHarnessPins,
   threadInstructionsRead: "thread.instructions.read",
   threadContextFilesList: "thread.contextFiles.list",
+  toolsList: "tools.list",
   projectsListEntries: "projects.listEntries",
   projectsListIgnoredFiles: "projects.listIgnoredFiles",
   projectsReadFile: "projects.readFile",
@@ -1880,6 +1882,12 @@ const WsThreadInstructionsReadRpc = Rpc.make(WS_METHODS.threadInstructionsRead, 
   error: Schema.Union([ThreadInstructionsReadError, EnvironmentAuthorizationError]),
 });
 
+const WsToolsListRpc = Rpc.make(WS_METHODS.toolsList, {
+  payload: AgentToolsListInput,
+  success: AgentToolsList,
+  error: Schema.Union([AgentToolsListError, EnvironmentAuthorizationError]),
+});
+
 const WsThreadContextFilesListRpc = Rpc.make(WS_METHODS.threadContextFilesList, {
   payload: ThreadContextFilesListInput,
   success: ThreadContextFilesListResult,
@@ -3112,6 +3120,7 @@ export const WsRpcGroup = RpcGroup.make(
   WsGetProjectHarnessPinsRpc,
   WsSetProjectHarnessPinsRpc,
   WsThreadInstructionsReadRpc,
+  WsToolsListRpc,
   WsThreadContextFilesListRpc,
   WsProjectsCreateNewRpc,
   WsProjectsCreateFromThreadRpc,

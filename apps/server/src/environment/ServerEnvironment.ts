@@ -356,6 +356,8 @@ export const make = Effect.gen(function* () {
       projectDriverPromptPins: true,
       threadInstructionsRead: true,
       threadContextFilesList: true,
+      // Settings are saved, but provider sessions don't get these servers yet.
+      mcpServers: false,
       threadAutoSettlementScope: true,
       threadRestartContinuation: true,
       projectSettingsOverrides: true,

@@ -117,6 +117,7 @@ describe("RPC authorization scopes", () => {
       WS_METHODS.vcsRefreshBranch,
       WS_METHODS.serverReadProviderInventory,
       WS_METHODS.threadInstructionsRead,
+      WS_METHODS.toolsList,
       WS_METHODS.threadContextFilesList,
     ]) {
       expect(requiredScopeForRpcMethod(method)).toBe(AuthOrchestrationReadScope);

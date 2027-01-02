@@ -160,6 +160,13 @@ it.effect("tells the peer which thread a call is made for", () =>
       expect(McpInvocationContext.decodeThreadInheritance(false, header)).toBeUndefined();
       expect(McpInvocationContext.decodeThreadInheritance(true, header + "!")).toBeUndefined();
       expect(McpInvocationContext.decodeThreadInheritance(true, "invalid")).toBeUndefined();
+      const switches = { ...inherited, toolOverrides: { mcpServers: { on: true, off: false } } };
+      expect(
+        McpInvocationContext.decodeThreadInheritance(
+          true,
+          Buffer.from(JSON.stringify(switches)).toString("base64url"),
+        ),
+      ).toEqual({ ...inherited, toolOverrides: { mcpServers: { off: false } } });
       // A long title is cut to whole characters rather than breaking the call.
       const long = yield* call({ sender: { ...sender, title: "🧵".repeat(5000) } });
       expect(long.senderThread?.title).toBe("🧵".repeat(200));

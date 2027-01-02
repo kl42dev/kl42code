@@ -296,6 +296,7 @@ import * as ThreadIssueService from "./orchestration-v2/ThreadIssueService.ts";
 import * as ThreadContextFiles from "./orchestration-v2/ThreadContextFiles.ts";
 import * as ThreadToolsService from "./orchestration-v2/ThreadToolsService.ts";
 import * as ThreadInstructions from "./orchestration-v2/ThreadInstructions.ts";
+import * as AgentTools from "./mcp/resolveAgentTools.ts";
 import { RemoteComposerStopService } from "./orchestration-v2/RemoteComposerStopService.ts";
 import { ThreadTaskStopService } from "./orchestration-v2/ThreadTaskStopService.ts";
 import type { ThreadTasksAuthority } from "./orchestration-v2/ThreadTasksService.ts";
@@ -1560,6 +1561,7 @@ export const layerWsRpc = (
       const threadManagement = yield* ThreadManagementService.ThreadManagementService;
       const threadTasks = yield* ThreadTasksService.ThreadTasksService;
       const threadInstructions = yield* ThreadInstructions.ThreadInstructions;
+      const agentTools = yield* AgentTools.AgentTools;
       const threadTools = yield* ThreadToolsService.ThreadToolsService;
       const threadContextFiles = yield* ThreadContextFiles.ThreadContextFiles;
       const intakeContext = yield* Effect.context<
@@ -2372,6 +2374,7 @@ export const layerWsRpc = (
           Effect.annotateCurrentSpan({ "orchestration_v2.thread_id": threadId }).pipe(
             Effect.andThen(threadInstructions.read(threadId)),
           ),
+        [WS_METHODS.toolsList]: (input) => agentTools.list(input),
         [WS_METHODS.threadContextFilesList]: ({ threadId }) =>
           Effect.annotateCurrentSpan({ "orchestration_v2.thread_id": threadId }).pipe(
             Effect.andThen(

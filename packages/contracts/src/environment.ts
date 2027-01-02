@@ -139,6 +139,8 @@ export const ExecutionEnvironmentCapabilities = Schema.Struct({
   projectDriverPromptPins: Schema.optionalKey(Schema.Boolean),
   /** Serves `thread.instructions.read`. */
   threadInstructionsRead: Schema.optionalKey(Schema.Boolean),
+  /** Gives provider sessions the `mcpServers` from settings, and serves `tools.list`. */
+  mcpServers: Schema.optionalKey(Schema.Boolean),
   /** Serves `thread.contextFiles.list`. */
   threadContextFilesList: Schema.optionalKey(Schema.Boolean),
   threadAutoSettlementScope: Schema.optionalKey(Schema.Boolean),

@@ -67,6 +67,7 @@ export const CLIENT_GUARDED_RPC_SCOPES = {
   [ORCHESTRATION_V2_WS_METHODS.subscribeRemoteComposerStop]: AuthOrchestrationOperateScope,
   [ORCHESTRATION_V2_WS_METHODS.readThreadTools]: AuthOrchestrationReadScope,
   [WS_METHODS.threadInstructionsRead]: AuthOrchestrationReadScope,
+  [WS_METHODS.toolsList]: AuthOrchestrationReadScope,
   [WS_METHODS.threadContextFilesList]: AuthOrchestrationReadScope,
   [WS_METHODS.providerAuthRemoveMethod]: AuthProvidersManageScope,
   // An MCP sign-in stores a credential for the agent, as an account sign-in does.

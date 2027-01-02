@@ -1,4 +1,7 @@
 import {
+  type McpServerConfig,
+  type McpServerProjectOverrides,
+  type McpServers,
   type ModelSelection,
   PROJECT_FILE_BACKED_SETTINGS,
   PROJECT_SCOPED_SERVER_SETTING_KEYS,
@@ -164,6 +167,14 @@ function resolveProjectOverrides(
     const value = overrides[key];
     // Forward-compatible decoding can leave a present undefined, which is not an override.
     if (value === undefined) continue;
+    if (key === "mcpServers") {
+      effective[key] = mergeProjectMcpServers(
+        settings.mcpServers,
+        value as McpServerProjectOverrides,
+      );
+      sources[key] = "project";
+      continue;
+    }
     if (
       (key === "textGenerationModelSelection" || key === "defaultModelSelection") &&
       value !== undefined &&
@@ -204,6 +215,19 @@ function resolveProjectOverrides(
     if (fallback !== null) effective.textGenerationModelSelection = fallback;
   }
   return { settings: effective as ServerSettings, sources, overrides };
+}
+
+/** Merged by name, so the environment's other servers still reach the project. */
+function mergeProjectMcpServers(
+  environment: McpServers,
+  project: McpServerProjectOverrides,
+): McpServers {
+  const merged = new Map<string, McpServerConfig>(Object.entries(environment));
+  for (const [name, entry] of Object.entries(project)) {
+    const transport = entry.transport ?? merged.get(name)?.transport;
+    if (transport !== undefined) merged.set(name, { enabled: entry.enabled, transport });
+  }
+  return Object.fromEntries(merged);
 }
 
 /** New name-only projects use their checkout until the first thread, even when the default is worktree. */

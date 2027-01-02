@@ -51,6 +51,8 @@ const DERIVED_FROM: ReadonlyMap<string, string> = new Map([
  */
 const OVERRIDDEN_BY: ReadonlyArray<readonly [overridden: string, by: string]> = [
   ["storageCleanup.worktree", "worktreeCleanup"],
+  // A project's own server has its own startup choice.
+  ["eagerMcpServers", "mcpServers"],
 ];
 
 type Segments = ReadonlyArray<string>;

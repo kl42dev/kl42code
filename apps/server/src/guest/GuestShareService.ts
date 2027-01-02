@@ -215,11 +215,12 @@ interface SentReply {
   sources?: ReadonlyArray<string>;
 }
 
-const withoutGuestRescueMetadata = (thread: OrchestrationV2AppThread): OrchestrationV2AppThread => {
+const withoutHostThreadMetadata = (thread: OrchestrationV2AppThread): OrchestrationV2AppThread => {
   const {
     contextRescueOrder: _order,
     contextRescueOrderRevision: _orderRevision,
     contextRescueBoundaryOrdinal: _boundary,
+    toolOverrides: _toolOverrides,
     ...guest
   } = thread;
   return guest;
@@ -242,7 +243,7 @@ const withoutGuestRescueRunMetadata = (run: OrchestrationV2Run): OrchestrationV2
   return guest;
 };
 
-/** Exhaustive guest domain-event filter: strips rescue fields from every thread/provider-thread event and drops rescue markers. */
+/** Exhaustive guest domain-event filter: strips rescue fields and tool switches from every thread/provider-thread event and drops rescue markers. */
 const sanitizeGuestDomainEvent = (
   event: OrchestrationV2DomainEvent,
 ): OrchestrationV2DomainEvent | null => {
@@ -262,6 +263,7 @@ const sanitizeGuestDomainEvent = (
     case "thread.active-reordered":
     case "thread.tags-updated":
     case "thread.active-prompts-updated":
+    case "thread.tool-overrides-updated":
     case "thread.visited":
     case "thread.marked-unread":
     case "thread.metadata-updated":
@@ -272,7 +274,7 @@ const sanitizeGuestDomainEvent = (
     case "thread.model-selection-updated":
     case "thread.provider-switched":
     case "thread.guest-share-updated":
-      return { ...event, payload: withoutGuestRescueMetadata(event.payload) };
+      return { ...event, payload: withoutHostThreadMetadata(event.payload) };
     case "provider-thread.updated":
       return { ...event, payload: withoutGuestRescueProviderThreadMetadata(event.payload) };
     case "turn-item.updated":
@@ -739,7 +741,7 @@ const make = Effect.gen(function* () {
       compactTurnItems: options?.compactTurnItems === true,
       projection: {
         ...guestProjection,
-        thread: withoutGuestRescueMetadata(projectGuestThreadForWire(snapshot.projection.thread)),
+        thread: withoutHostThreadMetadata(projectGuestThreadForWire(snapshot.projection.thread)),
         runs: snapshot.projection.runs.map(withoutGuestRescueRunMetadata),
         providerThreads: snapshot.projection.providerThreads.map(
           withoutGuestRescueProviderThreadMetadata,

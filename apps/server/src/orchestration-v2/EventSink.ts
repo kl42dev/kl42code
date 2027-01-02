@@ -282,6 +282,7 @@ function collectTasksInvalidationTargets(publications: ReadonlyArray<CommitPubli
         case "thread.auto-settle-set":
         case "thread.tags-updated":
         case "thread.active-prompts-updated":
+        case "thread.tool-overrides-updated":
         case "thread.visited":
         case "thread.visit-recorded":
         case "thread.note.updated":

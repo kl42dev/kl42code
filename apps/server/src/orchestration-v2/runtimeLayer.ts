@@ -72,6 +72,7 @@ import * as RuntimeRequestService from "./RuntimeRequestService.ts";
 import * as ThreadManagementService from "./ThreadManagementService.ts";
 import * as ThreadLaunchService from "./ThreadLaunchService.ts";
 import * as ThreadContextFiles from "./ThreadContextFiles.ts";
+import * as AgentTools from "../mcp/resolveAgentTools.ts";
 import * as ThreadInstructions from "./ThreadInstructions.ts";
 import * as ThreadForkService from "./ThreadForkService.ts";
 import * as ThreadTaskStopService from "./ThreadTaskStopService.ts";
@@ -532,6 +533,9 @@ export const layerComposerStopWorker = RemoteComposerStopWorker.layer.pipe(
 export const layerProduction = Layer.mergeAll(
   ThreadContextFiles.layer.pipe(
     Layer.provide(Layer.merge(ProjectionStore.layer, ProjectStore.layer)),
+  ),
+  AgentTools.layer.pipe(
+    Layer.provide(Layer.merge(ProjectionStore.layer, TeamHostEnrollments.layer)),
   ),
   ThreadInstructions.layer.pipe(
     Layer.provide(

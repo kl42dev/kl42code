@@ -107,7 +107,7 @@ describe("orchestration V2 wire projection", () => {
       const tag = member.fields.type;
       return "literal" in tag ? [tag.literal] : tag.literals;
     });
-    expect(tags).toHaveLength(25);
+    expect(tags).toHaveLength(26);
     for (const type of tags) {
       const event = {
         type,

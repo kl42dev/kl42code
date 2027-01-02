@@ -19,6 +19,7 @@ import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
+import { onlyOffToolOverrides } from "@t3tools/shared/agentTools";
 import { formatThreadLink, hostedThreadLink } from "@t3tools/shared/threadLinks";
 
 const ALL_MCP_CAPABILITIES = [
@@ -104,7 +105,12 @@ export function decodeThreadInheritance(linked: boolean | undefined, header: str
   if (!linked || !header) return;
   const bytes = Buffer.from(header, "base64url");
   if (bytes.toString("base64url") !== header) return;
-  return Option.getOrUndefined(decodeInheritance(bytes.toString("utf8")));
+  const decoded = Option.getOrUndefined(decodeInheritance(bytes.toString("utf8")));
+  if (decoded?.toolOverrides === undefined) return decoded;
+  // A server name from another environment may be a different server here, so it can only turn one off.
+  const { toolOverrides, ...inherited } = decoded;
+  const off = onlyOffToolOverrides(toolOverrides);
+  return off === undefined ? inherited : { ...inherited, toolOverrides: off };
 }
 
 export interface ClientModes {

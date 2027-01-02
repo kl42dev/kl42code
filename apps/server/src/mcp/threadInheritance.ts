@@ -6,6 +6,7 @@ import {
   type OrchestrationV2AppThread,
   type OrchestrationV2ThreadInheritance,
 } from "@t3tools/contracts";
+import { onlyOffToolOverrides } from "@t3tools/shared/agentTools";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Option from "effect/Option";
@@ -82,6 +83,7 @@ export const makeThreadInheritance = Effect.gen(function* () {
       thread.contextPolicy === undefined
         ? project?.contextPolicyRevision
         : thread.contextPolicyRevision;
+    const toolOverrides = local ? thread.toolOverrides : onlyOffToolOverrides(thread.toolOverrides);
     // Copying an inherited empty list would also turn off automatic instructions at the destination.
     return {
       ...(settings.activePromptsEnabled &&
@@ -91,6 +93,7 @@ export const makeThreadInheritance = Effect.gen(function* () {
       ...(policy && revision
         ? { contextPolicy: policy, contextPolicyRevision: CommandId.make(revision) }
         : {}),
+      ...(toolOverrides === undefined ? {} : { toolOverrides }),
     };
   });
 });

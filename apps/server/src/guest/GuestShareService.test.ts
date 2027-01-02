@@ -548,6 +548,7 @@ it.effect("omits context rescue metadata and denies direct guest item access", (
             contextRescueOrder: ContextRescueMethod.literals,
             contextRescueOrderRevision: CommandId.make("rescue-order-rev-1"),
             contextRescueBoundaryOrdinal: 2,
+            toolOverrides: { mcpServers: { "private-server": false } },
           },
         },
         {
@@ -762,6 +763,7 @@ it.effect("omits context rescue metadata and denies direct guest item access", (
     assert.notInclude(JSON.stringify(snapshot), secretSeedPayload);
     assert.notInclude(JSON.stringify(snapshot), secretSoftInput);
     assert.isUndefined(snapshot.item.projection.thread.contextRescueOrder);
+    assert.isUndefined(snapshot.item.projection.thread.toolOverrides);
     assert.isUndefined(snapshot.item.projection.thread.contextRescueOrderRevision);
     assert.isUndefined(snapshot.item.projection.thread.contextRescueBoundaryOrdinal);
     for (const pt of snapshot.item.projection.providerThreads) {
@@ -795,6 +797,7 @@ it.effect("omits context rescue metadata and denies direct guest item access", (
       if (item.type !== "thread" || item.item.kind !== "event") continue;
       const serialized = JSON.stringify(item.item.event);
       assert.notInclude(serialized, "contextRescueOrder");
+      assert.notInclude(serialized, "toolOverrides");
       assert.notInclude(serialized, "contextRescueBoundaryOrdinal");
       assert.notInclude(serialized, "contextRescueRetired");
       assert.notInclude(serialized, liveRescueItemId);
@@ -1093,6 +1096,7 @@ it.effect(
         "contextRescueOrder",
         "contextRescueOrderRevision",
         "contextRescueBoundaryOrdinal",
+        "toolOverrides",
         "contextRescueRetired",
       ];
       const openingSerialized = JSON.stringify(opening.item.projection);

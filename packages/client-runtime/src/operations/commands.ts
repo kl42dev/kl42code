@@ -28,6 +28,7 @@ import {
   type RuntimeMode,
   type RuntimeRequestId,
   type ThreadId,
+  type ThreadToolOverrides,
   type EnvironmentId,
   type ScopedThreadRef,
   type DispatchGuardedRemoteComposerStopInput,
@@ -196,6 +197,10 @@ export interface SetThreadRuntimeModeInput extends ThreadCommandInput {
 
 export interface SetThreadInteractionModeInput extends ThreadCommandInput {
   readonly interactionMode: ProviderInteractionMode;
+}
+
+export interface SetThreadToolOverridesInput extends ThreadCommandInput {
+  readonly toolOverrides: ThreadToolOverrides;
 }
 
 export interface SetThreadActivePromptsInput extends ThreadCommandInput {
@@ -930,6 +935,17 @@ export const setThreadActivePrompts = Effect.fn("EnvironmentCommands.setThreadAc
       commandId: yield* allocateCommandId(input),
       threadId: input.threadId,
       skillNames: input.skillNames,
+    });
+  },
+);
+
+export const setThreadToolOverrides = Effect.fn("EnvironmentCommands.setThreadToolOverrides")(
+  function* (input: SetThreadToolOverridesInput) {
+    return yield* dispatch({
+      type: "thread.tool-overrides.set",
+      commandId: yield* allocateCommandId(input),
+      threadId: input.threadId,
+      toolOverrides: input.toolOverrides,
     });
   },
 );

@@ -57,6 +57,7 @@ export * from "./threadTags.ts";
 export * from "./contextPolicy.ts";
 export * from "./contextRescue.ts";
 export * from "./activePrompts.ts";
+export * from "./agentTools.ts";
 export * from "./skillInventory.ts";
 export * from "./threadContextFiles.ts";
 export * from "./threadInstructions.ts";
