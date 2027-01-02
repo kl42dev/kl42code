@@ -14,6 +14,14 @@
     "./server": {
       "types": "./src/server.ts",
       "import": "./src/server.ts"
+    },
+    "./factory-control": {
+      "types": "./src/factory/FactoryControlProof.ts",
+      "import": "./src/factory/FactoryControlProof.ts"
+    },
+    "./factory-transport": {
+      "types": "./src/factoryTransport.ts",
+      "import": "./src/factoryTransport.ts"
     }
   },
   "scripts": {

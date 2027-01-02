@@ -98,6 +98,8 @@ interface Transcript {
   readonly hostNonce: string;
   readonly clientOffer: PiDurableVersionOffer;
   readonly hostOffer: PiDurableVersionOffer;
+  // Absent for the Pi host, so its signed bytes are unchanged; present only for other transports.
+  readonly context?: unknown;
 }
 
 // Tuples keep the signed representation independent of object key order and optional fields.
@@ -123,6 +125,7 @@ export function makeProof(
         transcript.hostNonce,
         offerTuple(transcript.clientOffer),
         offerTuple(transcript.hostOffer),
+        ...(transcript.context === undefined ? [] : [transcript.context]),
       ]),
     )
     .digest("hex");
