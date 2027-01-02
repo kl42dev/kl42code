@@ -331,7 +331,11 @@ const handlers: Record<string, (command: Command) => unknown> = {
     return (await harness.inspect(context)).scheduling;
   },
   async create(command) {
-    const agent = { cwd: config.dir, model: runtime.model };
+    const agent = {
+      cwd: config.dir,
+      model: runtime.model,
+      ...(typeof command.maxTurns === "number" && { maxTurns: command.maxTurns }),
+    };
     const created =
       command.name === "c1"
         ? await open().root(context, { agent })
@@ -582,6 +586,16 @@ const handlers: Record<string, (command: Command) => unknown> = {
   admits: (command) => {
     const target = conversation(command.conversation);
     return target.commit((tx) => admitsFreshInput(writer!, tx, target.id, context), context);
+  },
+  /** Damage no Pi path writes: the conversation's failure record loses its inputs. */
+  dropFailureInputs: (command) => {
+    const target = conversation(command.conversation);
+    return outcome(
+      target.commit(async (tx) => {
+        const live = await tx.doc(LiveDoc, target.id);
+        live.runFailure = { ...live.runFailure!, inputs: [] };
+      }, context),
+    );
   },
   failure: async (command) =>
     (await open().snapshot(LiveDoc, conversation(command.conversation).id, context))?.runFailure ??

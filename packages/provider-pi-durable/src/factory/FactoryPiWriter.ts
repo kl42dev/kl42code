@@ -62,13 +62,15 @@ export interface FactoryAttributionQuery {
  */
 export interface FactoryRunAttribution {
   readonly storageId: string;
-  readonly run: Omit<InterruptedRun, "inputs" | "queued">;
+  readonly run: Omit<InterruptedRun, "inputs" | "queued" | "unsafeContext">;
   /** In `run.inputs` order: the inputs the run was answering when it was cut. */
   readonly interrupted: readonly FactoryInputAttribution[];
   /** In `run.queued` order: kept waiting, never part of the interrupted choice. */
   readonly queued: readonly FactoryInputAttribution[];
   /** Any recorded tool call may have had its effect, whatever its name or result, for every input of the run. */
   readonly effects: "possible" | "none-recorded";
+  /** A summary or other context change covers the run. */
+  readonly unsafeContext?: true;
 }
 
 /**
@@ -379,7 +381,13 @@ export function createFactoryPiWriter(options: {
   async function observe() {
     observed = new WeakSet();
     const recovered = await recoverInterrupted(native, context);
-    for (const run of recovered.interrupted) {
+    // A failure a person decides is recorded like an interrupted run.
+    const decided = recovered.parked.flatMap(({ reason, run }) =>
+      run !== undefined && (reason === "ineligible-failure" || reason === "unsafe-context")
+        ? [run]
+        : [],
+    );
+    for (const run of [...recovered.interrupted, ...decided]) {
       for (const part of [...run.toolCalls, run.toolCalls, run.inputs, run.queued, run])
         Object.freeze(part);
       observed.add(run);
@@ -399,7 +407,7 @@ export function createFactoryPiWriter(options: {
     const { run } = query;
     if (query.storageId !== storageId) return refuse("wrong-target");
     if (!observed.has(run)) return refuse("ambiguous");
-    const { inputs, queued, ...evidence } = run;
+    const { inputs, queued, unsafeContext, ...evidence } = run;
     const inputIds = [...inputs, ...queued];
     if (inputs.length === 0 || !validInputs(inputIds)) return refuse("ambiguous");
     const latest = await storage.scanEntries(
@@ -427,6 +435,7 @@ export function createFactoryPiWriter(options: {
       interrupted,
       queued: kept,
       effects: run.toolCalls.length > 0 ? "possible" : "none-recorded",
+      ...(unsafeContext === true && { unsafeContext }),
     };
   }
 

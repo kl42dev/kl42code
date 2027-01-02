@@ -130,6 +130,7 @@ const copyOf = ({ key, core, heldGeneration }: FactoryRecordedRun): FactoryRecor
     interrupted: core.interrupted.map(inputOf),
     toolCalls: core.toolCalls.map(({ entry, id, name }) => ({ entry, id, name })),
     effects: core.effects,
+    ...(core.unsafeContext === true && { unsafeContext: true as const }),
   },
   heldGeneration,
 });
@@ -211,7 +212,7 @@ export function compareRunPass(
   )
     return freeze({ outcome: "invalid", reason: "chronology" });
 
-  const seen = pass.runs.map(({ run, target, interrupted, queued, effects }) => ({
+  const seen = pass.runs.map(({ run, target, interrupted, queued, effects, unsafeContext }) => ({
     queued,
     ...copyOf({
       key: run,
@@ -222,6 +223,7 @@ export function compareRunPass(
         interrupted,
         toolCalls: run.toolCalls,
         effects,
+        ...(unsafeContext === true && { unsafeContext }),
       },
       heldGeneration: control.hold,
     }),

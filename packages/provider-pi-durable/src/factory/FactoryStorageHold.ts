@@ -61,6 +61,8 @@ export interface InterruptedRun extends StoreScope {
     readonly id: string;
     readonly name: string;
   }>;
+  /** A summary or other context change covers the run, committed or queued. */
+  readonly unsafeContext?: true;
 }
 
 type StoreReads = { readonly storage: Storage; readonly scanLimit?: number };
@@ -86,6 +88,7 @@ export const formed = (run: InterruptedRun | undefined) =>
   text(run.reason) &&
   ids(run.inputs) &&
   ids(run.queued) &&
+  (run.unsafeContext === undefined || run.unsafeContext === true) &&
   Array.isArray(run.toolCalls) &&
   run.toolCalls.findIndex((call) => !id(call?.entry) || !text(call.id) || !text(call.name)) === -1;
 
@@ -250,13 +253,22 @@ export async function readRun(
   // Plain facts only: a `tx` draft is unreadable once its commit ends.
   const running = live.run !== undefined;
   const failed = failure !== undefined;
-  if (running || failure?.first === undefined || last === undefined)
+  if (
+    running ||
+    !failed ||
+    !id(failure.first) ||
+    !id(failure.taskId) ||
+    !text(failure.reason) ||
+    !ids(failure.inputs) ||
+    !id(last) ||
+    failure.first > last
+  )
     return { running, failed, queued };
-  const range = await omissions(reader.scan, conversationId, failure.first, last);
+  const { first } = failure;
+  const range = await omissions(reader.scan, conversationId, first, last);
   const { edits, toolCalls } = range;
   const unsafe =
-    range.unsafe ||
-    items.some((item) => item.mode === "write" && !safeWrite(item.entry, failure.first!));
+    range.unsafe || items.some((item) => item.mode === "write" && !safeWrite(item.entry, first));
   const run: InterruptedRun = {
     ...scope,
     conversationId,
@@ -268,6 +280,7 @@ export async function readRun(
     queued,
     queueDigest: await queueDigest(items),
     toolCalls,
+    ...(unsafe && { unsafeContext: true as const }),
   };
   return { running, failed, queued, run, edits, unsafe };
 }
@@ -406,13 +419,16 @@ export async function standing(
   if (running) return undefined;
   if (run === undefined)
     return queued.length > 0 ? "queued-without-failure" : failed ? "incomplete" : undefined;
-  if (!INTERRUPTED.has(run.reason)) {
-    if (unsafe) return "unsafe-context";
-    return eligible(run) ? pendingAdvance(store, scope, run, context) : "ineligible-failure";
-  }
+  if (eligible(run)) return unsafe ? "unsafe-context" : pendingAdvance(store, scope, run, context);
+  // A person's release answers an interrupted run and, after Repeat or Leave, any other failure.
   const requestId = exclusionRequestId("release", run.taskId);
   const prior = await priorWrite(store, run.conversationId, requestId, RELEASE_KIND, context);
-  if (prior === undefined) return unsafe ? "unsafe-context" : "interrupted";
+  if (prior === undefined)
+    return unsafe
+      ? "unsafe-context"
+      : INTERRUPTED.has(run.reason)
+        ? "interrupted"
+        : "ineligible-failure";
   return releases(scope, prior, run) ? undefined : "ambiguous-release";
 }
 
@@ -431,8 +447,9 @@ export async function readStore(reader: RunReader, scope: StoreScope) {
 }
 
 /**
- * Whether one conversation of the store is not accounted for, which holds every queue of the store. An ordinary failure
- * awaiting its advance holds only its own. An unreleased interrupted run counts only once T3 recorded its key.
+ * Whether one conversation of the store is not accounted for, which holds every queue of the store: no complete run
+ * record, or a release the record does not prove. A complete failure, also under an unsafe context, holds only its own
+ * queue. An unreleased interrupted run counts only once T3 recorded its key.
  */
 export async function storageHold(
   store: StoreReads,
@@ -441,12 +458,21 @@ export async function storageHold(
   context: Context,
 ) {
   const interruptedKeys: FactoryRunKey[] = [];
+  const complete = (run: InterruptedRun | undefined): run is InterruptedRun =>
+    run !== undefined && formed(run) && run.inputs.length > 0;
   for (const read of await readStore(reader, scope)) {
     const reason = await standing(store, scope, read, context);
-    if (reason === "interrupted") {
-      const { conversationId, taskId, first } = read.run!;
+    if (reason === undefined) continue;
+    const { run } = read;
+    if (!complete(run)) return { blocked: true, interruptedKeys: [] };
+    if (reason === "interrupted" || (reason === "unsafe-context" && INTERRUPTED.has(run.reason))) {
+      const { conversationId, taskId, first } = run;
       interruptedKeys.push({ storageId: scope.storageId, conversationId, taskId, first });
-    } else if (reason !== undefined && reason !== "after-failure")
+    } else if (
+      reason !== "after-failure" &&
+      reason !== "ineligible-failure" &&
+      reason !== "unsafe-context"
+    )
       return { blocked: true, interruptedKeys: [] };
   }
   return { blocked: false, interruptedKeys };

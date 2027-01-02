@@ -29,12 +29,19 @@ import {
   reservationReader,
   type ControlContinuity,
   type ControlMark,
+  type FactoryRunCore,
   type FactoryRunKey,
   type FactoryRunTarget,
   type OpenedFile,
 } from "./FactoryControlProof.ts";
 import { takeIssuedSurvey } from "./FactoryNativeReader.ts";
-import { RELEASE_KIND, storageHold, storageReader, type StoreScope } from "./FactoryStorageHold.ts";
+import {
+  INTERRUPTED,
+  RELEASE_KIND,
+  storageHold,
+  storageReader,
+  type StoreScope,
+} from "./FactoryStorageHold.ts";
 import {
   acknowledges,
   placedInputs,
@@ -78,6 +85,10 @@ const Reason = Schema.Literals([
   // A release's run has no record T3 made for this store, or its core differs from that record.
   "run-unrecorded",
   "run-mismatch",
+  // A failed run's receipt has no person's Repeat or Leave yet.
+  "decision-pending",
+  // A summary or other context change covers the run, so nothing it kept may run after it.
+  "unsafe-context",
   // Another conversation of this native storage is not accounted for, so no queue there starts.
   "storage-held",
 ]);
@@ -305,6 +316,24 @@ export function openPlacementControl(binding: PlacementBinding) {
     return { recorded, expected };
   };
 
+  // Every receipt a failed run left has a person's Repeat or Leave.
+  const requireDecisions = (recorded: FactoryRunCore) => {
+    for (const input of recorded.interrupted) {
+      if (input.kind !== "receipt") continue;
+      let decided;
+      try {
+        decided = db
+          .prepare(
+            "SELECT 1 FROM factory_intake_interruption_decision WHERE instance_id = ? AND receipt_id = ?",
+          )
+          .get(instanceId, input.receiptId);
+      } catch (cause) {
+        throw unproven(cause);
+      }
+      if (decided === undefined) throw refuse("decision-pending");
+    }
+  };
+
   // Each release claim names a run T3 recorded for the fenced store, and that record's release core.
   const recordedRuns = (claims: ReadonlyArray<unknown>) => {
     const keys = claims.map((claim) => ({
@@ -312,8 +341,10 @@ export function openPlacementControl(binding: PlacementBinding) {
       core: ((claim ?? {}) as Record<string, unknown>).core,
     }));
     for (const { key, core } of keys) {
-      const { expected } = recordedRun(key);
+      const { recorded, expected } = recordedRun(key);
       if (!isReleaseCore(core) || core !== expected) throw refuse("run-mismatch");
+      if (recorded.unsafeContext === true) throw refuse("unsafe-context");
+      if (!INTERRUPTED.has(recorded.reason)) requireDecisions(recorded);
     }
   };
 

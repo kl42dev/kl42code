@@ -950,6 +950,8 @@ export interface FactoryRunCore {
   readonly interrupted: ReadonlyArray<FactoryInterruptedInput>;
   readonly toolCalls: ReadonlyArray<FactoryRunToolCall>;
   readonly effects: "possible" | "none-recorded";
+  /** A summary or other context change covers the run: nothing may repeat into or run after it. */
+  readonly unsafeContext?: true;
 }
 
 // Fixed-position JSON arrays: injective for these strings and integers, independent of key order.
@@ -992,6 +994,8 @@ export const encodeCore = (core: FactoryRunCore) =>
     ),
     core.toolCalls.map((call) => [call.entry, call.id, call.name]),
     core.effects,
+    // Appended only when set, so every safe core keeps its seven-element bytes.
+    ...(core.unsafeContext === true ? ["unsafe-context"] : []),
   ]);
 
 const freeze = <A>(value: A): A => {
@@ -1004,7 +1008,7 @@ const freeze = <A>(value: A): A => {
 
 const Count = Schema.Int.check(Schema.isGreaterThanOrEqualTo(0));
 const Status = Schema.Literals(["unanswered", "queued"]);
-const CoreArray = Schema.Tuple([
+const CoreElements = [
   Schema.Literal("run-core-v1"),
   Schema.String,
   Count,
@@ -1045,6 +1049,10 @@ const CoreArray = Schema.Tuple([
   ),
   Schema.Array(Schema.Tuple([Count, Schema.String, Schema.String])),
   Schema.Literals(["possible", "none-recorded"]),
+] as const;
+const CoreArray = Schema.Union([
+  Schema.Tuple(CoreElements),
+  Schema.Tuple([...CoreElements, Schema.Literal("unsafe-context")]),
 ]);
 const decodeCoreArray = Schema.decodeUnknownOption(Schema.fromJsonString(CoreArray), {
   onExcessProperty: "error",
@@ -1089,6 +1097,7 @@ export const decodeCore = (json: string): FactoryRunCore | null => {
     ),
     toolCalls: toolCalls.map(([entry, id, name]) => ({ entry, id, name })),
     effects,
+    ...(decoded.length === 8 && { unsafeContext: true as const }),
   };
   return encodeCore(core) === json ? freeze(core) : null;
 };

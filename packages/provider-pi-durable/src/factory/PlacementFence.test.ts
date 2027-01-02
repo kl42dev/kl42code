@@ -607,6 +607,10 @@ it.skipIf(!hostSupported)(
         crossStoreTarget: "run-unrecorded",
         callerStoreTarget: "run-unrecorded",
         invalidTarget: "release-unproven",
+        // Its record still accounts for the conversation; only its own queue stays held.
+        unsafeRelease: "unsafe-context",
+        unsafeTarget: "found:null",
+        failedRelease: "passed",
       },
       read: [
         "release",
@@ -616,6 +620,9 @@ it.skipIf(!hostSupported)(
         "recordedTarget",
         "crossStoreTarget",
         "callerStoreTarget",
+        "unsafeRelease",
+        "unsafeTarget",
+        "failedRelease",
       ],
     });
   },

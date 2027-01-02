@@ -10,6 +10,7 @@ import {
   claimProof,
   CONTROL_VERSION,
   type Control,
+  decodeCore,
   Delivery,
   DeliveryFact,
   type FactoryCatalogDeliveryFact,
@@ -154,7 +155,8 @@ export type FactoryInterruptionDecisionResult =
       readonly decision: FactoryInterruptionDecision;
       readonly receipt: FactoryIntakeReceipt | null;
     }
-  | { readonly outcome: "unknown" | "conflict" };
+  | { readonly outcome: "unknown" | "conflict" }
+  | { readonly outcome: "refused"; readonly reason: "unsafe-context" };
 const decodeAdoption = Schema.decodeUnknownSync(Adoption);
 
 export interface FactoryResolution {
@@ -1184,9 +1186,15 @@ export const open = Effect.fn("FactoryIntakeStore.open")(function* (dbPath: stri
         return { outcome: "replayed", decision, receipt };
       }
       const owned = db
-        .prepare("SELECT instance_id FROM factory_intake_run_receipt WHERE receipt_id = ?")
+        .prepare(
+          `SELECT r.instance_id, run.core_json FROM factory_intake_run_receipt r
+             JOIN factory_intake_run run USING (instance_id, storage_id, conversation_id, task_id, first_entry)
+           WHERE r.receipt_id = ?`,
+        )
         .get(receiptId);
       if (owned?.instance_id !== instanceId) return { outcome: "unknown" };
+      const core = typeof owned.core_json === "string" ? decodeCore(owned.core_json) : null;
+      if (core === null) throw new Error("Inconsistent Factory interrupted run");
       const decided = db
         .prepare("SELECT 1 FROM factory_intake_interruption_decision WHERE receipt_id = ?")
         .get(receiptId);
@@ -1207,6 +1215,8 @@ export const open = Effect.fn("FactoryIntakeStore.open")(function* (dbPath: stri
         return { outcome: "decided", decision: decisionOf(row), receipt } as const;
       };
       if (choice === "leave") return decide(null);
+      // A summary of the run already carries its inputs into every later request.
+      if (core.unsafeContext === true) return { outcome: "refused", reason: "unsafe-context" };
       const original = verifiedReceiptOf(receiptId);
       if (original?.receipt.instance_id !== instanceId)
         throw new Error("Inconsistent Factory interrupted receipt");

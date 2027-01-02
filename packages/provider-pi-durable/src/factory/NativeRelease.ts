@@ -72,8 +72,8 @@ const MAX_RELEASE_INPUTS = 64;
 /**
  * A failure or kept queue that blocks new input: a summary or other context change, committed or queued,
  * covers the run itself, the release key holds another or an unprovable write, an ordinary failure awaits
- * `advanceAfterFailure`, any other failure awaits a person, or no failure records why it waits (an answered run whose
- * `afterRun` or `onYield` work died). Nothing here wakes.
+ * `advanceAfterFailure`, any other failure awaits a person's Repeat or Leave and release, or no failure records why it
+ * waits (an answered run whose `afterRun` or `onYield` work died). Nothing here wakes.
  */
 export interface ParkedQueue {
   readonly conversationId: ConversationId;
@@ -142,7 +142,6 @@ type ReleaseRefusalReason =
   | "changed-identity"
   | "missing-evidence"
   | "not-eligible"
-  | "unsafe-context"
   | "unsettled";
 
 export type ReleaseOutcome =
@@ -352,8 +351,9 @@ function wellFormed(writer: ReleaseWriter, permission: ReleasePermission) {
 }
 
 /**
- * Releases what one interrupted run left queued, never the interrupted input itself, under a person's permission
- * bound to this writer and the run's evidence. Idempotent per run: the same permission returns the same write.
+ * Releases what one interrupted or failed run left queued, never its inputs, under a person's permission bound to this
+ * writer and the run's evidence; an ordinary failure `advanceAfterFailure` handles is refused. Idempotent per run: the
+ * same permission returns the same write.
  */
 export async function releaseQueued(
   callerWriter: ReleaseWriter,
@@ -416,7 +416,7 @@ export async function releaseQueued(
         return control.check([data]);
       },
       run: (run) => {
-        if (!INTERRUPTED.has(run.reason)) return "not-eligible";
+        if (!INTERRUPTED.has(run.reason) && eligible(run)) return "not-eligible";
         return same(evidence(run), evidence(claimed)) && run.queueDigest === claimed.queueDigest
           ? undefined
           : "changed-identity";

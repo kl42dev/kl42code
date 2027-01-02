@@ -445,7 +445,8 @@ interface Row {
   readonly edit?: Edit;
   readonly damage?: Damage;
   readonly reporter?: (f: History) => unknown;
-  readonly expected: FactoryRunEvidence;
+  /** A function derives an accepted record from the unedited one. */
+  readonly expected: FactoryRunEvidence | ((valid: FactoryCheckedRun) => FactoryRunEvidence);
 }
 const unproven = (reason: FactoryRunEvidenceFailure): FactoryRunEvidence => ({
   outcome: "unproven",
@@ -638,9 +639,58 @@ const rows: ReadonlyArray<Row> = [
     expected: unproven("shape"),
   },
   {
-    name: "ordinary failure is no interruption",
-    edit: (r) => put(r, ["run", "reason"], "model_error"),
+    name: "tool-free ordinary failure awaits its advance, never a person",
+    edit: (r) => {
+      put(r, ["run", "reason"], "model_error");
+      put(r, ["run", "toolCalls"], []);
+      put(r, ["effects"], "none-recorded");
+    },
     expected: unproven("shape"),
+  },
+  {
+    name: "unknown reason",
+    edit: (r) => put(r, ["run", "reason"], "made_up"),
+    expected: unproven("shape"),
+  },
+  {
+    name: "unsafe context is only ever true",
+    edit: (r) => put(r, ["unsafeContext"], false),
+    expected: unproven("malformed"),
+  },
+  // Complete failures a person decides: an ordinary failure after a tool call, and every other ending without answer.
+  ...[
+    "model_error",
+    "turn_limit",
+    "faulted",
+    "no_model",
+    "orphaned",
+    "nothing_to_answer",
+    "reset",
+  ].map((reason): Row => ({
+    name: `recordable ${reason}`,
+    edit: (r) => put(r, ["run", "reason"], reason),
+    expected: (valid) => ({ ...valid, run: { ...valid.run, reason } }) as FactoryRunEvidence,
+  })),
+  {
+    name: "unsafe context stays visible",
+    edit: (r) => put(r, ["unsafeContext"], true),
+    expected: (valid) => ({ ...valid, unsafeContext: true }) as FactoryRunEvidence,
+  },
+  {
+    name: "tool-free ordinary failure in unsafe context waits for a person",
+    edit: (r) => {
+      put(r, ["run", "reason"], "model_error");
+      put(r, ["run", "toolCalls"], []);
+      put(r, ["effects"], "none-recorded");
+      put(r, ["unsafeContext"], true);
+    },
+    expected: (valid) =>
+      ({
+        ...valid,
+        run: { ...valid.run, reason: "model_error", toolCalls: [] },
+        effects: "none-recorded",
+        unsafeContext: true,
+      }) as FactoryRunEvidence,
   },
   // Strict decoding of plain JSON.
   {
@@ -1111,7 +1161,8 @@ it.effect.each(["open", "held", "resolved"] as const)(
           },
           row.damage && (() => row.damage!(f.db, f)),
         );
-        assert.deepStrictEqual(result, row.expected, row.name);
+        const wanted = typeof row.expected === "function" ? row.expected(valid) : row.expected;
+        assert.deepStrictEqual(result, wanted, row.name);
       }
 
       // A stale reporter is answered from the control rows alone.

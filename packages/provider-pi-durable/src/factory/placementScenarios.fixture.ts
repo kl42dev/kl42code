@@ -188,7 +188,7 @@ export function t3Sync(intake: string, op: T3Op, key: string, instanceId = INSTA
  * the type and status its native row holds in `tx`.
  */
 export async function keylessReport(tx: Tx, interrupted: InterruptedRun) {
-  const { inputs, queued, ...run } = interrupted;
+  const { inputs, queued, unsafeContext, ...run } = interrupted;
   const items = async (ids: ReadonlyArray<SubmissionId>) => {
     const found = [];
     for (const id of ids) {
@@ -209,6 +209,7 @@ export async function keylessReport(tx: Tx, interrupted: InterruptedRun) {
     interrupted: await items(inputs),
     queued: await items(queued),
     effects: run.toolCalls.length > 0 ? ("possible" as const) : ("none-recorded" as const),
+    ...(unsafeContext && { unsafeContext }),
   };
 }
 export type KeylessReport = Awaited<ReturnType<typeof keylessReport>>;
@@ -1339,9 +1340,13 @@ export async function runReadScope(files: Files) {
   });
   const own = run("left", 5);
   const foreign = run("other", 7);
+  // A recorded run whose context a summary covers, and a recorded failure with no receipt to decide.
+  const unsafe: KeylessReport = { ...run("left", 8), unsafeContext: true };
+  const failed = run("left", 9);
+  failed.run.reason = "turn_limit";
   const recorded = [
     (await recordRuns(files.intake, [foreign])).outcome,
-    (await recordRuns(files.intake, [own])).outcome,
+    (await recordRuns(files.intake, [own, unsafe, failed])).outcome,
   ];
   const claimOf = (report: KeylessReport) => ({
     instanceId: INSTANCE,
@@ -1412,6 +1417,9 @@ export async function runReadScope(files: Files) {
         targetOf(foreign, { storageId: foreign.storageId }),
       ),
       invalidTarget: outcome("invalidTarget", () => targetOf(own, { taskId: -1 })),
+      unsafeRelease: outcome("unsafeRelease", () => control.checkRelease([claimOf(unsafe)])),
+      unsafeTarget: outcome("unsafeTarget", () => targetOf(unsafe)),
+      failedRelease: outcome("failedRelease", () => control.checkRelease([claimOf(failed)])),
     };
     return { recorded, outcomes, read: [...read] };
   } finally {

@@ -2249,7 +2249,6 @@ export async function corelessRelease(files: Files, legacy?: "release-core-v1") 
 }
 
 export const HOLD_SHAPES = {
-  "ineligible-failure": { gated: ["A"], tools: ["A"], failing: ["A+tool"], replay: "unsafe" },
   "unsafe-context": { gated: ["A+tool"], tools: ["A"], replay: "unsafe" },
   "queued-without-failure": { afterRun: true },
   unrecorded: { gated: ["A"] },
@@ -2259,7 +2258,7 @@ export const HOLD_SHAPES = {
  * c2's writer died in X with Y kept and T3 recorded that run; c3 is idle. Then c1 is left as `shape` says with B kept,
  * and the writer dies again. While c1 is not accounted for, no queue of the store starts, also after a reopen, and
  * passive reads still answer. Once T3 records an interrupted c1, c3 takes fresh input and c2 releases Y, while c1's B
- * waits for its own release and A never repeats.
+ * waits for its own release and A never repeats. A summary that covers c1's run keeps that release refused.
  */
 export async function sharedStorageHold(files: Files, shape: keyof typeof HOLD_SHAPES) {
   await t3(files.intake, "establish", "established");
@@ -2283,10 +2282,6 @@ export async function sharedStorageHold(files: Files, shape: keyof typeof HOLD_S
   await second.next("entered");
   if (shape === "unsafe-context") await second.call("compacted", { conversation: "c1" });
   await second.call("submit", { conversation: "c1", request: "B" });
-  if (shape === "ineligible-failure") {
-    await second.call("release", { label: "A" });
-    await second.call("idle");
-  }
   await second.kill();
 
   const name = (id: unknown) => Object.keys(conversations).find((key) => conversations[key] === id);
@@ -2317,11 +2312,12 @@ export async function sharedStorageHold(files: Files, shape: keyof typeof HOLD_S
   await open(fourth, { conversations });
   const reopened = await held(fourth);
   await fourth.kill();
-  if (shape !== "unrecorded") return { held: before, reopened };
+  if (shape !== "unrecorded" && shape !== "unsafe-context") return { held: before, reopened };
 
   await using fifth = await startWorker(files);
   await open(fifth, { conversations });
-  const runs = (await recover(fifth)).interrupted;
+  const { interrupted, parked } = await recover(fifth);
+  const runs = [...interrupted, ...parked.flatMap((queue) => (queue.run ? [queue.run] : []))];
   const a = runs.find((run) => run.conversationId === conversations.c1)!;
   await recordRecovered(files, fifth, a);
   await fifth.call("resume");
@@ -2333,11 +2329,171 @@ export async function sharedStorageHold(files: Files, shape: keyof typeof HOLD_S
   await fifth.call("submit", { conversation: "c3", request: "Z" });
   await fifth.call("idle");
   const waiting = (await fifth.call<Record<string, Receipt>>("state", requests)).B!.status;
-  const own = (await release(fifth, permit(a))).outcome;
+  const ownRelease = await release(fifth, permit(a));
+  const own = ownRelease.reason ?? ownRelease.outcome;
   await fifth.call("idle");
   return {
     held: before,
     reopened,
     accounted: { ...accounted, waiting, own, calls: (await trace(fifth)).calls },
+  };
+}
+
+type FailureShape = {
+  /** The gate c1's run waits at while B is submitted behind it. */
+  readonly gate: string;
+  readonly options: Record<string, unknown>;
+  readonly maxTurns?: number;
+  readonly pad?: number;
+  /** A summary of c1 finished while its run was busy, waiting queued in its inbox. */
+  readonly summary?: boolean;
+  /** The writer dies at the gate instead of the run failing. */
+  readonly stop?: boolean;
+  /** The failure record then loses its inputs, which only damage does. */
+  readonly damaged?: boolean;
+  /** An ordinary failure its automatic advance answers, which T3 never records. */
+  readonly ordinary?: boolean;
+};
+const TOOL = { tools: ["A"], replay: "unsafe" };
+export const FAILURE_SHAPES = {
+  "tool-free": { gate: "A", ordinary: true, options: { gated: ["A"], failing: ["A"] } },
+  "model-error": { gate: "A+tool", options: { ...TOOL, gated: ["A+tool"], failing: ["A+tool"] } },
+  "turn-limit": { gate: "tool:A", maxTurns: 1, options: { ...TOOL, toolGated: ["A"] } },
+  // A blocking compaction inside the run, then an ordinary failure.
+  "compacted-failure": {
+    gate: "summary+tool",
+    pad: 4000,
+    options: { ...TOOL, blocking: 500, gated: ["summary+tool"], failing: ["summary+tool"] },
+  },
+  // A summary queued in the inbox during the run, then an ordinary failure.
+  "queued-summary-failure": {
+    gate: "A+tool",
+    summary: true,
+    options: { ...TOOL, gated: ["A+tool"], failing: ["A+tool"] },
+  },
+  // A blocking compaction inside the run, then the writer dies and recovery ends the run as aborted.
+  "compacted-stop": {
+    gate: "summary+tool",
+    pad: 4000,
+    stop: true,
+    options: { ...TOOL, blocking: 500, gated: ["summary+tool"] },
+  },
+  // An unreadable record: the queued-summary failure with its inputs dropped. A real incomplete record (a continue that
+  // ends `nothing_to_answer`) has no range, so no summary can be read against it.
+  "incomplete-unsafe": {
+    gate: "A+tool",
+    summary: true,
+    damaged: true,
+    options: { ...TOOL, gated: ["A+tool"], failing: ["A+tool"] },
+  },
+} satisfies Record<string, FailureShape>;
+
+/**
+ * c2's writer died in X with Y kept and T3 recorded that run; c3 is idle; c1 answered A0. Then c1's next run ends as
+ * `shape` says with B kept behind it, and the writer restarts. A complete failure accounts for c1 by itself: c3 takes
+ * fresh input and c2 releases Y while c1 holds B. An interruption counts once T3 records it, and an incomplete record
+ * holds every queue. Once T3 records c1's run its own release needs a safe context; A never repeats.
+ */
+export async function scopedFailure(files: Files, shape: keyof typeof FAILURE_SHAPES) {
+  const { gate, options, maxTurns, pad, summary, stop, damaged, ordinary }: FailureShape =
+    FAILURE_SHAPES[shape];
+  await t3(files.intake, "establish", "established");
+  const requests = { requests: { c1: ["A0", "A", "B"], c2: ["X", "Y"], c3: ["Z"] } };
+  await using first = await startWorker(files);
+  await open(first, { gated: ["X"] });
+  const conversations: Record<string, unknown> = {};
+  conversations.c1 = await first.call("create", { name: "c1", maxTurns });
+  for (const name of ["c2", "c3"]) conversations[name] = await first.call("create", { name });
+  await first.call("resume");
+  await first.call("submit", { conversation: "c1", request: "A0" });
+  await first.call("idle");
+  await first.call("submit", { conversation: "c2", request: "X" });
+  await first.next("entered");
+  await first.call("submit", { conversation: "c2", request: "Y" });
+  await first.kill();
+
+  await using second = await startWorker(files);
+  await open(second, { conversations, ...options });
+  const x = (await recover(second)).interrupted[0]!;
+  await recordRecovered(files, second, x);
+  await second.call("resume");
+  await second.call("submit", { conversation: "c1", request: "A", pad });
+  const entered = (await second.next("entered")).label;
+  if (summary) await second.call("compacted", { conversation: "c1" });
+  await second.call("submit", { conversation: "c1", request: "B" });
+  let running: Record<string, unknown> | undefined;
+  if (!stop) {
+    await second.call("release", { label: gate });
+    await second.call("idle");
+    if (damaged) await second.call("dropFailureInputs", { conversation: "c1" });
+    running = {
+      c1: await second.call("admits", { conversation: "c1" }),
+      c3: await second.call("admits", { conversation: "c3" }),
+    };
+  }
+  await second.kill();
+
+  const name = (id: unknown) => Object.keys(conversations).find((key) => conversations[key] === id);
+  const reopen = async (worker: Worker) => {
+    await open(worker, { conversations });
+    const found = await recover(worker);
+    await worker.call("resume");
+    const run = [
+      ...found.interrupted,
+      ...found.parked.flatMap((queue) => (queue.run ? [queue.run] : [])),
+    ].find((candidate) => candidate.conversationId === conversations.c1);
+    return { found, run };
+  };
+  // A refused placement fails its writer's session, so a held store is measured by a writer that then exits.
+  const siblings = async (worker: Worker) => {
+    const admits = {
+      c1: await worker.call("admits", { conversation: "c1" }),
+      c3: await worker.call("admits", { conversation: "c3" }),
+    };
+    const released = await release(worker, permit(x));
+    const submitted = await worker.call<{ error?: string }>("submit", {
+      conversation: "c3",
+      request: "Z",
+    });
+    const placed =
+      submitted?.error === undefined ? "placed" : (await worker.next("refused")).reason;
+    return { admits, released: released.reason ?? released.outcome, placed };
+  };
+  await using third = await startWorker(files);
+  const { found: recovered, run: ownRun } = await reopen(third);
+  // A failure is accounted for before T3 records it; an interruption only after.
+  const held = stop || damaged ? await siblings(third) : undefined;
+  const early = held === undefined ? await siblings(third) : undefined;
+  if (held !== undefined) await third.kill();
+  await using fourth = held === undefined ? undefined : await startWorker(files);
+  const active = fourth ?? third;
+  const run = fourth === undefined ? ownRun : (await reopen(fourth)).run;
+  const recordable = !ordinary && run !== undefined && run.inputs.length > 0;
+  if (recordable) await recordRecovered(files, active, run);
+  const accounted = early ?? (stop ? await siblings(active) : undefined);
+  await active.call("idle");
+  const own = run === undefined ? undefined : await release(active, permit(run));
+  await active.call("idle");
+  const state = await active.call<Record<string, Receipt | null>>("state", requests);
+  return {
+    entered,
+    running,
+    recovered: {
+      interrupted: recovered.interrupted.map((run) => name(run.conversationId)).toSorted(),
+      parked: recovered.parked.map((queue) => [
+        name(queue.conversationId),
+        queue.reason,
+        queue.run?.reason,
+        queue.run?.toolCalls.length,
+      ]),
+    },
+    ...(held && { held }),
+    recordable,
+    ...(accounted && { accounted }),
+    own: own?.reason ?? own?.outcome,
+    state: Object.fromEntries(
+      ["A", "B", "Y", "Z"].map((request) => [request, state[request]?.status ?? null]),
+    ),
+    calls: (await trace(active)).calls,
   };
 }

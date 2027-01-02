@@ -815,8 +815,8 @@ it("keeps live settings pinned: a flipped failure policy never starts the kept i
     started: 1,
     calls: 1,
     afterFailure: "ok",
-    // The faulted run keeps Y, so its store holds fresh input before any setting is read.
-    fresh: "recovery-pending",
+    // The faulted run keeps Y but accounts for its conversation, so fresh input elsewhere meets the pinned settings read.
+    fresh: "invalid-control",
     idle: "ok",
     kept: [["t3f:Y", "queued"]],
     tasks: 0,

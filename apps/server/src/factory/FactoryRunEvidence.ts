@@ -34,8 +34,21 @@ const LIMITS = {
   identity: 512,
 } as const;
 
-// NativeRelease's interrupted reasons; an ordinary failure is parked, never an interrupted run.
+// NativeRelease's interrupted reasons, and the complete failures a person decides. A tool-free ordinary failure in a
+// safe context awaits its automatic advance instead, and is never recorded.
 const INTERRUPTED = new Set(["aborted", "interrupted", "restart_limit"]);
+const FAILURE = new Set([
+  "turn_limit",
+  "faulted",
+  "no_model",
+  "orphaned",
+  "nothing_to_answer",
+  "reset",
+]);
+const recordableReason = (reason: string, toolCallCount: number, unsafeContext: boolean) =>
+  INTERRUPTED.has(reason) ||
+  FAILURE.has(reason) ||
+  (reason === "model_error" && (toolCallCount > 0 || unsafeContext));
 
 const isText = (value: string) => value.trim() !== "" && value.isWellFormed();
 const Positive = Schema.Int.check(Schema.isGreaterThan(0));
@@ -94,6 +107,7 @@ const Report = Schema.Struct({
   interrupted: Schema.Array(Input),
   queued: Schema.Array(Input),
   effects: Schema.Literals(["possible", "none-recorded"]),
+  unsafeContext: Schema.optionalKey(Schema.Literal(true)),
 });
 const strict = { onExcessProperty: "error" } as const;
 const decodeReport = Schema.decodeUnknownOption(Report, strict);
@@ -155,6 +169,8 @@ export interface FactoryCheckedRun {
   readonly queued: ReadonlyArray<FactoryRunEvidenceItem>;
   /** Recomputed: any recorded tool call may have had its effect, whatever its name or result. */
   readonly effects: "possible" | "none-recorded";
+  /** A summary or other context change covers the run. */
+  readonly unsafeContext?: true;
 }
 
 export type FactoryRunEvidenceFailure =
@@ -335,7 +351,7 @@ function checkWithin(
       : input.status === "queued" && input.type !== "continue";
   const unique = (values: ReadonlyArray<unknown>) => new Set(values).size === values.length;
   if (
-    !INTERRUPTED.has(run.reason) ||
+    !recordableReason(run.reason, run.toolCalls.length, report.unsafeContext === true) ||
     run.first > run.last ||
     interrupted.length === 0 ||
     !interrupted.every(interruptedInput) ||
@@ -492,5 +508,6 @@ function checkWithin(
     interrupted: interruptedItems,
     queued: queuedItems,
     effects: report.effects,
+    ...(report.unsafeContext === true && { unsafeContext: true as const }),
   };
 }

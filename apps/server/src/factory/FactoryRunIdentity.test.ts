@@ -2061,6 +2061,66 @@ it.effect(
 );
 
 it.effect(
+  "keeps a summarized run's context unsafe: Repeat is refused without a write, Leave is recorded",
+  () =>
+    Effect.gen(function* () {
+      const f = yield* history;
+      const { b1, b2 } = f.receipts;
+      const { answer, unchanged } = ledger(f);
+      const report = { ...f.runA(), unsafeContext: true };
+      const boot = yield* f.intake.recordInterrupted(INSTANCE, f.owner1, "boot-1", [
+        group([report as Report]),
+      ]);
+      assert.strictEqual(boot.outcome, "recorded");
+      const recorded = yield* f.intake.interruptedRuns(INSTANCE);
+      if (recorded.outcome !== "recorded") return assert.fail(recorded.outcome);
+      assert.deepStrictEqual(
+        recorded.identities?.runs.map(({ core }) => core),
+        [{ ...coreA(f), unsafeContext: true }],
+      );
+      const decide = (decisionId: string, receipt: Receipt, choice: "repeat" | "leave") =>
+        f.intake.decideInterrupted({
+          instanceId: INSTANCE,
+          decisionId,
+          receiptId: receipt.receiptId,
+          choice,
+          authority: human,
+        });
+      const count = () =>
+        [
+          f.db.prepare("SELECT count(*) AS n FROM factory_intake_receipt").get()?.n,
+          f.db.prepare("SELECT count(*) AS n FROM factory_intake_interruption_decision").get()?.n,
+        ] as const;
+      const before = count();
+      const refusal = { outcome: "refused", reason: "unsafe-context" } as const;
+      // No receipt and no decision row: nothing repeats into a context a summary of the run already carries.
+      assert.deepStrictEqual(yield* answer(decide("repeat-1", b1, "repeat")), refusal);
+      assert.deepStrictEqual(count(), before);
+      const left = yield* decide("leave-1", b1, "leave");
+      assert.deepStrictEqual(left, {
+        outcome: "decided",
+        decision: {
+          instanceId: INSTANCE,
+          decisionId: "leave-1",
+          receiptId: b1.receiptId,
+          choice: "leave",
+          authority: human,
+          repeatReceiptId: null,
+        },
+        receipt: null,
+      });
+      assert.deepStrictEqual(yield* answer(decide("repeat-2", b1, "repeat")), {
+        outcome: "conflict",
+      });
+      // A refused Repeat leaves the receipt open for Leave.
+      assert.deepStrictEqual(yield* answer(decide("repeat-3", b2, "repeat")), refusal);
+      assert.strictEqual((yield* decide("leave-2", b2, "leave")).outcome, "decided");
+      assert.deepStrictEqual(count(), [before[0], Number(before[1]) + 2]);
+      assert.isTrue(Exit.isSuccess(yield* unchanged(decide("leave-2", b2, "leave"))));
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+);
+
+it.effect(
   "checks the reporting owner and released Stop at the observation even after a later Resume",
   () =>
     Effect.gen(function* () {
@@ -2839,6 +2899,21 @@ it("pins the stored run key and run-core-v1 bytes and decodes only their canonic
       },
       String.raw`["run-core-v1","\ud800",1,null,[],[],"none-recorded"]`,
     ],
+    [
+      "a summary that covers the run",
+      {
+        reason: "aborted",
+        last: 0,
+        target: null,
+        interrupted: [
+          { kind: "unattributed", nativeSubmissionId: 1, type: "continue", status: "queued" },
+        ],
+        toolCalls: [],
+        effects: "none-recorded",
+        unsafeContext: true,
+      },
+      KEYLESS.replace(`"none-recorded"]`, `"none-recorded","unsafe-context"]`),
+    ],
   ];
   for (const [name, core, text] of canonical) {
     assert.strictEqual(encodeCore(core), text, name);
@@ -2882,6 +2957,12 @@ it("pins the stored run key and run-core-v1 bytes and decodes only their canonic
     ["swapped reason and last", KEYLESS.replace(`"aborted",0`, `0,"aborted"`)],
     ["a missing element", KEYLESS.replace(`,"none-recorded"]`, `]`)],
     ["an extra element", KEYLESS.replace(`"none-recorded"]`, `"none-recorded",null]`)],
+    ["a safe marker", KEYLESS.replace(`"none-recorded"]`, `"none-recorded","safe-context"]`)],
+    ["a boolean marker", KEYLESS.replace(`"none-recorded"]`, `"none-recorded",true]`)],
+    [
+      "a marker and more",
+      KEYLESS.replace(`"none-recorded"]`, `"none-recorded","unsafe-context","unsafe-context"]`),
+    ],
     ["another effects value", KEYLESS.replace(`"none-recorded"`, `"maybe"`)],
     ["another role", ATTRIBUTED.replace(`"factory-1","side"`, `"factory-1","both"`)],
     ["a short target", ATTRIBUTED.replace(`,"review.2:a",`, `,`)],

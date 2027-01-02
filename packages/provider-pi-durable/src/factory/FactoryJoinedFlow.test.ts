@@ -27,12 +27,14 @@ import {
   type Consumption,
   type ConsumptionStore,
   type DispatchEligibilityVerdict,
+  type DispatchGrant,
 } from "./FactoryDispatch.ts";
 import type { NativeSlot } from "./FactoryPhaseIdentity.ts";
 import {
   openFactoryNativeSession,
   type FactoryNativeSession,
   type FactorySessionOptions,
+  type FactorySessionTool,
 } from "./FactorySession.ts";
 import { openPlacementControl, type PlacementControl } from "./PlacementFence.ts";
 import {
@@ -171,7 +173,10 @@ const GRANT = "grant-1";
  * attempt as its run reaches it, only for the receipt the test expects next, after Accounts' real fixed-instance
  * decision; every gate asks that decision again at dispatch. Accounts' grants are live and in memory.
  */
-async function makeWorld(script: Script) {
+async function makeWorld(
+  script: Script,
+  { tool, maxTurns }: { readonly tool?: () => Promise<void>; readonly maxTurns?: number } = {},
+) {
   const temp = NodeFS.mkdtempDisposableSync(NodePath.join(NodeOS.tmpdir(), "f-joined-"));
   const runtime = await offlineRuntime(script, { enabled: false, baseDelayMs: 1000 });
   const { context } = runtime;
@@ -389,13 +394,47 @@ async function makeWorld(script: Script) {
     return { attemptId, outcome: reserved.outcome };
   };
 
+  // A gated `probe` tool: each call is its own tool attempt under an in-memory grant, finishing when `tool` does.
+  const toolGrants = new Map<string, DispatchGrant>();
+  const probe: FactorySessionTool = {
+    tool: {
+      name: "probe",
+      description: "Offline fixture only",
+      parameters: { type: "object", properties: {} },
+    },
+    identify: ({ taskId, callId }) => {
+      const sent = {
+        attemptId: `tool:${taskId}:${callId}`,
+        receiptId: "receipt-tool",
+        kind: "tool",
+        target: `tool/${taskId}/${callId}`,
+      } as const;
+      toolGrants.set(sent.attemptId, {
+        ...sent,
+        workerId: "worker-1",
+        epoch: control().ownerEpoch,
+        storeId: STORE,
+        instanceId,
+        generation: control().generation,
+        expiresAt: 100_000,
+        revoked: false,
+      });
+      workers.set(sent.attemptId, { attemptId: sent.attemptId, workerId: "worker-1" });
+      return sent;
+    },
+    transport: async () => {
+      await tool?.();
+      return { output: [{ type: "text" as const, text: "probe result" }] };
+    },
+  };
+
   const daemon = daemonStore();
   const openGate = () =>
     openDispatchGate({
       control: control(),
       store: daemon.store,
       owner: { workerId: "worker-1", epoch: control().ownerEpoch, storeId: STORE },
-      grant: () => undefined,
+      grant: (attemptId) => toolGrants.get(attemptId),
       worker: (attemptId) => workers.get(attemptId),
       now: () => time,
       eligibility: (proof, at) => {
@@ -435,7 +474,8 @@ async function makeWorld(script: Script) {
           target: factoryTargetOf({ ...slot, storeId: STORE }),
         };
       },
-      agent: { model: runtime.model },
+      agent: { model: runtime.model, ...(maxTurns !== undefined && { maxTurns }) },
+      ...(tool !== undefined && { tools: [probe] }),
       scan: { pageSize: 1, maxPages: 256 },
       context,
       settings: { ...runtime.options.settings, retry: { enabled: false }, followUpMode: "all" },
@@ -893,3 +933,222 @@ it("joins queue, run, Stop, restart, Resume, Repeat or Leave and Accounts' check
     rejections: [],
   });
 });
+
+it.each(["model_error", "turn_limit"] as const)(
+  "waits for a person's Repeat or Leave of every receipt a complete failure left, while its store continues: %s",
+  async (reason) => {
+    const rejections: unknown[] = [];
+    const rejected = (cause: unknown) => rejections.push(cause);
+    process.on("unhandledRejection", rejected);
+    using _rejections = { [Symbol.dispose]: () => process.off("unhandledRejection", rejected) };
+    const p0Cut = Promise.withResolvers<void>();
+    const p0Entered = Promise.withResolvers<void>();
+    const toolCut = Promise.withResolvers<void>();
+    const toolEntered = Promise.withResolvers<void>();
+    const modelCut = Promise.withResolvers<void>();
+    const modelEntered = Promise.withResolvers<void>();
+    const starts: string[] = [];
+    let probed = false;
+    const step: Step = async (transcript, helpers) => {
+      const last = sentUsers(transcript).at(-1)!;
+      const afterTool = transcript.messages.some((message) => message.role === "toolResult");
+      starts.push(afterTool ? `${last}+tool` : last);
+      if (last === "P0") {
+        p0Entered.resolve();
+        await p0Cut.promise;
+        return "answer P0";
+      }
+      if (!probed) {
+        probed = true;
+        return helpers.reply(helpers.call("probe", {}));
+      }
+      if (!afterTool) return `answer ${last}`;
+      modelEntered.resolve();
+      await modelCut.promise;
+      return { ...helpers.reply("failed"), stopReason: "error", errorMessage: "synthetic failure" };
+    };
+    const tool = async () => {
+      toolEntered.resolve();
+      await toolCut.promise;
+    };
+    await using world = await makeWorld(
+      Array.from({ length: 12 }, () => step),
+      { tool, ...(reason === "turn_limit" && { maxTurns: 1 }) },
+    );
+    let { session } = await world.openSession();
+    let catalog = world.catalog(session);
+    define(catalog, "factory-a");
+    define(catalog, "factory-b");
+    const claimOf = async (receipt: FactorySavedInput) =>
+      (await t3Call(
+        world,
+        "claim",
+        receipt,
+        ownerProof(world),
+        LIMITS,
+      )) as unknown as FactoryReceiptClaim & {
+        readonly outcome: string;
+      };
+    const settle = async (receipt: FactorySavedInput, result: unknown) =>
+      (
+        await t3Call(world, "settle", receipt, ownerProof(world), {
+          operation: "deliver",
+          receiptId: receipt.receiptId,
+          result,
+        })
+      ).outcome;
+
+    // What waited behind P0 starts one run, which calls the tool. For a model error A1 and A2 are its inputs and B
+    // waits behind it; the turn limit ends A1's run at its tool round with nothing kept.
+    const p0 = await admit(world, catalog, "P0", "factory-a", { runs: true });
+    await p0Entered.promise;
+    const a1 = await admit(world, catalog, "A1", "factory-a");
+    world.expected.push({ receipt: a1, label: "A1" });
+    const a2 =
+      reason === "model_error" ? await admit(world, catalog, "A2", "factory-a") : undefined;
+    if (a2 !== undefined) world.expected.push({ receipt: a2, label: "A2+tool" });
+    p0Cut.resolve();
+    await toolEntered.promise;
+    toolCut.resolve();
+    if (reason === "model_error") await modelEntered.promise;
+    const b = reason === "model_error" ? await admit(world, catalog, "B", "factory-a") : undefined;
+    modelCut.resolve();
+    await session.waitForIdle();
+
+    // After a restart the failure accounts for its conversation: the store takes fresh work elsewhere, but not there.
+    catalog.close();
+    await session.close();
+    ({ session } = await world.openSession());
+    const recovered = await session.recoverInterrupted();
+    const run = recovered.parked[0]?.run;
+    if (run === undefined) throw new Error(`Unparked fixture: ${JSON.stringify(recovered)}`);
+    catalog = world.catalog(session);
+    session.seedFromSurvey(await session.survey({ storageId: STORAGE }));
+    session.resume();
+    const z1 = await admit(world, catalog, "Z1", "factory-b", { runs: true });
+    await session.waitForIdle();
+    const fresh = (await t3(
+      world.intake,
+      "claim",
+      "F1",
+      instanceId,
+      JSON.stringify({
+        envelope: envelope("F1", "factory-a"),
+        owner: ownerProof(world),
+        limits: LIMITS,
+      }),
+    )) as unknown as { readonly receipt: FactorySavedInput; readonly claim: FactoryReceiptClaim };
+    const deferred = await catalog.deliver(fresh.receipt, deliveryGate("factory-a", fresh.claim));
+
+    // T3 records the run as the writer attributed it; a person then decides each receipt.
+    const report = JSON.parse(
+      JSON.stringify(await session.attributeRun({ storageId: STORAGE, run })),
+    ) as { readonly run: { readonly reason: string; readonly toolCalls: ReadonlyArray<unknown> } };
+    const recorded = await t3Call(
+      world,
+      "recordInterrupted",
+      instanceId,
+      ownerProof(world),
+      "boot-1",
+      [{ storageId: STORAGE, coverage: "complete", runs: [report] }],
+    );
+    const release = () =>
+      session.releaseQueued({
+        storageId: STORAGE,
+        permissionId: "permission-1",
+        actor: { kind: "person", id: "person-1" },
+        instanceId,
+        epoch: "epoch-1",
+        authority: { kind: "open", generation: 0 },
+        interrupted: run,
+      });
+    const decide = (receipt: FactorySavedInput, choice: "repeat" | "leave") =>
+      t3Call(world, "decideInterrupted", {
+        instanceId,
+        decisionId: `${choice}-${receipt.body}`,
+        receiptId: receipt.receiptId,
+        choice,
+        authority: { kind: "person", actorId: "person-1", sessionId: "session-1" },
+      });
+    const refusal = async () => {
+      const result = await release();
+      return result.outcome === "refused" ? result.reason : result.outcome;
+    };
+    const pending = [await refusal()];
+    const left = await decide(a1, "leave");
+    if (a2 !== undefined) pending.push(await refusal());
+    const repeated = a2 === undefined ? undefined : await decide(a2, "repeat");
+    const waiting = starts.length;
+
+    // Releasing runs only what was kept; the repeat passes the ordinary claim and delivery once.
+    if (b !== undefined) world.expected.push({ receipt: b, label: "B" });
+    const released = await release();
+    await session.waitForIdle();
+    // The conversation takes fresh input again, in claim order before the repeat.
+    world.expected.push({ receipt: fresh.receipt, label: "F1" });
+    const freshClaim = await claimOf(fresh.receipt);
+    const freshResult = await catalog.deliver(fresh.receipt, deliveryGate("factory-a", freshClaim));
+    const admitted = [freshResult.outcome, await settle(fresh.receipt, freshResult)];
+    await session.waitForIdle();
+    let again: unknown;
+    const repeat = repeated?.receipt as FactorySavedInput | undefined;
+    if (repeat !== undefined) {
+      const claim = await claimOf(repeat);
+      world.expected.push({ receipt: repeat, label: "A2r" });
+      const result = await catalog.deliver(repeat, deliveryGate("factory-a", claim));
+      again = [claim.outcome, result.outcome, await settle(repeat, result)];
+      await session.waitForIdle();
+    }
+    // After a reopen nothing is parked and the conversation still takes fresh input.
+    catalog.close();
+    await session.close();
+    ({ session } = await world.openSession());
+    const reopened = (await session.recoverInterrupted()).parked;
+    catalog = world.catalog(session);
+    session.resume();
+    const g1 = await admit(world, catalog, "G1", "factory-a", { runs: true });
+    await session.waitForIdle();
+
+    expect({
+      parked: recovered.parked.map((queue) => [
+        queue.reason,
+        queue.run?.reason,
+        queue.queued.length,
+      ]),
+      attributed: [report.run.reason, report.run.toolCalls.length],
+      answered: [p0.body, z1.body],
+      deferred,
+      recorded: recorded.outcome,
+      pending,
+      decided: [left.outcome, repeated?.outcome],
+      waiting: starts.slice(0, waiting),
+      released: released.outcome,
+      again,
+      admitted,
+      reopened,
+      reopenedFresh: g1.body,
+      starts: starts.slice(waiting),
+      unexpected: world.unexpected,
+      rejections,
+    }).toEqual({
+      parked: [["ineligible-failure", reason, b === undefined ? 0 : 1]],
+      attributed: [reason, 1],
+      answered: ["Synthetic text P0", "Synthetic text Z1"],
+      deferred: { outcome: "deferred", reason: "recovery-pending" },
+      recorded: "recorded",
+      // Every receipt of the run needs its person's decision; one of two is not enough.
+      pending: a2 === undefined ? ["decision-pending"] : ["decision-pending", "decision-pending"],
+      decided: ["decided", a2 === undefined ? undefined : "decided"],
+      waiting: reason === "model_error" ? ["P0", "A2", "A2+tool", "Z1"] : ["P0", "A1", "Z1"],
+      released: "released",
+      again: repeat === undefined ? undefined : ["claimed", "accepted", "settled"],
+      admitted: ["accepted", "settled"],
+      reopened: [],
+      reopenedFresh: "Synthetic text G1",
+      // Neither failed input starts again by itself; a repeat runs once as new work.
+      starts: reason === "model_error" ? ["B", "F1", "A2", "G1"] : ["F1", "G1"],
+      unexpected: [],
+      rejections: [],
+    });
+  },
+);

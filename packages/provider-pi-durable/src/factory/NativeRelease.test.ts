@@ -9,6 +9,7 @@ import {
   corelessRelease,
   CROSSED_CASES,
   crossedPair,
+  FAILURE_SHAPES,
   forgedRecords,
   HOLD_SHAPES,
   interruptedTool,
@@ -21,6 +22,7 @@ import {
   RELEASE_CASES,
   releasedStop,
   SCOPED_CASES,
+  scopedFailure,
   scopedStores,
   sharedStorageHold,
   strandedQueue,
@@ -491,7 +493,8 @@ it.skipIf(!hostSupported)(
           ["unsafe-context", "aborted"],
         ],
       },
-      // c3's and c6's parked queues hold every queue of the store, so c4 and c12 stay unreleased.
+      // c6's unrecorded interruption under an unsafe context holds every queue of the store, so c4 and c12 stay
+      // unreleased.
       released: refused("storage-held"),
       again: {
         interrupted: 2,
@@ -926,6 +929,67 @@ it.skipIf(!hostSupported).each(Object.keys(HOLD_SHAPES) as Array<keyof typeof HO
           calls: ["Y", "Z", "B"],
         },
       }),
+      // Recorded, the interruption accounts for c1, whose own queue a summary of the run keeps held.
+      ...(shape === "unsafe-context" && {
+        accounted: {
+          admits: true,
+          released: "released",
+          waiting: "queued",
+          own: "unsafe-context",
+          calls: ["Y", "Z"],
+        },
+      }),
+    });
+  },
+);
+
+it.skipIf(!hostSupported).each(Object.keys(FAILURE_SHAPES) as Array<keyof typeof FAILURE_SHAPES>)(
+  "holds only the failed conversation's own queue once its run is accounted for: %s",
+  async (shape) => {
+    using files = fixtureFiles();
+    const interrupted = shape === "compacted-stop";
+    const incomplete = shape === "incomplete-unsafe";
+    const ordinary = shape === "tool-free";
+    const unsafe = !ordinary && shape !== "model-error" && shape !== "turn-limit";
+    const reason = { "turn-limit": "turn_limit", "compacted-stop": "aborted" }[shape as string];
+    const storageHeld = {
+      admits: { c1: false, c3: false },
+      released: "storage-held",
+      placed: "storage-held",
+    };
+    const continued = { admits: { c1: false, c3: true }, released: "released", placed: "placed" };
+    const result = await scopedFailure(files, shape);
+    expect({ ...result, calls: result.calls.toSorted() }).toEqual({
+      entered: FAILURE_SHAPES[shape].gate,
+      running: interrupted
+        ? undefined
+        : incomplete
+          ? { c1: false, c3: false }
+          : { c1: false, c3: true },
+      recovered: {
+        interrupted: ["c2"],
+        parked: [
+          [
+            "c1",
+            ordinary ? "after-failure" : unsafe ? "unsafe-context" : "ineligible-failure",
+            reason ?? "model_error",
+            ordinary ? 0 : 1,
+          ],
+        ],
+      },
+      // Until T3 records the interruption, or for good while no record can account for the run.
+      ...((interrupted || incomplete) && { held: storageHeld }),
+      recordable: !incomplete && !ordinary,
+      ...(!incomplete && { accounted: continued }),
+      // An ordinary failure is its automatic advance's, never a person's release.
+      own: ordinary ? "not-eligible" : unsafe ? "unsafe-context" : "released",
+      state: {
+        A: "unanswered",
+        B: unsafe || ordinary ? "queued" : "done",
+        Y: incomplete ? "queued" : "done",
+        Z: incomplete ? null : "done",
+      },
+      calls: incomplete ? [] : unsafe || ordinary ? ["Y", "Z"] : ["B", "Y", "Z"],
     });
   },
 );
