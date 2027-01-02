@@ -188,7 +188,16 @@ function shellCommandArgIndices(command: string, args: ReadonlyArray<string>): R
         hidden.add(i);
         continue;
       }
-      if (arg === "--rcfile" || arg === "--init-file") {
+      if (
+        arg === "--rcfile" ||
+        arg === "--init-file" ||
+        (executable === "fish" &&
+          (arg === "--debug" ||
+            arg === "--debug-output" ||
+            arg === "--profile" ||
+            arg === "--profile-startup" ||
+            arg === "--features"))
+      ) {
         i += 1;
         continue;
       }
@@ -196,17 +205,32 @@ function shellCommandArgIndices(command: string, args: ReadonlyArray<string>): R
         continue;
       }
       if (arg.startsWith("-") || arg.startsWith("+")) {
+        if (executable === "zsh" && /^[-+]o.+$/.test(arg)) {
+          continue;
+        }
         if (/^-[a-zA-Z]*c[a-zA-Z]*$/.test(arg)) {
           commandMode = true;
-          if (arg.endsWith("o")) i += 1;
+          if (executable === "zsh") {
+            if (arg.endsWith("o")) i += 1;
+          } else if (executable === "fish") {
+            if (/^-[a-zA-Z]*[odpf]$/.test(arg)) i += 1;
+          } else {
+            i += arg.slice(1).match(/[oO]/g)?.length ?? 0;
+          }
           continue;
         }
         if (/^-[a-zA-Z]*c.+$/s.test(arg)) {
           hidden.add(i);
           break;
         }
-        if (/^[-+][a-zA-Z]*o$/.test(arg)) {
-          i += 1;
+        if (/^[-+][a-zA-Z]+$/.test(arg)) {
+          if (executable === "zsh") {
+            if (arg.endsWith("o")) i += 1;
+          } else if (executable === "fish") {
+            if (/^-[a-zA-Z]*[odpf]$/.test(arg)) i += 1;
+          } else {
+            i += arg.slice(1).match(/[oO]/g)?.length ?? 0;
+          }
         }
         continue;
       }

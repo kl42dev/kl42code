@@ -359,6 +359,46 @@ describe("what agents read of a server", () => {
       ["-ExecutionPolicy", "Bypass", "-Command", "mcp-server --api-key s3cret"],
       ["-ExecutionPolicy", "Bypass", "-Command", "<redacted>"],
     ],
+    [
+      "bash",
+      ["-O", "extglob", "-c", "exec mcp-server --api-key s3cret"],
+      ["-O", "extglob", "-c", "<redacted>"],
+    ],
+    [
+      "bash",
+      ["+O", "extglob", "-c", "exec mcp-server --api-key s3cret"],
+      ["+O", "extglob", "-c", "<redacted>"],
+    ],
+    [
+      "bash",
+      ["-c", "-O", "extglob", "exec mcp-server --api-key s3cret"],
+      ["-c", "-O", "extglob", "<redacted>"],
+    ],
+    [
+      "bash",
+      ["-cO", "extglob", "exec mcp-server --api-key s3cret"],
+      ["-cO", "extglob", "<redacted>"],
+    ],
+    [
+      "bash",
+      ["-Oc", "extglob", "exec mcp-server --api-key s3cret"],
+      ["-Oc", "extglob", "<redacted>"],
+    ],
+    [
+      "sh",
+      ["-oc", "errexit", "exec mcp-server --api-key s3cret"],
+      ["-oc", "errexit", "<redacted>"],
+    ],
+    [
+      "zsh",
+      ["-oSHWORDSPLIT", "-c", "exec mcp-server --api-key s3cret"],
+      ["-oSHWORDSPLIT", "-c", "<redacted>"],
+    ],
+    [
+      "bash",
+      ["-O", "extglob", "launcher.sh", "-config=fixture"],
+      ["-O", "extglob", "launcher.sh", "-config=fixture"],
+    ],
   ] as const)("redacts inline shell command strings for %s %j", (command, args, shown) => {
     expect(agentSafeMcpServer({ type: "stdio", command, args, env: [] })).toMatchObject({
       command,
