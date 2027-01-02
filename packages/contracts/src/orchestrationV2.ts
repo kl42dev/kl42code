@@ -85,7 +85,12 @@ import {
   OrchestrationGetTurnDiffResult,
 } from "./checkpointDiff.ts";
 import { ModelSelection } from "./modelSelection.ts";
-import { ThreadIssueKey, ThreadIssueLink, ThreadIssueLinkSource } from "./issue.ts";
+import {
+  ThreadIssueKey,
+  ThreadIssueLink,
+  ThreadIssueLinkSource,
+  ThreadLaunchIssue,
+} from "./issue.ts";
 import {
   ThreadLinkedPullRequest,
   ThreadPullRequestLink,
@@ -4731,6 +4736,7 @@ export const OrchestrationV2ThreadLaunchInput = Schema.Struct({
   workspaceStrategy: OrchestrationV2ThreadLaunchWorkspaceStrategy,
   /** Starts a new thread as a captain. Refused while T3 Captains is off. */
   captain: Schema.optional(Schema.Boolean),
+  initialIssues: Schema.optional(Schema.Array(ThreadLaunchIssue).check(Schema.isMaxLength(20))),
   initialMessage: Schema.optional(
     Schema.Struct({
       messageId: Schema.optional(MessageId),

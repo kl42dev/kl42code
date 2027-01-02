@@ -74,6 +74,21 @@ function workspaceDetailState<
   return { ...state, index: routes.length - 1, routes };
 }
 
+/**
+ * What the thread page `key` was drilled into from. Such a page sits on that one, not beside the
+ * list, so it needs Back in a split view too. A selected thread has only Home below it.
+ */
+export function threadOpenedFrom(
+  state: { readonly routes: readonly RouteLike[] } | undefined,
+  key: string | undefined,
+) {
+  const index = state?.routes.findIndex((route) => route.key === key) ?? -1;
+  if (state?.routes[index]?.name !== "Thread") return null;
+  const below = state.routes[index - 1]?.name;
+  if (below === "Thread") return "thread";
+  return below?.startsWith("Issue") || below?.startsWith("PullRequest") ? "work-item" : null;
+}
+
 /** Root stack router overrides that handle `selectWorkspaceDetail`. */
 export function workspaceDetailRouter<Action extends NavigationAction>(
   original: Router<StackNavigationState<ParamListBase>, Action>,

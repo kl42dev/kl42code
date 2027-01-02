@@ -10,6 +10,7 @@ import {
   type ScopedProjectRef,
   type SidebarMode,
   type ThreadId,
+  type ThreadLaunchIssue,
 } from "@t3tools/contracts";
 import { type AnyRouter, useRouter } from "@tanstack/react-router";
 import { msg } from "gt-react";
@@ -104,6 +105,8 @@ interface NewThreadOptions extends NewThreadWorkspaceOptions {
   prompt?: string;
   /** The draft starts a captain. */
   captain?: boolean;
+  /** Linked to the thread once the draft is sent. Applies only where the prompt does. */
+  issue?: ThreadLaunchIssue;
 }
 
 interface PreparedPullRequestDraft {
@@ -256,10 +259,10 @@ function createNewThreadHandler(router: AnyRouter) {
       setPrompt,
     } = useComposerDraftStore.getState();
     // Never over text the user wrote: a draft can gain some while this awaits.
-    const seedPrompt = (draftId: DraftId) => {
-      if (options?.prompt === undefined) return;
+    const seedDraft = (draftId: DraftId) => {
       if (composerDraftHasUserContent(getComposerDraft(draftId))) return;
-      setPrompt(draftId, options.prompt);
+      if (options?.issue !== undefined) setDraftThreadContext(draftId, { issue: options.issue });
+      if (options?.prompt !== undefined) setPrompt(draftId, options.prompt);
     };
     // A draft that opens again starts an ordinary thread, unless it is the one already on screen.
     const seedCaptain = (draftId: DraftId, isOpen: boolean) => {
@@ -511,7 +514,7 @@ function createNewThreadHandler(router: AnyRouter) {
           draftId: emptyStoredDraftThread.draftId,
           threadId: emptyStoredDraftThread.threadId,
         };
-        seedPrompt(emptyStoredDraftThread.draftId);
+        seedDraft(emptyStoredDraftThread.draftId);
         seedCaptain(emptyStoredDraftThread.draftId, isDraftAlreadyOpen);
         const routeTargetAfterWrites = getCurrentRouteTarget();
         if (
@@ -551,7 +554,7 @@ function createNewThreadHandler(router: AnyRouter) {
         interactionMode: latestActiveDraftThread.interactionMode,
         ...pickExplicitWorkspaceOptions(options),
       });
-      seedPrompt(currentRouteTarget.draftId);
+      seedDraft(currentRouteTarget.draftId);
       seedCaptain(currentRouteTarget.draftId, true);
       return Promise.resolve({
         draftId: currentRouteTarget.draftId,
@@ -581,7 +584,7 @@ function createNewThreadHandler(router: AnyRouter) {
           interactionMode: racedDraft.interactionMode,
           ...pickExplicitWorkspaceOptions(options),
         });
-        seedPrompt(racedDraft.draftId);
+        seedDraft(racedDraft.draftId);
         seedCaptain(racedDraft.draftId, true);
         await router.navigate({
           to: "/draft/$draftId",
@@ -610,7 +613,7 @@ function createNewThreadHandler(router: AnyRouter) {
       if (modelSelectionOverride) {
         setModelSelection(draftId, modelSelectionOverride, { replaceOptions: true });
       }
-      seedPrompt(draftId);
+      seedDraft(draftId);
       if (options?.captain) setDraftThreadContext(draftId, { captain: true });
       await router.navigate({
         to: "/draft/$draftId",

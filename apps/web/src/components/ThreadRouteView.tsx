@@ -1,15 +1,21 @@
 import { useAtomValue } from "@effect/atom-react";
 import { parseScopedThreadKey, scopedThreadKey } from "@t3tools/client-runtime/environment";
+import { AVAILABLE_CONNECTION_STATE } from "@t3tools/client-runtime/connection";
+import { sharingEnded } from "@t3tools/client-runtime/relay/team-host-sharing";
 import { parseThreadKey, threadKey } from "@t3tools/client-runtime/state/entities";
 import { visibilityParentKey } from "@t3tools/client-runtime/state/threads";
-import type { ScopedThreadRef } from "@t3tools/contracts";
+import type { EnvironmentId, ScopedThreadRef } from "@t3tools/contracts";
 import * as Option from "effect/Option";
+import { AsyncResult } from "effect/reactivity";
 import { Navigate, useNavigate } from "@tanstack/react-router";
+import { useGT } from "gt-react";
 import { useEffect, useState } from "react";
 
 import ChatView from "./ChatView";
 import { BackgroundThreadContext, HiddenThreadContext } from "./chat/backgroundThread";
+import { NoActiveThreadState } from "./NoActiveThreadState";
 import { SidebarInset } from "./ui/sidebar";
+import { environmentCatalog } from "../connection/catalog";
 import { useComposerDraftStore } from "../composerDraftStore";
 import { useSidebarPendingFileDropStore } from "../sidebarPendingFileDropStore";
 import {
@@ -18,6 +24,8 @@ import {
   useQuietThreadShell,
 } from "../state/entities";
 import { appAtomRegistry } from "../rpc/atomRegistry";
+import { useEnvironmentPresentation } from "../state/presentation";
+import { localEnvironmentRegistrationPendingAtom } from "../state/primaryEnvironment";
 import { useEnvironmentShellStatus } from "../state/shell";
 import { environmentThreadShells, threadFamilies, useEnvironmentThread } from "../state/threads";
 import {
@@ -43,6 +51,23 @@ export function useOpenThreadFamily(threadRef: ScopedThreadRef | null, missing: 
     if (ref === null) return;
     return threadFamilies.mount(appAtomRegistry, ref.environmentId, ref.threadId);
   }, [mountedKey]);
+}
+
+/** Fills the place of a thread that can not come back by itself, and stays blank while it may. */
+function UnreachableThread({ environmentId }: { readonly environmentId: EnvironmentId }) {
+  const gt = useGT();
+  const { isReady, presentation } = useEnvironmentPresentation(environmentId);
+  const registrationPending = useAtomValue(localEnvironmentRegistrationPendingAtom);
+  const connection = AsyncResult.getOrElse(
+    useAtomValue(environmentCatalog.stateAtom(environmentId)),
+    () => AVAILABLE_CONNECTION_STATE,
+  );
+  if (presentation === null) {
+    return isReady && !registrationPending ? <NoActiveThreadState /> : null;
+  }
+  return sharingEnded(presentation.entry.target, connection) ? (
+    <NoActiveThreadState title={gt("This environment is no longer shared with you.")} />
+  ) : null;
 }
 
 /**
@@ -213,6 +238,7 @@ export function ThreadRouteView({
   } else if (offShellBlocked) {
     // Before the shell bootstraps, a listed visible thread can still look off-shell.
     if (bootstrapComplete && unlistedThread !== null) redirect = <Navigate to="/" replace />;
+    else view = <UnreachableThread environmentId={target.threadRef.environmentId} />;
   } else if (renderState === "ready" || (renderState === "loading" && serverThreadShell !== null)) {
     view = (
       <ChatView
@@ -222,6 +248,8 @@ export function ThreadRouteView({
         routeKind="server"
       />
     );
+  } else {
+    view = <UnreachableThread environmentId={target.threadRef.environmentId} />;
   }
 
   return (

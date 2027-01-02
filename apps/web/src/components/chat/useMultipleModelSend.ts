@@ -9,6 +9,7 @@ import {
   type ThreadId,
 } from "@t3tools/contracts";
 import { scopeThreadRef } from "@t3tools/client-runtime/environment";
+import { draftLaunchIssues } from "@t3tools/client-runtime/issue-presentation";
 import { deriveThreadTitleSeed } from "@t3tools/client-runtime/operations";
 import { settlePromise, squashAtomCommandFailure } from "@t3tools/client-runtime/state/runtime";
 import type { EnvironmentProject } from "@t3tools/client-runtime/state/shell";
@@ -165,6 +166,10 @@ export function useMultipleModelSend(input: MultipleModelSendInput) {
         draftId !== null &&
         useComposerDraftStore.getState().getDraftSession(draftId)?.captain === true &&
         readEnvironmentCaptainsEnabled(environmentId);
+      const issue =
+        draftId === null
+          ? undefined
+          : useComposerDraftStore.getState().getDraftSession(draftId)?.issue;
       const starts = Promise.all(
         targets.map(async (target) => {
           const started = await startFanoutThread({
@@ -204,6 +209,7 @@ export function useMultipleModelSend(input: MultipleModelSendInput) {
                       worktreePath: null,
                       createdAt: createdAt,
                       ...(startsAsCaptain ? { captain: true } : {}),
+                      ...draftLaunchIssues(issue, target.text),
                     },
                     prepareWorktree: {
                       projectCwd: project.workspaceRoot,

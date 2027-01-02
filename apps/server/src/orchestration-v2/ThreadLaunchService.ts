@@ -26,6 +26,7 @@ import {
   TaskFolderError,
   TextGenerationError,
   ThreadId,
+  type ThreadLaunchIssue,
 } from "@t3tools/contracts";
 import * as Cause from "effect/Cause";
 import * as Clock from "effect/Clock";
@@ -66,6 +67,7 @@ import type * as Orchestrator from "./Orchestrator.ts";
 import { makeProviderFailure } from "@t3tools/provider-core/server/failure";
 import { randomUuidV4 } from "@t3tools/provider-core/server/randomUuid";
 import { DispatchModeLimit } from "./DispatchModeLimit.ts";
+import * as ThreadIssueService from "./ThreadIssueService.ts";
 import * as ThreadManagement from "./ThreadManagementService.ts";
 import * as TaskFolders from "../workspace/TaskFolders.ts";
 
@@ -114,6 +116,8 @@ export interface ThreadLaunchInput {
   readonly initialMessage?: ThreadLaunchInitialMessage;
   /** Starts a new thread as a captain. */
   readonly captain?: boolean;
+  /** Linked to the thread once it exists. */
+  readonly initialIssues?: ReadonlyArray<ThreadLaunchIssue>;
   readonly importedNativeThread?: {
     readonly ref: {
       readonly driver: ProviderDriverKind;
@@ -134,7 +138,7 @@ export interface ThreadLaunchInput {
 
 type PreparationInput = Pick<
   ThreadLaunchInput,
-  "commandId" | "projectId" | "workspaceStrategy" | "initialMessage"
+  "commandId" | "projectId" | "workspaceStrategy" | "initialMessage" | "initialIssues"
 > & {
   readonly reusedWorktree?: { readonly baseRef: string };
 };
@@ -308,6 +312,7 @@ const make = Effect.gen(function* () {
   const receipts = yield* CommandReceiptStore.CommandReceiptStoreV2;
   const ids = yield* IdAllocator.IdAllocatorV2;
   const threads = yield* ThreadManagement.ThreadManagementService;
+  const threadIssues = yield* ThreadIssueService.ThreadIssueService;
   const eventSink = yield* EventSink.EventSinkV2;
   const managedFolders = yield* ManagedProjectFolders.ManagedProjectFolders;
   const taskFolders = yield* TaskFolders.TaskFolders;
@@ -914,7 +919,12 @@ const make = Effect.gen(function* () {
       ) {
         const oldBranch = branch;
         const worktreeCwd = worktreePath;
-        branchRename = yield* generateBranchNameFor(worktreeCwd, initialMessage).pipe(
+        const issueBranch = input.initialIssues?.find((issue) => issue.branchName)?.branchName;
+        branchRename = yield* (
+          issueBranch === undefined
+            ? generateBranchNameFor(worktreeCwd, initialMessage)
+            : Effect.succeed({ branch: issueBranch, exactName: false })
+        ).pipe(
           Effect.flatMap(({ branch: newBranch, exactName }) =>
             Effect.suspend(
               (): Effect.Effect<
@@ -1624,6 +1634,29 @@ const make = Effect.gen(function* () {
             );
           }).pipe(Effect.onError(() => releasePreparation(input.commandId)));
         }
+        // The thread and its message are committed, so a link that fails must not fail the launch.
+        yield* Effect.forEach(
+          input.initialIssues ?? [],
+          ({ displayKey, title, url, ...key }) =>
+            threadIssues
+              .link({
+                threadId,
+                ref: { ...key, projectId: input.projectId },
+                url,
+                displayKey,
+                title,
+                source: "manual",
+              })
+              .pipe(
+                Effect.catchCause((cause) =>
+                  Effect.logWarning("Could not link an issue to the launched thread", {
+                    threadId,
+                    cause,
+                  }),
+                ),
+              ),
+          { discard: true },
+        );
         const projection = yield* threads
           .getThreadProjection(threadId)
           .pipe(Effect.mapError(mapError(input, "create-thread", threadId)));

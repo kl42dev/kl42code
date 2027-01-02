@@ -22,6 +22,7 @@ import {
   type RuntimeMode,
   type ScopedThreadRef,
   type ThreadId,
+  ThreadLaunchIssue,
 } from "@t3tools/contracts";
 import * as Schema from "effect/Schema";
 import { useEffect, useState } from "react";
@@ -457,6 +458,8 @@ export interface ComposerDraft {
   /** `/clear` armed this draft: its next message starts a fresh provider session. */
   readonly freshContext?: boolean;
   readonly workspaceSelection?: ComposerDraftWorkspaceSelection;
+  /** The issue a new task was opened from, linked to the thread once it is sent. */
+  readonly issue?: ThreadLaunchIssue;
   readonly project?: ComposerDraftProject;
 }
 
@@ -499,6 +502,7 @@ export type ComposerDraftSettingsUpdate = Pick<
   | "interactionMode"
   | "freshContext"
   | "workspaceSelection"
+  | "issue"
   | "project"
 >;
 
@@ -534,6 +538,7 @@ const ComposerDraftSchema = Schema.Struct({
   interactionMode: Schema.optional(ProviderInteractionModeSchema),
   freshContext: Schema.optional(Schema.Boolean),
   workspaceSelection: Schema.optional(ComposerDraftWorkspaceSelectionSchema),
+  issue: Schema.optional(ThreadLaunchIssue),
   project: Schema.optional(ComposerDraftProjectSchema),
 });
 
@@ -1797,6 +1802,7 @@ export function clearComposerDraftContentState(
     context: _context,
     modelSelection,
     workspaceSelection,
+    issue: _issue,
     project: _project,
     ...retained
   } = existing;
@@ -1963,7 +1969,8 @@ export function sameComposerDraftState(a: ComposerDraft, b: ComposerDraft): bool
     a.runtimeMode === b.runtimeMode &&
     a.interactionMode === b.interactionMode &&
     a.freshContext === b.freshContext &&
-    a.workspaceSelection === b.workspaceSelection
+    a.workspaceSelection === b.workspaceSelection &&
+    a.issue === b.issue
   );
 }
 
@@ -1993,7 +2000,8 @@ export function undoComposerDraftMergeState(
       | "runtimeMode"
       | "interactionMode"
       | "freshContext"
-      | "workspaceSelection",
+      | "workspaceSelection"
+      | "issue",
   >(
     key: K,
   ): ComposerDraft[K] => (existing[key] === merged[key] ? snapshot[key] : existing[key]);
@@ -2015,6 +2023,7 @@ export function undoComposerDraftMergeState(
     interactionMode: undoSetting("interactionMode"),
     freshContext: undoSetting("freshContext"),
     workspaceSelection: undoSetting("workspaceSelection"),
+    issue: undoSetting("issue"),
   };
   return withComposerDraft(current, draftKey, draft);
 }

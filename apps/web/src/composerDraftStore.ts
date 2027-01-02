@@ -29,6 +29,7 @@ import {
   type ScopedProjectRef,
   type ScopedThreadRef,
   ThreadId,
+  ThreadLaunchIssue,
   SnapShotSource,
 } from "@t3tools/contracts";
 import {
@@ -116,6 +117,7 @@ const isProviderDriverKind = Schema.is(ProviderDriverKind);
 const isReviewCommentContext = Schema.is(ReviewCommentContextSchema);
 const isThreadContextRecord = Schema.is(ThreadContextRecord);
 const isEnvironmentContextRecord = Schema.is(EnvironmentContextRecord);
+const decodeThreadLaunchIssue = Schema.decodeUnknownOption(ThreadLaunchIssue);
 const isSnapShotSource = Schema.is(SnapShotSource);
 const isPreviewAnnotationPayload = Schema.is(PreviewAnnotationPayloadSchema);
 const isResponseContextRecord = Schema.is(ResponseContextRecord);
@@ -428,6 +430,7 @@ const PersistedDraftThreadState = Schema.Struct({
   ),
   worktreeRepositories: Schema.optionalKey(Schema.Array(Schema.String)),
   captain: Schema.optionalKey(Schema.Boolean),
+  issue: Schema.optionalKey(ThreadLaunchIssue),
   promotedTo: Schema.optionalKey(
     Schema.NullOr(
       Schema.Struct({
@@ -537,6 +540,8 @@ export interface DraftSessionState {
   worktreeRepositories?: ReadonlyArray<string>;
   /** The thread starts as a captain when this draft is sent. */
   captain?: true;
+  /** The issue the draft was opened from. `draftLaunchIssues` decides whether a send links it. */
+  issue?: ThreadLaunchIssue;
   promotedTo?: ScopedThreadRef | null;
 }
 
@@ -650,6 +655,7 @@ interface ComposerDraftStoreState {
       checkoutPullRequest?: DraftCheckoutPullRequest | null;
       worktreeRepositories?: ReadonlyArray<string> | null;
       captain?: boolean;
+      issue?: ThreadLaunchIssue;
     },
   ) => void;
   clearProjectDraftThreadId: (projectRef: ScopedProjectRef) => void;
@@ -1841,6 +1847,7 @@ function createDraftThreadState(
       ? { worktreeRepositories: existingThread.worktreeRepositories }
       : {}),
     ...(existingThread?.captain ? { captain: true as const } : {}),
+    ...(existingThread?.issue ? { issue: existingThread.issue } : {}),
     promotedTo: null,
   };
 }
@@ -1904,6 +1911,7 @@ function draftThreadsEqual(left: DraftThreadState | undefined, right: DraftThrea
     checkoutPullRequestsEqual(left.checkoutPullRequest, right.checkoutPullRequest) &&
     worktreeRepositoriesEqual(left.worktreeRepositories, right.worktreeRepositories) &&
     left.captain === right.captain &&
+    left.issue === right.issue &&
     scopedThreadRefsEqual(left.promotedTo, right.promotedTo)
   );
 }
@@ -2019,6 +2027,7 @@ function normalizePersistedDraftThreads(
       const checkoutPullRequest = normalizePersistedCheckoutPullRequest(
         candidateDraftThread.checkoutPullRequest,
       );
+      const issue = Option.getOrNull(decodeThreadLaunchIssue(candidateDraftThread.issue));
       const promotedToCandidate = candidateDraftThread.promotedTo;
       const promotedToRecord =
         promotedToCandidate && typeof promotedToCandidate === "object"
@@ -2085,6 +2094,7 @@ function normalizePersistedDraftThreads(
             }
           : {}),
         ...(candidateDraftThread.captain === true ? { captain: true } : {}),
+        ...(issue ? { issue } : {}),
         promotedTo,
       };
     }
@@ -2903,6 +2913,7 @@ function toHydratedDraftThreadState(
       ? { worktreeRepositories: persistedDraftThread.worktreeRepositories }
       : {}),
     ...(persistedDraftThread.captain ? { captain: true } : {}),
+    ...(persistedDraftThread.issue ? { issue: persistedDraftThread.issue } : {}),
     promotedTo: persistedDraftThread.promotedTo
       ? scopeThreadRef(
           persistedDraftThread.promotedTo.environmentId as EnvironmentId,
@@ -3175,6 +3186,8 @@ const composerDraftStore = create<ComposerDraftStoreState>()(
                   ? undefined
                   : existing.worktreeRepositories
                 : (options.worktreeRepositories ?? undefined);
+            // The issue survives a move to another project or machine.
+            const issue = options.issue ?? existing.issue;
             const nextDraftThread: DraftThreadState = {
               threadId: existing.threadId,
               environmentId: nextProjectRef.environmentId,
@@ -3201,6 +3214,7 @@ const composerDraftStore = create<ComposerDraftStoreState>()(
               ...(checkoutPullRequest ? { checkoutPullRequest } : {}),
               ...(worktreeRepositories ? { worktreeRepositories } : {}),
               ...((options.captain ?? existing.captain) ? { captain: true as const } : {}),
+              ...(issue ? { issue } : {}),
               promotedTo: existing.promotedTo ?? null,
             };
             const isUnchanged =
@@ -3225,6 +3239,7 @@ const composerDraftStore = create<ComposerDraftStoreState>()(
                 nextDraftThread.worktreeRepositories,
                 existing.worktreeRepositories,
               ) &&
+              nextDraftThread.issue === existing.issue &&
               scopedThreadRefsEqual(nextDraftThread.promotedTo, existing.promotedTo);
             if (isUnchanged) {
               return state;
