@@ -293,6 +293,7 @@ const handlers: Record<string, (command: Command) => unknown> = {
         settings: {
           ...runtime.options.settings,
           afterFailedRun: "keep",
+          ...(command.followUpMode === "all" ? { followUpMode: "all" as const } : {}),
           compaction: command.background
             ? {
                 enabled: true,

@@ -416,7 +416,8 @@ export async function releaseQueued(
         return control.check([data]);
       },
       run: (run) => {
-        if (!INTERRUPTED.has(run.reason) && eligible(run)) return "not-eligible";
+        if (!INTERRUPTED.has(run.reason) && eligible(run) && !run.unsafeContext)
+          return "not-eligible";
         return same(evidence(run), evidence(claimed)) && run.queueDigest === claimed.queueDigest
           ? undefined
           : "changed-identity";

@@ -36,6 +36,7 @@ import {
 } from "./FactoryControlProof.ts";
 import { takeIssuedSurvey } from "./FactoryNativeReader.ts";
 import {
+  ADVANCE_KIND,
   INTERRUPTED,
   RELEASE_KIND,
   storageHold,
@@ -153,11 +154,14 @@ export interface PlacementBinding {
 
 export type PlacementControl = ReturnType<typeof openPlacementControl>;
 const controls = new WeakSet<PlacementControl>();
+type HoldCheck = Awaited<ReturnType<typeof storageHold>> & {
+  readonly ownRefusal?: "storage-held" | "unsafe-context" | undefined;
+};
 type Exclusive = (
   place: boolean,
   claims?: ReadonlyArray<unknown>,
   inputs?: InputGate,
-  hold?: Awaited<ReturnType<typeof storageHold>>,
+  hold?: HoldCheck,
 ) => Admit;
 // Each control's lock for the fenced storages opened on it; never part of the control a caller holds.
 const exclusives = new WeakMap<PlacementControl, Exclusive>();
@@ -467,6 +471,7 @@ export function openPlacementControl(binding: PlacementBinding) {
           throw error;
         }
       }
+      if (hold?.ownRefusal !== undefined) throw refuse(hold.ownRefusal);
       // A mode=rw open can fall back to read-only, where BEGIN IMMEDIATE need not exclude Stop.
       // Prove the actual handle once inside the rollback-only transaction without changing a row.
       if (!writable) {
@@ -633,6 +638,37 @@ const advancesWork = (writes: Batch) =>
 // A queue starts only by placing a submission. Running work, summaries and enqueued input go on under a storage hold.
 const places = (write: Batch[number]) =>
   write.type === "submission" && write.value.status === "placed";
+// Placing into a held conversation needs that failure's matching release or advance entry in the same batch;
+// an unsafe-context conversation never accepts placement here.
+const ownHoldRefusal = (
+  batches: ReadonlyArray<Batch>,
+  conversations: Awaited<ReturnType<typeof storageHold>>["conversations"],
+): "storage-held" | "unsafe-context" | undefined => {
+  for (const batch of batches) {
+    const placedIds = new Set(
+      batch.flatMap((write) =>
+        write.type === "submission" && write.value.status === "placed"
+          ? [write.value.conversationId]
+          : [],
+      ),
+    );
+    for (const conversationId of placedIds) {
+      const held = conversations.get(conversationId);
+      if (held === undefined) continue;
+      if (held.reason === "unsafe-context") return "unsafe-context";
+      const kind = held.reason === "after-failure" ? ADVANCE_KIND : RELEASE_KIND;
+      const authorized = batch.some(
+        (write) =>
+          write.type === "entry" &&
+          write.value.conversationId === conversationId &&
+          write.value.kind === kind &&
+          (write.value.data as { taskId?: unknown } | undefined)?.taskId === held.taskId,
+      );
+      if (!authorized) return "storage-held";
+    }
+  }
+  return undefined;
+};
 
 const fences = new WeakMap<Storage, { control: PlacementControl; scope: StoreScope }>();
 const receiptModes = new WeakMap<Storage, PlacedInputs>();
@@ -691,10 +727,13 @@ export async function openFencedSqliteStorage(
           : [],
       );
     const gate = placed?.gate(batches);
-    const hold =
+    const scanned =
       claims.length > 0 || batches.flat().some(places)
         ? await storageHold({ storage: native }, storageReader(native, context), scope, context)
         : undefined;
+    const ownRefusal =
+      scanned === undefined ? undefined : ownHoldRefusal(batches, scanned.conversations);
+    const hold = scanned === undefined ? undefined : { ...scanned, ownRefusal };
     database.bindNext(
       claims.length > 0
         ? claims.every(

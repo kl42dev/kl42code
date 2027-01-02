@@ -26,6 +26,7 @@ import {
   scopedStores,
   sharedStorageHold,
   strandedQueue,
+  unsafeToolFreeFailure,
 } from "./releaseScenarios.fixture.ts";
 
 const id = expect.any(Number);
@@ -990,6 +991,18 @@ it.skipIf(!hostSupported).each(Object.keys(FAILURE_SHAPES) as Array<keyof typeof
         Z: incomplete ? null : "done",
       },
       calls: incomplete ? [] : unsafe || ordinary ? ["Y", "Z"] : ["B", "Y", "Z"],
+    });
+  },
+);
+
+it.skipIf(!hostSupported)(
+  "refuses releasing a tool-free model_error under an unsafe context with unsafe-context",
+  async () => {
+    using files = fixtureFiles();
+    expect(await unsafeToolFreeFailure(files)).toEqual({
+      parked: ["unsafe-context", "model_error", 0, true],
+      advanced: "unsafe-context",
+      released: "unsafe-context",
     });
   },
 );

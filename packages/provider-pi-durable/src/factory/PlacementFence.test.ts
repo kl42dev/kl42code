@@ -2,6 +2,7 @@ import { expect, it } from "@effect/vitest";
 
 import { hostSupported } from "../paths.ts";
 import {
+  compactionAfterFailure,
   compactionAfterStop,
   controlMatrix,
   fixtureFiles,
@@ -319,10 +320,10 @@ it.skipIf(!hostSupported)(
         ],
         calls: [],
       },
+      released: "released",
       rebound: {
         A: aborted(8, "A"),
         B: { id: 10, status: "done", entry: "B" },
-        release: { id: 11, status: "done" },
         scheduling: "running",
         live: 0,
         calls: ["B"],
@@ -400,6 +401,32 @@ it.skipIf(!hostSupported)(
       },
       settled: { ...before, calls: [] },
       controlUnchanged: true,
+    });
+  },
+);
+
+it.skipIf(!hostSupported).each(["model-error", "turn-limit", "unsafe-model-error"] as const)(
+  "refuses a compaction finishing after a failed run from placing its kept queue (%s)",
+  async (shape) => {
+    using files = fixtureFiles();
+    const reason = shape === "turn-limit" ? "turn_limit" : "model_error";
+    const result = await compactionAfterFailure(files, shape);
+    expect({
+      siblingAdmits: result.siblingAdmits,
+      summary: result.summary,
+      beforeB: (result.before as { B: unknown }).B,
+      beforeA: (result.before as { A: unknown }).A,
+      settledB: (result.settled as { B: unknown }).B,
+      settledA: (result.settled as { A: unknown }).A,
+      siblingZ: (result.afterSibling as { Z: unknown }).Z,
+    }).toEqual({
+      siblingAdmits: true,
+      summary: shape === "unsafe-model-error" ? "unsafe-context" : "storage-held",
+      beforeB: queued(expect.any(Number) as unknown as number, "B"),
+      beforeA: { id: expect.any(Number), status: "unanswered", reason, entry: "A" },
+      settledB: queued(expect.any(Number) as unknown as number, "B"),
+      settledA: { id: expect.any(Number), status: "unanswered", reason, entry: "A" },
+      siblingZ: { id: expect.any(Number), status: "done", entry: "Z" },
     });
   },
 );

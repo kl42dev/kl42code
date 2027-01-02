@@ -594,7 +594,7 @@ export async function promotionBeforeStop(files: Files) {
  */
 export async function resumeAfterStop(files: Files) {
   await t3(files.intake, "establish", "established");
-  const requests = { requests: { c1: ["A", "B", "release"] } };
+  const requests = { requests: { c1: ["A", "B"] } };
   await using first = await startWorker(files);
   await open(first, { gated: ["A"] });
   const conversations = { c1: await first.call("create", { name: "c1" }) };
@@ -630,10 +630,21 @@ export async function resumeAfterStop(files: Files) {
   await open(third, { conversations, generation: 1 });
   // T3 records A's interrupted run, as it must before anything of this store is placed again.
   const [run] = (await third.call<{ interrupted: InterruptedRun[] }>("recover")).interrupted;
+  if (run === undefined) throw new Error("Missing interrupted run");
   await recordRuns(files.intake, [await third.call<KeylessReport>("report", { run })]);
   const released = controlRows(files.intake);
   await third.call("resume");
-  await third.call("submit", { conversation: "c1", request: "release", kind: "continue" });
+  const release = await third.call<{ outcome: string }>("releaseQueued", {
+    permission: {
+      storageId: run.storageId,
+      permissionId: "release-1",
+      actor: { kind: "person", id: "person-1" },
+      instanceId: INSTANCE,
+      epoch: "epoch-1",
+      authority: { kind: "released", stopId: "stop-1", generation: 1 },
+      interrupted: run,
+    },
+  });
   await third.call("idle");
   return {
     promotion,
@@ -642,6 +653,7 @@ export async function resumeAfterStop(files: Files) {
     resumed: resumed.outcome,
     stale,
     staleRefusal,
+    released: release.outcome,
     rebound: await third.call("state", requests),
     controlUnchanged: controlRows(files.intake) === released,
   };
@@ -860,6 +872,67 @@ export async function compactionAfterStop(files: Files) {
     settled: await second.call("state", requests),
     controlUnchanged: controlRows(files.intake) === stopped,
   };
+}
+
+/**
+ * A conversation-owned compaction finishes after `c1`'s run ended with `B` kept (and `c2` idle).
+ * The fence refuses placing `B` without that failure's release (or `"unsafe-context"` when a
+ * summary already covered the run), while sibling `c2` still admits and answers `Z`.
+ */
+export async function compactionAfterFailure(
+  files: Files,
+  shape: "model-error" | "turn-limit" | "unsafe-model-error",
+) {
+  await t3(files.intake, "establish", "established");
+  const requests = { requests: { c1: ["seed", "A", "B"], c2: ["Z"] } };
+  const unsafe = shape === "unsafe-model-error";
+  const turnLimit = shape === "turn-limit";
+  await using first = await startWorker(files);
+  await open(first, {
+    tools: ["A"],
+    replay: "unsafe",
+    ...(turnLimit
+      ? { toolGated: ["A"], gated: ["compaction"] }
+      : unsafe
+        ? { gated: ["A+tool"], failing: ["A+tool"] }
+        : { gated: ["A+tool", "compaction"], failing: ["A+tool"] }),
+  });
+  const conversations = {
+    c1: await first.call("create", { name: "c1", ...(turnLimit && { maxTurns: 1 }) }),
+    c2: await first.call("create", { name: "c2" }),
+  };
+  await first.call("submit", { conversation: "c1", request: "seed" });
+  await first.call("resume");
+  await first.call("idle");
+  await first.call("submit", { conversation: "c1", request: "A", ...(unsafe && { pad: 4000 }) });
+  const gate = (await first.next("entered")).label;
+  if (unsafe) await first.call("compacted", { conversation: "c1" });
+  await first.call("submit", { conversation: "c1", request: "B" });
+  await first.call("release", { label: gate });
+  await first.call("idle");
+  const before = await first.call("state", requests);
+  const siblingAdmits = await first.call("admits", { conversation: "c2" });
+  await first.call("compact", { conversation: "c1" });
+  if (!unsafe) {
+    await first.next("entered");
+    await first.call("release", { label: "compaction" });
+  }
+  const failed = await first.call("idle").then(
+    () => false,
+    () => true,
+  );
+  const summary = failed ? (await refusal(first)).reason : "not-refused";
+  await first.exit();
+
+  await using second = await startWorker(files);
+  await open(second, { conversations });
+  await second.call("settle");
+  const settled = await second.call("state", requests);
+  await second.call("resume");
+  await second.call("submit", { conversation: "c2", request: "Z" });
+  await second.call("idle");
+  const afterSibling = await second.call("state", requests);
+  return { before, siblingAdmits, summary, settled, afterSibling };
 }
 
 const zeroFloor = { generation: 0, releasedGeneration: 0, ownerOrdinal: 0, lastSequence: 0 };

@@ -458,13 +458,21 @@ export async function storageHold(
   context: Context,
 ) {
   const interruptedKeys: FactoryRunKey[] = [];
+  const conversations = new Map<
+    ConversationId,
+    {
+      readonly reason: Exclude<Awaited<ReturnType<typeof standing>>, undefined>;
+      readonly taskId: TaskId;
+    }
+  >();
   const complete = (run: InterruptedRun | undefined): run is InterruptedRun =>
     run !== undefined && formed(run) && run.inputs.length > 0;
   for (const read of await readStore(reader, scope)) {
     const reason = await standing(store, scope, read, context);
     if (reason === undefined) continue;
     const { run } = read;
-    if (!complete(run)) return { blocked: true, interruptedKeys: [] };
+    if (!complete(run)) return { blocked: true, interruptedKeys: [], conversations };
+    conversations.set(read.conversationId, { reason, taskId: run.taskId });
     if (reason === "interrupted" || (reason === "unsafe-context" && INTERRUPTED.has(run.reason))) {
       const { conversationId, taskId, first } = run;
       interruptedKeys.push({ storageId: scope.storageId, conversationId, taskId, first });
@@ -473,7 +481,7 @@ export async function storageHold(
       reason !== "ineligible-failure" &&
       reason !== "unsafe-context"
     )
-      return { blocked: true, interruptedKeys: [] };
+      return { blocked: true, interruptedKeys: [], conversations };
   }
-  return { blocked: false, interruptedKeys };
+  return { blocked: false, interruptedKeys, conversations };
 }

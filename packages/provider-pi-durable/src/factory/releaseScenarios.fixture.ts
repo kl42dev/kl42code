@@ -2497,3 +2497,43 @@ export async function scopedFailure(files: Files, shape: keyof typeof FAILURE_SH
     calls: (await trace(active)).calls,
   };
 }
+
+/**
+ * Coalesced tool-free inputs `A1a` + `A1b` with a summary starting at `A1b > first`, followed by `model_error`.
+ * `releaseQueued` must report `"unsafe-context"`, matching `advanceAfterFailure` and `decideInterrupted`.
+ */
+export async function unsafeToolFreeFailure(files: Files) {
+  await t3(files.intake, "establish", "established");
+  await using first = await startWorker(files);
+  await open(first, { gated: ["A0"], blocking: 500, failing: ["A1b"], followUpMode: "all" });
+  const conversations = { c1: await first.call("create", { name: "c1" }) };
+  await first.call("resume");
+  await first.call("submit", { conversation: "c1", request: "A0", pad: 4000 });
+  await first.next("entered");
+  await first.call("submit", { conversation: "c1", request: "A1a", pad: 4000 });
+  await first.call("submit", { conversation: "c1", request: "A1b" });
+  await first.call("release", { label: "A0" });
+  await first.call("idle");
+  const failure = await first.call<{ taskId: number; first: number }>("failure", {
+    conversation: "c1",
+  });
+  await first.kill();
+
+  await using second = await startWorker(files);
+  await open(second, { conversations });
+  const found = await recover(second);
+  const parked = found.parked.find((queue) => queue.conversationId === conversations.c1)!;
+  await recordRecovered(files, second, parked.run!);
+  const advanced = await advance(second, "c1", failure.taskId);
+  const released = await release(second, permit(parked.run!));
+  return {
+    parked: [
+      parked.reason,
+      parked.run?.reason,
+      parked.run?.toolCalls.length,
+      parked.run?.unsafeContext,
+    ],
+    advanced: advanced.reason ?? advanced.outcome,
+    released: released.reason ?? released.outcome,
+  };
+}
