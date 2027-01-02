@@ -1269,7 +1269,14 @@ it.effect.each([
       const parent = {
         thread: { id: parentThreadId },
         subagents: [{ id: taskId, runId: parentRunId, origin: "app_owned", status, result }],
-        turnItems: [{ id: "turn-item:stop", runId: parentRunId, type: "run_interrupt_request" }],
+        turnItems: [
+          {
+            id: "turn-item:stop",
+            runId: parentRunId,
+            type: "run_interrupt_request",
+            startedAt: now,
+          },
+        ],
       };
       let dispatched = 0;
       yield* continueRestartedRun({ threadId, sourceRunId: runId }).pipe(

@@ -65,11 +65,12 @@ const make = Effect.gen(function* () {
                 () => new ThreadInstructionsReadError({ threadId, reason: "thread" }),
               ),
             );
-    const { source, overrides, ...availability } = yield* sessions.readInstructionSessionContext(
-      threadId,
-      modelSelection,
-      providerSessionId,
-    );
+    const {
+      source,
+      overrides,
+      captain = thread.captain != null,
+      ...availability
+    } = yield* sessions.readInstructionSessionContext(threadId, modelSelection, providerSessionId);
     const driver = adapter.driver;
     if (!isT3InstructionDriver(driver)) return { driver, source, sections: [] };
     const providerOverrides =
@@ -78,6 +79,7 @@ const make = Effect.gen(function* () {
     const sections = t3InstructionSections({
       driver,
       ...availability,
+      captain,
       model: modelSelection.model,
       interactionMode: thread.interactionMode,
       runtimePolicy,

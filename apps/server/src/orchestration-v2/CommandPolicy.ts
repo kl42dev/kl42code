@@ -7,6 +7,7 @@ import {
   type OrchestrationV2ProviderGoalStatus,
   type OrchestrationV2Run,
   OrchestrationV2ThreadProjection,
+  isNativeMaintenanceCommand,
   ProviderInstanceId,
   ThreadId,
 } from "@t3tools/contracts";
@@ -70,17 +71,6 @@ export function isProviderSignOutPrompt(message: {
   readonly attachments: ReadonlyArray<ChatAttachment>;
 }): boolean {
   return message.attachments.length === 0 && message.text.trim().toLowerCase() === "/logout";
-}
-
-export function isNativeMaintenanceCommand(message: {
-  readonly text: string;
-  readonly attachments: ReadonlyArray<ChatAttachment>;
-  readonly context?: import("@t3tools/contracts").OrchestrationMessageContext | undefined;
-}): boolean {
-  return (
-    message.attachments.length === 0 &&
-    ["/compact", "/logout"].includes(message.text.trim().toLowerCase())
-  );
 }
 
 /**

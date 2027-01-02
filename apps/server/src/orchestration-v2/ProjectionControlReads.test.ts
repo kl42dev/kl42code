@@ -1,4 +1,7 @@
-import { noExactWork } from "./testkit/ProviderSessionManagerFixtures.ts";
+import {
+  layerNoCaptainInstructions,
+  noExactWork,
+} from "./testkit/ProviderSessionManagerFixtures.ts";
 import { assert, it } from "@effect/vitest";
 import {
   EventId,
@@ -397,7 +400,12 @@ it.effect.each(storageCases)(
         Effect.provide(
           Layer.merge(ProviderTurnControlService.layer, RuntimeRequestService.layer).pipe(
             Layer.provide(
-              Layer.mergeAll(layerSessions, layerEvents, McpAppModelContext.layerEmpty),
+              Layer.mergeAll(
+                layerSessions,
+                layerEvents,
+                McpAppModelContext.layerEmpty,
+                layerNoCaptainInstructions,
+              ),
             ),
           ),
         ),

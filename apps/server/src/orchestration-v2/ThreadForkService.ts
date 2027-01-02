@@ -111,11 +111,15 @@ export const layer: Layer.Layer<ThreadForkServiceV2> = Layer.succeed(
         contextRescueOrderRevision: _contextRescueOrderRevision,
         contextRescueBoundaryOrdinal: _contextRescueBoundaryOrdinal,
         note,
+        // The threads a captain runs stay with it, and a fork starts by talking normally.
+        captain,
+        takenOver: _takenOver,
         ...inherited
       } = input.sourceProjection.thread;
       const forkRevision = CommandId.make(`fork:${input.transferId}`);
       const targetThread: OrchestrationV2AppThread = {
         ...inherited,
+        ...(captain ? { captainEndedAt: DateTime.formatIso(input.createdAt) } : {}),
         // The scratchpad follows the conversation, which a side chat does not carry on.
         ...(input.sideChat || note === undefined ? {} : { note }),
         ...(input.sideChat || contextPolicy === undefined

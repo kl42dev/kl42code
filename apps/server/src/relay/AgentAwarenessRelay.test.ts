@@ -210,6 +210,9 @@ const makeTestRelay = Effect.fnUntraced(function* (
   const threads = ThreadManagementService.ThreadManagementService.of({
     commitProtectedSteer: unused,
     sealUnsentProtectedSteer: unused,
+    askCaptainUser: unused,
+    setCaptainStatus: unused,
+    releaseCaptains: Effect.die("unused"),
     getThreadShell: unused,
     getShellSnapshot: unused,
     getOrchestrationRoster: unused,

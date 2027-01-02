@@ -14,6 +14,7 @@ import {
 import * as DateTime from "effect/DateTime";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
+import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
@@ -26,7 +27,15 @@ import {
   protectedSteerFingerprint,
   nativeBindingId,
 } from "@t3tools/provider-pi-durable/server";
+import * as ServerConfig from "../config.ts";
 import * as McpAppModelContext from "../mcpApps/McpAppModelContext.ts";
+import {
+  makeReadCaptainInstructions,
+  markMovesTold,
+  readUntoldMoves,
+  withCaptainNote,
+  withUntoldMoves,
+} from "./captain.ts";
 import { hasOtherBackgroundWork, interruptClosesSession } from "./foregroundStop.ts";
 import * as EventSink from "./EventSink.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
@@ -158,14 +167,17 @@ export const layer: Layer.Layer<
   ProviderTurnControlServiceV2,
   never,
   | EventSink.EventSinkV2
+  | FileSystem.FileSystem
   | McpAppModelContext.McpAppModelContext
   | ProjectionStore.ProjectionStoreV2
   | ProviderSessionManager.ProviderSessionManagerV2
+  | ServerConfig.ServerConfig
 > = Layer.effect(
   ProviderTurnControlServiceV2,
   Effect.gen(function* () {
     const eventSink = yield* EventSink.EventSinkV2;
     const projections = yield* ProjectionStore.ProjectionStoreV2;
+    const readCaptainInstructions = yield* makeReadCaptainInstructions;
     const sessions = yield* ProviderSessionManager.ProviderSessionManagerV2;
     const mcpAppModelContext = yield* McpAppModelContext.McpAppModelContext;
 
@@ -635,6 +647,23 @@ export const layer: Layer.Layer<
             mcpAppModelContext,
             input.threadId,
           );
+          const steerText = withMessageSenderNote(
+            message,
+            projectComposerContextForProvider({
+              text: message.text,
+              records: message.context?.records ?? [],
+            }),
+          );
+          const { captain } = yield* projections.getThread(input.threadId);
+          const untoldMoves =
+            captain == null ? [] : yield* readUntoldMoves(projections, input.threadId);
+          const captainText =
+            captain == null
+              ? steerText
+              : withUntoldMoves(
+                  withCaptainNote(steerText, message, yield* readCaptainInstructions()),
+                  untoldMoves,
+                );
           yield* loaded.session.value
             .steerTurn({
               threadId: input.threadId,
@@ -650,13 +679,7 @@ export const layer: Layer.Layer<
               ...(appContext.length === 0 ? {} : { appContext }),
               message: {
                 messageId: message.id,
-                text: withMessageSenderNote(
-                  message,
-                  projectComposerContextForProvider({
-                    text: message.text,
-                    records: message.context?.records ?? [],
-                  }),
-                ),
+                text: captainText,
                 attachments: message.attachments,
                 createdBy: message.createdBy,
                 creationSource: message.creationSource,
@@ -755,6 +778,19 @@ export const layer: Layer.Layer<
                 }),
               ),
             );
+          if (untoldMoves.length === 0) return;
+          // The message is out. Saying it twice is better than sending the message again.
+          yield* markMovesTold(projections, message, untoldMoves).pipe(
+            Effect.flatMap((events) =>
+              events.length === 0 ? Effect.void : eventSink.write({ events }),
+            ),
+            Effect.catchCause((cause) =>
+              Effect.logWarning("Could not record what a captain was told", {
+                threadId: input.threadId,
+                cause,
+              }),
+            ),
+          );
         },
         (effect, input) =>
           effect.pipe(

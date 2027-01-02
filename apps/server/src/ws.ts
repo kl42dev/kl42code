@@ -2483,6 +2483,7 @@ export const layerWsRpc = (
                           runtimeMode: input.runtimeMode,
                           interactionMode: input.interactionMode,
                           workspaceStrategy: input.workspaceStrategy,
+                          ...(input.captain === true ? { captain: true } : {}),
                           ...(input.initialMessage === undefined
                             ? {}
                             : {

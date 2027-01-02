@@ -126,6 +126,7 @@ const forTurn = (input: {
   readonly pins: ReadonlyArray<string> | undefined;
   readonly cwd: string | null;
   readonly conversationHasEarlierTurns?: boolean;
+  readonly captain?: boolean;
 }) =>
   Effect.gen(function* () {
     const service = yield* ActivePrompts.ActivePrompts;
@@ -133,6 +134,7 @@ const forTurn = (input: {
       appThread: {
         id: threadId,
         ...(input.pins === undefined ? {} : { activePromptSkills: input.pins }),
+        ...(input.captain === true ? { captain: { promotedAt: "2027-01-01T00:00:00.000Z" } } : {}),
       },
       instanceId,
       cwd: input.cwd,
@@ -511,6 +513,13 @@ it.layer(NodeServices.layer)("ActivePrompts.forTurn", (it) => {
       assert.notInclude(swapped!, "version.");
       const edited = yield* forTurn({ enabled: true, providers, pins: ["review"], cwd: null });
       assert.include(edited!, "Second version.");
+
+      // A captain only talks: its pins are for its workers, and it drops those it heard before.
+      const captain = { enabled: true, providers, pins: ["review"], cwd: null, captain: true };
+      assert.isUndefined(yield* forTurn(captain));
+      const promoted = yield* forTurn({ ...captain, conversationHasEarlierTurns: true });
+      assert.include(promoted!, "Earlier active prompts no longer apply.");
+      assert.notInclude(promoted!, "<active_prompt ");
 
       // Unpinning everything still sends a block, so earlier prompts stop applying.
       const cleared = yield* forTurn({ enabled: true, providers, pins: [], cwd: null });

@@ -119,7 +119,7 @@ const PULL_ONLY_DRIVERS = new Set(["omp", "pi"]);
 interface ActivePromptsTurnInput {
   readonly appThread: Pick<
     OrchestrationV2AppThread,
-    "id" | "activePromptSkills" | "activePromptsReset"
+    "id" | "activePromptSkills" | "activePromptsReset" | "captain"
   > & {
     readonly projectId?: ProjectId;
   };
@@ -1622,6 +1622,10 @@ export const layer = Layer.effect(
         }
         return undefined;
       }
+      // The threads a captain starts follow the pins; it only talks, and drops those it heard before.
+      if (input.appThread.captain != null) {
+        return input.conversationHasEarlierTurns ? renderActivePromptsBlock([]) : undefined;
+      }
       if (state.kind === "revoke") return renderActivePromptsBlock([]);
       if (state.prompts.size === state.pinned.length) {
         const { prompts, unavailable } = libraryOnly(state);
@@ -1711,7 +1715,7 @@ export const layer = Layer.effect(
           return undefined;
         }
         if (state.kind === "none") return undefined;
-        if (state.kind === "revoke") return [];
+        if (state.kind === "revoke" || appThread.captain != null) return [];
         if (state.prompts.size === state.pinned.length) {
           const { prompts, unavailable } = libraryOnly(state);
           const block = yield* render(
