@@ -105,9 +105,93 @@ function redactUrlCredentials(text: string): string {
     );
 }
 
-/** `--api-key=…`, `API_KEY=…`, `Authorization: …`, or the value after a bare `--token`. */
-function redactArguments(args: ReadonlyArray<string>): ReadonlyArray<string> {
+const UNIX_SHELLS = new Set(["sh", "bash", "zsh", "dash", "ash", "ksh", "fish", "csh", "tcsh"]);
+const POWERSHELL_SHELLS = new Set(["powershell", "pwsh"]);
+
+const executableName = (command: string) =>
+  command
+    .split(/[\\/]/)
+    .at(-1)
+    ?.toLowerCase()
+    .replace(/\.exe$/, "") ?? "";
+
+/** Argument indices holding opaque inline shell command strings that may embed credentials. */
+function shellCommandArgIndices(command: string, args: ReadonlyArray<string>): ReadonlySet<number> {
+  const hidden = new Set<number>();
+  let executable = executableName(command);
+  let start = 0;
+
+  if (executable === "env") {
+    let i = 0;
+    while (i < args.length) {
+      const arg = args[i]!;
+      if (arg === "--") {
+        i += 1;
+        if (i < args.length) {
+          executable = executableName(args[i]!);
+          start = i + 1;
+        }
+        break;
+      }
+      if (arg === "-S" || arg === "--split-string") {
+        if (i + 1 < args.length) hidden.add(i + 1);
+        return hidden;
+      }
+      if (arg === "-u" || arg === "-C" || arg === "--unset" || arg === "--chdir") {
+        i += 2;
+        continue;
+      }
+      if (
+        arg === "-i" ||
+        arg === "-0" ||
+        arg === "--ignore-environment" ||
+        arg.startsWith("--unset=") ||
+        arg.startsWith("--chdir=")
+      ) {
+        i += 1;
+        continue;
+      }
+      if (/^[\w.-]+=/.test(arg)) {
+        i += 1;
+        continue;
+      }
+      executable = executableName(arg);
+      start = i + 1;
+      break;
+    }
+    if (executable === "env") return hidden;
+  }
+
+  for (let i = start; i < args.length; i++) {
+    const arg = args[i]!;
+    if (arg === "--") break;
+    if (UNIX_SHELLS.has(executable) && /^-[a-zA-Z]*c[a-zA-Z]*$/.test(arg)) {
+      if (i + 1 < args.length) hidden.add(i + 1);
+      break;
+    }
+    if (executable === "cmd" && /^\/[ck]$/i.test(arg)) {
+      if (i + 1 < args.length) hidden.add(i + 1);
+      break;
+    }
+    if (POWERSHELL_SHELLS.has(executable)) {
+      if (/^-(?:c|command)$/i.test(arg)) {
+        for (let j = i + 1; j < args.length; j++) hidden.add(j);
+        break;
+      }
+      if (/^-(?:e|enc|encodedcommand)$/i.test(arg)) {
+        if (i + 1 < args.length) hidden.add(i + 1);
+        break;
+      }
+    }
+  }
+  return hidden;
+}
+
+/** `--api-key=…`, `API_KEY=…`, `Authorization: …`, inline shell commands, or the value after `--token`. */
+function redactArguments(command: string, args: ReadonlyArray<string>): ReadonlyArray<string> {
+  const hidden = shellCommandArgIndices(command, args);
   return args.map((arg, index) => {
+    if (hidden.has(index)) return arg.trim().length > 0 ? REDACTED_MCP_CREDENTIAL : arg;
     const flag = index === 0 ? undefined : args[index - 1]!;
     if (flag !== undefined && /^--?[\w-]+$/.test(flag) && CREDENTIAL_PARAMETER.test(flag)) {
       return arg.startsWith("--") ? arg : redacted(arg);
@@ -139,7 +223,7 @@ export function agentSafeMcpServer(transport: McpServerTransport) {
     ? { url: redactUrlCredentials(transport.url), headers: values(transport.headers) }
     : {
         command: transport.command,
-        args: redactArguments(transport.args),
+        args: redactArguments(transport.command, transport.args),
         env: values(transport.env),
       };
 }

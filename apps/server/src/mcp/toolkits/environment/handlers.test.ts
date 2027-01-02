@@ -300,20 +300,32 @@ it.effect("never shows a credential saved as plain text, and refuses its placeho
         env: { API_KEY: SECRET, LOG_LEVEL: "debug" },
       };
       const saved = yield* call("t3_mcp_server_update", { name: "legacy", server });
+      const shellServer = {
+        command: "sh",
+        args: ["-lc", `exec mcp-server --api-key ${SECRET}`],
+      };
+      const savedShell = yield* call("t3_mcp_server_update", {
+        name: "shell",
+        server: shellServer,
+      });
       const read = yield* call("t3_mcp_servers_read", {});
       const args = ["--token", "<redacted>", "--api-key=<redacted>"];
-      for (const shown of [saved, read]) {
+      const shellArgs = ["-lc", "<redacted>"];
+      for (const shown of [savedShell, read]) {
         expect(JSON.stringify(shown)).not.toContain(SECRET);
         expect(shown).toMatchObject({
           servers: {
             api: { headers: { Authorization: { stored: true } } },
             legacy: { args, env: { API_KEY: { plainTextCredential: true }, LOG_LEVEL: "debug" } },
+            shell: { command: "sh", args: shellArgs },
           },
         });
       }
+      expect(JSON.stringify(saved)).not.toContain(SECRET);
       const before = yield* settings;
       for (const echoed of [
         { command: "npx", args },
+        { command: "sh", args: shellArgs },
         { url: "https://mcp.example.com/mcp?token=<redacted>" },
       ]) {
         expect(

@@ -296,6 +296,27 @@ describe("what agents read of a server", () => {
       args: shown,
     });
   });
+
+  it.each([
+    ["sh", ["-lc", "exec mcp-server --api-key s3cret"], ["-lc", "<redacted>"]],
+    ["/bin/bash", ["-c", "API_KEY=s3cret exec mcp-server"], ["-c", "<redacted>"]],
+    [
+      "env",
+      ["API_KEY=s3cret", "sh", "-lc", "exec mcp-server --token s3cret"],
+      ["API_KEY=<redacted>", "sh", "-lc", "<redacted>"],
+    ],
+    ["cmd.exe", ["/c", "mcp-server --api-key s3cret"], ["/c", "<redacted>"]],
+    [
+      "pwsh",
+      ["-Command", "mcp-server", "--token", "s3cret"],
+      ["-Command", "<redacted>", "<redacted>", "<redacted>"],
+    ],
+  ] as const)("redacts inline shell command strings for %s %j", (command, args, shown) => {
+    expect(agentSafeMcpServer({ type: "stdio", command, args, env: [] })).toMatchObject({
+      command,
+      args: shown,
+    });
+  });
 });
 
 it("compares thread switches by content and lets only off ones leave the project", () => {
