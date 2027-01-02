@@ -479,6 +479,7 @@ function makeMutableServerSettingsService(
         );
       },
       subscribeProjectContextPolicies: Effect.die("Unexpected thread policy subscription"),
+      updateMcpServer: () => Effect.die("Unexpected MCP server mutation"),
     } satisfies ServerSettingsModule.ServerSettingsService["Service"];
   });
 }
@@ -4908,6 +4909,7 @@ it.layer(
               Effect.as(mutableServerSettings.streamChanges),
             ),
           ),
+          updateMcpServer: () => Effect.die("Unexpected MCP server mutation"),
         } satisfies ServerSettingsModule.ServerSettingsService["Service"];
         const scope = yield* Scope.make();
         yield* Effect.addFinalizer(() => Scope.close(scope, Exit.void));
@@ -5168,6 +5170,7 @@ it.layer(
             Stream.ensuring(Deferred.succeed(done, undefined)),
           );
         }),
+        updateMcpServer: () => Effect.die("Unexpected MCP server mutation"),
       } satisfies ServerSettingsModule.ServerSettingsService["Service"];
       const dependencies = yield* Layer.build(
         Layer.mergeAll(

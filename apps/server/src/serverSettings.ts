@@ -33,6 +33,8 @@ import {
   type SetProjectHarnessPinsInput,
   type SetProjectHarnessPinsResult,
   type ManagedPolicySummary,
+  type McpServerName,
+  type McpServerProjectOverride,
   type ContextRescueGeneratorChoice,
   type TextGeneratorConfig,
   textGeneratorForSelection,
@@ -81,6 +83,7 @@ import {
   deriveLegacyProjectOverrides,
   fallbackTextGenerationModelSelection,
   isModelSelectionProviderEnabled,
+  setMcpServer,
 } from "@t3tools/shared/serverSettings";
 import * as ServerSecretStore from "./auth/ServerSecretStore.ts";
 import { gatewayPresetDriver } from "./gateway/presetDriver.ts";
@@ -1122,6 +1125,16 @@ export class ServerSettingsService extends Context.Service<
       options?: { readonly clearDeletedProjectContextDefaults?: true },
     ) => Effect.Effect<ServerSettings, ServerSettingsError>;
 
+    /**
+     * Sets or removes (`null`) one MCP server on the environment, or on one project without
+     * touching its other overrides.
+     */
+    readonly updateMcpServer: (
+      projectId: ProjectId | undefined,
+      name: McpServerName,
+      server: McpServerProjectOverride | null,
+    ) => Effect.Effect<ServerSettings, ServerSettingsError>;
+
     readonly updateProviderInstance: (
       mutation: ProviderInstanceMutation,
       patch?: ServerSettingsPatch,
@@ -1436,6 +1449,10 @@ const makeTest = Effect.fn("serverSettings.makeTest")(function* (
                 ensureGatewayRowsUnchanged(currentSettings, candidate, "test settings"),
               ),
             ),
+      ),
+    updateMcpServer: (projectId, name, server) =>
+      updateTestSettings((current) =>
+        Effect.succeed(setMcpServer(current, projectId, name, server)),
       ),
     updateProviderInstance: (mutation, patch = {}) =>
       updateTestSettings((currentSettings) =>
@@ -3007,6 +3024,12 @@ const make = Effect.gen(function* () {
         undefined,
         undefined,
         options?.clearDeletedProjectContextDefaults,
+      ),
+    updateMcpServer: (projectId, name, server) =>
+      updateAndPersistSettings(
+        // A project's change is found by comparing settings; the environment's only by the patch.
+        projectId === undefined ? { mcpServers: {} } : {},
+        (current) => Effect.succeed(setMcpServer(current, projectId, name, server)),
       ),
     updateProviderInstance: (mutation, patch = {}) =>
       updateAndPersistSettings(

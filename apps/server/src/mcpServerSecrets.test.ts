@@ -184,6 +184,39 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("MCP server secre
     }).pipe(Effect.provide(settingsLayer(stored)));
   });
 
+  it.effect("sets one project's server without dropping its other overrides or servers", () => {
+    const stored = new Map<string, string>();
+    return Effect.gen(function* () {
+      const service = yield* ServerSettingsModule.ServerSettingsService;
+      const transport = http("https://mcp.example.com/mcp", SECRET);
+      yield* service.updateSettings({
+        mcpServers: { shared: { enabled: true, transport } },
+        projectSettingsOverrides: {
+          [projectId]: {
+            defaultAutoPull: true,
+            mcpServers: { api: { enabled: true, transport } },
+          },
+        },
+      });
+      const switched = yield* service.updateMcpServer(projectId, "shared", { enabled: false });
+      const overrides = switched.projectSettingsOverrides[projectId];
+      assert.equal(overrides?.defaultAutoPull, true);
+      assert.deepEqual(overrides?.mcpServers?.shared, { enabled: false });
+      assert.equal(valueOf(switched, project), SECRET);
+
+      const eager = yield* service.updateMcpServer(undefined, "watcher", {
+        enabled: true,
+        transport: stdio("watch", [], SECRET),
+        eager: true,
+      });
+      assert.deepEqual(eager.eagerMcpServers, ["watcher"]);
+      const removed = yield* service.updateMcpServer(undefined, "watcher", null);
+      assert.deepEqual(removed.eagerMcpServers, []);
+      assert.deepEqual(Object.keys(removed.mcpServers), ["shared"]);
+      assert.equal(stored.size, 2);
+    }).pipe(Effect.provide(settingsLayer(stored)));
+  });
+
   it.effect("does not follow a destination edited by hand in settings.json", () => {
     const stored = new Map<string, string>();
     return Effect.gen(function* () {
@@ -294,6 +327,12 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("MCP server secre
           { projectSettingsOverrides: { [projectId]: { mcpServers: { api: null } } } },
         ] satisfies ReadonlyArray<ServerSettingsPatch>) {
           const refused = yield* service.updateSettings(patch).pipe(Effect.flip);
+          assert.equal(refused.mcpServerRefusal, "team-host");
+        }
+        for (const owner of [undefined, projectId]) {
+          const refused = yield* service
+            .updateMcpServer(owner, "api", { enabled: true, transport })
+            .pipe(Effect.flip);
           assert.equal(refused.mcpServerRefusal, "team-host");
         }
         // A client that saves another project setting sends the servers back unchanged.

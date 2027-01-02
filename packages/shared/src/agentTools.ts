@@ -39,6 +39,29 @@ export function mcpServerTransportSummary(transport: McpServerTransport): string
     : transport.url.replace(/[?#].*$/s, "").replace(/\/\/[^/]*@/, "//");
 }
 
+/** What a server's secrets may be sent to: the exact command line, or the URL's origin and path. */
+export function mcpServerDestination(transport: McpServerTransport): ReadonlyArray<string> {
+  if (transport.type === "stdio") return [transport.command, ...transport.args];
+  // A URL with a reference in its host or port doesn't parse, so its exact text stands for it.
+  if (!URL.canParse(transport.url)) return [transport.url];
+  const url = new URL(transport.url);
+  return [url.origin, url.pathname];
+}
+
+/** Whether secrets saved for one transport may still go where the other sends them. */
+export function sameMcpServerDestination(
+  left: McpServerTransport,
+  right: McpServerTransport,
+): boolean {
+  const from = mcpServerDestination(left);
+  const to = mcpServerDestination(right);
+  return (
+    left.type === right.type &&
+    from.length === to.length &&
+    from.every((part, index) => part === to[index])
+  );
+}
+
 const CREDENTIAL_NAME = /(?:^|[_-])(?:authorization|cookie|token|(?:api)?key|secret|password)$/i;
 
 /** Whether a variable saved as plain text looks like a credential that belongs in the secret store. */

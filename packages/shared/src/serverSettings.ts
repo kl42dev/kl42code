@@ -284,6 +284,44 @@ function mergeProjectMcpServersPatch(
   return Object.fromEntries(next);
 }
 
+/**
+ * One server set (`null` removes it) on the environment, or on `projectId` with its other overrides
+ * kept. `eager` is stored with a project's own server and in `eagerMcpServers` for the environment's.
+ */
+export function setMcpServer(
+  settings: ServerSettings,
+  projectId: ProjectId | undefined,
+  name: string,
+  server: McpServerProjectOverride | null,
+): ServerSettings {
+  if (projectId === undefined) {
+    const listed = settings.eagerMcpServers.includes(name);
+    const eager = server !== null && (server.eager ?? listed);
+    return {
+      ...settings,
+      mcpServers: mergeMcpServersPatch(settings.mcpServers, { [name]: server }),
+      eagerMcpServers:
+        eager === listed
+          ? settings.eagerMcpServers
+          : eager
+            ? [...settings.eagerMcpServers, name]
+            : settings.eagerMcpServers.filter((other) => other !== name),
+    };
+  }
+  const { mcpServers = {}, ...others } = settings.projectSettingsOverrides[projectId] ?? {};
+  const merged = mergeProjectMcpServersPatch(mcpServers, { [name]: server });
+  return {
+    ...settings,
+    projectSettingsOverrides: {
+      ...settings.projectSettingsOverrides,
+      [projectId]: {
+        ...others,
+        ...(Object.keys(merged).length === 0 ? {} : { mcpServers: merged }),
+      },
+    },
+  };
+}
+
 // Secret persistence keys tokens by trimmed, lowercased host, so merge on the same key.
 const byHost = (tokens: unknown) =>
   Object.fromEntries(

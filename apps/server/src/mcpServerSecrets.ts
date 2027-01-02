@@ -8,19 +8,11 @@ import type {
   ProjectSettingsOverrides,
   ServerSettings,
 } from "@t3tools/contracts";
+import { mcpServerDestination } from "@t3tools/shared/agentTools";
 
 import type { SettingsSecret } from "./settingsSecrets.ts";
 
 type MapSecret = (secret: SettingsSecret) => Pick<SettingsSecret, "value" | "redacted">;
-
-/** What a server's secrets may be sent to: the exact command line, or the URL's origin and path. */
-function destination(transport: McpServerTransport): ReadonlyArray<string> {
-  if (transport.type === "stdio") return [transport.command, ...transport.args];
-  // A URL with a reference in its host or port doesn't parse, so its exact text stands for it.
-  if (!URL.canParse(transport.url)) return [transport.url];
-  const url = new URL(transport.url);
-  return [url.origin, url.pathname];
-}
 
 /**
  * The destination is part of the name, so a saved value is unreachable from a server that points
@@ -28,7 +20,7 @@ function destination(transport: McpServerTransport): ReadonlyArray<string> {
  */
 const secretName = (owner: string, server: string, transport: McpServerTransport, name: string) =>
   `mcp-server-${NodeCrypto.createHash("sha256")
-    .update(JSON.stringify([owner, server, transport.type, name, destination(transport)]))
+    .update(JSON.stringify([owner, server, transport.type, name, mcpServerDestination(transport)]))
     .digest("hex")}`;
 
 function mapVariables(
