@@ -3,7 +3,11 @@ import { expect, it } from "@effect/vitest";
 import { hostSupported } from "../paths.ts";
 import { fixtureFiles } from "./placementScenarios.fixture.ts";
 import {
+  backgroundCompactionAdvance,
   backgroundRecovery,
+  compactionAdvanceRefused,
+  compactionAdvanceStop,
+  compactionAdvanceWaits,
   compactedRange,
   competingStop,
   corelessRelease,
@@ -19,6 +23,7 @@ import {
   pendingRetry,
   placedRetry,
   queueOnlyRecord,
+  REFUSED_SHAPES,
   RELEASE_CASES,
   releasedStop,
   SCOPED_CASES,
@@ -1003,6 +1008,92 @@ it.skipIf(!hostSupported)(
       parked: ["unsafe-context", "model_error", 0, true],
       advanced: "unsafe-context",
       released: "unsafe-context",
+    });
+  },
+);
+
+it.skipIf(!hostSupported).each([
+  ["honor", true],
+  ["ignore", true],
+  ["honor", false],
+] as const)(
+  "ends a background compaction before advancing a tool-free failure (signal %s, kept queue %s)",
+  async (signal, queued) => {
+    using files = fixtureFiles();
+    expect(await backgroundCompactionAdvance(files, signal, queued)).toEqual({
+      entered: ["S1", "A1", "compaction"],
+      reason: "model_error",
+      // Its own checks refuse another run's advance before anything is aborted.
+      changed: "changed-identity",
+      untouched: [[true, "running", false, null]],
+      advanced: "released",
+      replayed: "replayed",
+      admits: true,
+      health: { scheduling: "running", live: 0 },
+      // The failed run's compaction ends without a summary; the next run's own one summarizes later.
+      compactions: [
+        [true, "terminal", true, "aborted"],
+        [true, "terminal", false, "completed"],
+      ],
+      refusals: 0,
+      state: {
+        A1: "unanswered",
+        B1: queued ? "done" : null,
+        D1: queued ? null : "done",
+        S1: "done",
+      },
+      requests: [["A0"], ["S1"], ["A0", "A1"], ["A0", queued ? "B1" : "D1"]],
+    });
+  },
+);
+
+it.skipIf(!hostSupported).each(["before", "during"] as const)(
+  "a Stop %s the abort of a background compaction holds the advance at once",
+  async (timing) => {
+    using files = fixtureFiles();
+    const during = timing === "during";
+    const aborted = [[true, "terminal", true, "aborted"]];
+    expect(await compactionAdvanceStop(files, timing)).toEqual({
+      advanced: "held",
+      // `during` answers once the abort is joined, before the compaction settles.
+      atAnswer: [[true, "running", during, null]],
+      compactions: during ? aborted : [[true, "running", false, null]],
+      health: { scheduling: "running", live: during ? 0 : 1 },
+      refusals: 0,
+      state: { A1: "unanswered", B1: "queued" },
+      requests: [["A0"], ["A0", "A1"]],
+    });
+  },
+);
+
+it.skipIf(!hostSupported).each(Object.keys(REFUSED_SHAPES) as Array<keyof typeof REFUSED_SHAPES>)(
+  "a refused advance leaves the background compaction running: %s",
+  async (shape) => {
+    using files = fixtureFiles();
+    expect(await compactionAdvanceRefused(files, shape)).toEqual({
+      entered: [REFUSED_SHAPES[shape].gate, "compaction"],
+      advanced: { "tool-bearing": "not-eligible" }[shape as string] ?? shape,
+      compactions: [[true, "running", false, null]],
+      refusals: 0,
+    });
+  },
+);
+
+it.skipIf(!hostSupported).each(["paused", "manual"] as const)(
+  "an advance never aborts a compaction on a %s path",
+  async (shape) => {
+    using files = fixtureFiles();
+    const paused = shape === "paused";
+    expect(await compactionAdvanceWaits(files, shape)).toEqual({
+      waited: "unsettled",
+      detail: {
+        scheduling: paused ? "paused" : "running",
+        tasks: [[paused ? "pending" : "running", false]],
+      },
+      ended: paused ? [{ kind: "pi.compaction", background: true, status: "pending" }] : "applied",
+      advanced: "released",
+      state: { A1: "unanswered", B1: "done" },
+      requests: paused ? [["A0", "B1"]] : [["A0"], ["A0", "A1"], ["A0", "B1"]],
     });
   },
 );

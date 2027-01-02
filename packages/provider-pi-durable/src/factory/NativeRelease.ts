@@ -1,4 +1,5 @@
 import {
+  CompactionTask,
   InboxDoc,
   LiveDoc,
   ROOT_CONVERSATION_ID,
@@ -8,6 +9,7 @@ import {
   type Storage,
   type SubmissionId,
   type SubmissionRecord,
+  type TaskRecord,
   type Tx,
 } from "@earendil-works/pi-durable";
 import * as Option from "effect/Option";
@@ -46,6 +48,7 @@ import {
   same,
   standing,
   storageHold,
+  storageReader,
   text,
   txReader,
   type InterruptedRun,
@@ -180,20 +183,60 @@ async function settled(tx: Tx, conversationId: ConversationId | undefined) {
 }
 
 /** M-3: every other conversation of the store is accounted for, each unreleased interrupted run as T3 recorded it. */
-async function accounted(
+async function accountedReader(
   store: NativeStore,
   control: PlacementControl | undefined,
-  tx: Tx,
+  reader: ReturnType<typeof txReader>,
   except: ConversationId,
   context: Context,
 ) {
-  const hold = await storageHold(store, txReader(tx), scopeOf(store.storage)!, context);
+  const hold = await storageHold(store, reader, scopeOf(store.storage)!, context);
   return (
     !hold.blocked &&
     hold.interruptedKeys.every(
       (key) => key.conversationId === except || control?.recordedTarget(key).outcome === "found",
     )
   );
+}
+
+/** An automatic summary its conversation owns: never a manual or blocking compaction, a run, a tool or `afterRun` work. */
+const isBackgroundCompaction = (record: TaskRecord<unknown, unknown, unknown>) =>
+  record.kind === CompactionTask.definition.name && record.background && record.owner === undefined;
+
+/**
+ * Ends the conversation's background compactions before an advance, whose late summary would place B1 unguarded or
+ * cover the failed run. Read-only checks first, so a refused advance aborts nothing; a Stop acts between each step.
+ * The caller's Harness is running, so `waitForTask` wakes nothing.
+ */
+async function settleBackgroundCompactions(
+  writer: ReleaseWriter,
+  conversationId: ConversationId,
+  tasks: Awaited<ReturnType<Harness["inspect"]>>["tasks"],
+  check: Pick<Parameters<typeof exclude>[3], "before" | "run">,
+  context: Context,
+): Promise<ReleaseRefusalReason | undefined> {
+  const live = tasks
+    .map(({ record }) => record)
+    .filter((record) => record.conversationId === conversationId);
+  if (live.length === 0) return undefined;
+  if (!live.every(isBackgroundCompaction)) return "unsettled";
+  const reader = storageReader(writer.storage, context);
+  const read = await readRun(reader, conversationId, scopeOf(writer.storage)!);
+  if (read.run === undefined) return "missing-evidence";
+  const mismatch = check.run(read.run);
+  if (mismatch !== undefined) return mismatch;
+  if (read.unsafe) return "unsafe-context";
+  if (!(await accountedReader(writer, writer.control, reader, conversationId, context)))
+    return "storage-held";
+  for (const task of live) {
+    const before = check.before();
+    if (before !== undefined) return before;
+    await writer.harness.abortTask(task.id, context);
+    const after = check.before();
+    if (after !== undefined) return after;
+    await writer.harness.waitForTask(task.id, context);
+  }
+  return check.before();
 }
 
 /**
@@ -219,7 +262,7 @@ export async function admitsFreshInput(
       (await standing(store, scope, read, context)) !== undefined)
   )
     return false;
-  return accounted(store, fenceOf(store.storage), tx, conversationId, context);
+  return accountedReader(store, fenceOf(store.storage), txReader(tx), conversationId, context);
 }
 
 /**
@@ -301,8 +344,19 @@ async function exclude(
   if (refusal !== undefined) return refuse(refusal);
   const conversation = await writer.harness.conversation(conversationId, context);
   if (conversation === undefined) return refuse("missing-evidence");
-  const paused = (await writer.harness.inspect(context)).scheduling === "paused";
+  const inspection = await writer.harness.inspect(context);
+  const paused = inspection.scheduling === "paused";
   try {
+    if (inspection.scheduling === "running" && write.kind === ADVANCE_KIND) {
+      const unsettled = await settleBackgroundCompactions(
+        writer,
+        conversationId,
+        inspection.tasks,
+        check,
+        context,
+      );
+      if (unsettled !== undefined) return refuse(unsettled);
+    }
     return await conversation.commit(async (tx): Promise<ReleaseOutcome> => {
       if ((await tx.submissionByRequest(conversationId, write.requestId)) !== undefined)
         return refuse("ambiguous");
@@ -318,7 +372,7 @@ async function exclude(
         if (!attested.ok) return attested.refusal;
         data = attested.data;
       }
-      if (!(await accounted(writer, writer.control, tx, conversationId, context)))
+      if (!(await accountedReader(writer, writer.control, txReader(tx), conversationId, context)))
         return refuse("storage-held");
       const submissionId = await conversation.submit(tx, {
         type: "write",

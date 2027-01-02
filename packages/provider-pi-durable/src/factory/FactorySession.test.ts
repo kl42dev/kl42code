@@ -137,6 +137,13 @@ function memoryStore(): ConsumptionStore {
   };
 }
 
+// Each request's abort signal by the transcript its script step receives.
+const signals = new WeakMap<object, AbortSignal>();
+const aborted = (transcript: Transcript) =>
+  new Promise<void>((resolve) =>
+    signals.get(transcript)?.addEventListener("abort", () => resolve()),
+  );
+
 /** The offline faux provider itself as the transport: it starts its request before it returns. */
 async function fauxTransport(runtime: Runtime, started: () => void): Promise<Transport> {
   const provider = runtime.options.models.getProvider(runtime.model.provider)!;
@@ -150,7 +157,9 @@ async function fauxTransport(runtime: Runtime, started: () => void): Promise<Tra
   };
   return (model, context, options) => {
     started();
-    return provider.streamSimple(model, normalizeContext(context), options);
+    const transcript = normalizeContext(context);
+    if (options?.signal !== undefined) signals.set(transcript, options.signal);
+    return provider.streamSimple(model, transcript, options);
   };
 }
 
@@ -1479,5 +1488,109 @@ it("advances past an ordinary model failure to its kept input only through a reo
     advanced: "released",
     seen: ["X", "Y"],
     live: 0,
+  });
+});
+
+it("ends a live background compaction to advance a tool-free failure while a sibling runs", async () => {
+  const summarizing = Promise.withResolvers<void>();
+  const failNow = Promise.withResolvers<void>();
+  const failing = Promise.withResolvers<void>();
+  const siblingStarted = Promise.withResolvers<void>();
+  const finishSibling = Promise.withResolvers<void>();
+  const seen: string[] = [];
+  let summaries = 0;
+  const step: Step = async (transcript, helpers) => {
+    if (JSON.stringify(transcript.messages.at(-1)?.content).includes("<conversation>")) {
+      // Only the failed run's summary waits: for its abort signal, or without one until the sibling ends.
+      if (summaries++ > 0) return "summary";
+      summarizing.resolve();
+      await Promise.race([aborted(transcript), finishSibling.promise]);
+      return "summary";
+    }
+    const users = sentUsers(transcript);
+    seen.push(users.join("+"));
+    const user = users.at(-1)!;
+    if (user === "S1") {
+      siblingStarted.resolve();
+      await finishSibling.promise;
+    }
+    if (user !== "A1") return `answer ${user}`;
+    failing.resolve();
+    await failNow.promise;
+    return { ...helpers.reply("failed"), stopReason: "error", errorMessage: "synthetic failure" };
+  };
+  await using world = await makeWorld(
+    Array.from({ length: 12 }, () => step),
+    { retry: false },
+  );
+  const { contextWindow } = world.runtime.options.models.getModel(
+    world.runtime.model.provider,
+    world.runtime.model.modelId,
+  )!;
+  const reports: FactorySanitizedReport[] = [];
+  const { session } = await world.openSession((options) => ({
+    ...options,
+    inputs: "any",
+    settings: {
+      ...world.runtime.options.settings,
+      retry: { enabled: false },
+      compaction: {
+        enabled: true,
+        reserveTokens: 32,
+        keepRecentTokens: 1,
+        backgroundTokens: contextWindow,
+      },
+    },
+    onReport: (report) => reports.push(report),
+  }));
+  await deliver(session, "A0");
+  await session.waitForIdle();
+  await deliver(session, "A1");
+  await Promise.all([failing.promise, summarizing.promise]);
+  const live = (await session.inspect()).tasks.map(({ record }) => record);
+  const compaction = live.find((record) => record.kind === "pi.compaction")!;
+  const run = live.find(
+    (record) =>
+      record.kind === "pi.generation" && record.conversationId === compaction.conversationId,
+  )!;
+  await deliver(session, "B1");
+  failNow.resolve();
+  await session.waitForIdle();
+  await deliver(session, "S1", "logical-other");
+  await siblingStarted.promise;
+  const failure = {
+    storeIncarnation: world.storeIncarnation,
+    instanceId,
+    storageId: STORAGE,
+    conversationId: compaction.conversationId,
+    taskId: run.id as TaskId,
+  };
+  const advanced = await session.advanceAfterFailure(failure);
+  const ended = await session.getTask(compaction.id);
+  finishSibling.resolve();
+  await session.waitForIdle();
+  const replayed = await session.advanceAfterFailure(failure);
+  const inspected = await session.inspect();
+  expect({
+    compaction: [compaction.background, compaction.owner],
+    advanced: advanced.outcome,
+    ended: [
+      ended?.abortRequested,
+      ended?.state.status === "terminal" && ended.state.outcome.status,
+    ],
+    replayed: replayed.outcome,
+    seen,
+    scheduling: inspected.scheduling,
+    kept: inspected.submissions.length,
+    reports: reports.map(({ kind, errorMessage }) => `${kind}: ${errorMessage}`),
+  }).toEqual({
+    compaction: [true, undefined],
+    advanced: "released",
+    ended: [true, "aborted"],
+    replayed: "replayed",
+    seen: ["A0", "A0+A1", "S1", "A0+B1"],
+    scheduling: "running",
+    kept: 0,
+    reports: [],
   });
 });

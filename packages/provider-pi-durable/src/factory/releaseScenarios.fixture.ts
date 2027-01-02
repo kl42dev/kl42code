@@ -2537,3 +2537,257 @@ export async function unsafeToolFreeFailure(files: Files) {
     released: released.reason ?? released.outcome,
   };
 }
+
+type Compactions = {
+  compactions: Array<[boolean, string, boolean, string | null]>;
+  refusals: number;
+};
+const compactionsOf = (worker: Worker, conversation = "c1") =>
+  worker.call<Compactions>("compactions", { conversation });
+
+/**
+ * c1 answered A0; c2's S1 is at its model call. c1's A1 fails before any tool call while c1's background compaction is
+ * at its summary request, with B1 kept unless `queued` is false. T3's automatic advance ends that compaction, whether
+ * its transport honors the abort signal or ignores it, then omits A1 and places B1 while S1 runs on untouched.
+ */
+export async function backgroundCompactionAdvance(
+  files: Files,
+  signal: "honor" | "ignore",
+  queued: boolean,
+) {
+  await t3(files.intake, "establish", "established");
+  await using worker = await startWorker(files);
+  await open(worker, {
+    background: true,
+    signal,
+    gated: ["A1", "compaction", "S1"],
+    failing: ["A1"],
+  });
+  for (const name of ["c1", "c2"]) await worker.call("create", { name });
+  await worker.call("resume");
+  await worker.call("submit", { conversation: "c1", request: "A0" });
+  await worker.call("idle");
+  await worker.call("submit", { conversation: "c2", request: "S1" });
+  const sibling = (await worker.next("entered")).label;
+  await worker.call("submit", { conversation: "c1", request: "A1" });
+  const entered = [(await worker.next("entered")).label, (await worker.next("entered")).label];
+  if (queued) await worker.call("submit", { conversation: "c1", request: "B1" });
+  await worker.call("releaseToEnd", { conversation: "c1", label: "A1" });
+  const failure = await worker.call<{ taskId: number; reason: string }>("failure", {
+    conversation: "c1",
+  });
+  const changed = await advance(worker, "c1", failure.taskId + 1000);
+  const untouched = await compactionsOf(worker);
+  const pending = advance(worker, "c1", failure.taskId);
+  // The ignoring transport returns its summary only once the abort is marked.
+  if (signal === "ignore") {
+    const marked = await Promise.race([
+      worker.call("abortMarked").then(() => true),
+      pending.then(() => false),
+    ]);
+    if (marked) await worker.call("release", { label: "compaction" });
+  }
+  const advanced = await pending;
+  await worker.call("release", { label: "S1" });
+  await worker.call("idle");
+  // A later run's own compaction may summarize once c1 moved on.
+  await worker.call("release", { label: "compaction" });
+  await worker.call("compactionsEnded");
+  const replayed = await advance(worker, "c1", failure.taskId);
+  const admits = await worker.call("admits", { conversation: "c1" });
+  if (!queued && admits) {
+    await worker.call("submit", { conversation: "c1", request: "D1" });
+    await worker.call("idle");
+  }
+  const state = await worker.call<Record<string, Receipt | null>>("state", {
+    requests: { c1: ["A1", "B1", "D1"], c2: ["S1"] },
+  });
+  return {
+    entered: [sibling, ...entered.toSorted()],
+    reason: failure.reason,
+    changed: changed.reason ?? changed.outcome,
+    untouched: untouched.compactions,
+    advanced: advanced.reason ?? advanced.outcome,
+    replayed: replayed.submissionId === advanced.submissionId ? replayed.outcome : "changed",
+    admits,
+    health: await worker.call("health"),
+    ...(await compactionsOf(worker)),
+    state: Object.fromEntries(
+      ["A1", "B1", "D1", "S1"].map((request) => [request, state[request]?.status ?? null]),
+    ),
+    requests: users(await trace(worker)),
+  };
+}
+
+/** c1 answered A0, then its run fails at `gate` while its background compaction is at its summary request, B1 kept. */
+async function failWhileCompacting(worker: Worker, gate = "A1", during?: () => Promise<unknown>) {
+  await worker.call("submit", { conversation: "c1", request: "A0" });
+  await worker.call("idle");
+  await worker.call("submit", { conversation: "c1", request: "A1" });
+  const entered = [(await worker.next("entered")).label, (await worker.next("entered")).label];
+  await during?.();
+  await worker.call("submit", { conversation: "c1", request: "B1" });
+  await worker.call("releaseToEnd", { conversation: "c1", label: gate });
+  const failure = await worker.call<{ taskId: number; reason: string }>("failure", {
+    conversation: "c1",
+  });
+  return { entered: entered.toSorted(), failure };
+}
+
+/**
+ * A Stop while c1's advance would end its background compaction acts at once: `before` the call nothing is aborted,
+ * `during` the abort the advance answers before waiting for the compaction to settle. B1 never starts.
+ */
+export async function compactionAdvanceStop(files: Files, timing: "before" | "during") {
+  await t3(files.intake, "establish", "established");
+  await using worker = await startWorker(files);
+  await open(worker, {
+    background: true,
+    signal: timing === "before" ? "honor" : "ignore",
+    gated: ["A1", "compaction"],
+    failing: ["A1"],
+  });
+  await worker.call("create", { name: "c1" });
+  await worker.call("resume");
+  const { failure } = await failWhileCompacting(worker);
+  const command = { conversation: "c1", taskId: failure.taskId };
+  type Seen = { outcome: Outcome; compactions: Compactions["compactions"] };
+  if (timing === "before") await t3(files.intake, "stop", "stop-1");
+  const pending = worker.call<Seen>("advanceSeen", command);
+  const marked =
+    timing === "during" &&
+    (await Promise.race([worker.call("abortMarked").then(() => true), pending.then(() => false)]));
+  if (marked) {
+    await t3(files.intake, "stop", "stop-1");
+    await worker.call("release", { label: "compaction" });
+  }
+  const seen = await pending;
+  if (marked) await worker.call("compactionsEnded");
+  await worker.call("idle");
+  const state = await worker.call<Record<string, Receipt | null>>("state", {
+    requests: { c1: ["A1", "B1"] },
+  });
+  return {
+    advanced: seen.outcome.reason ?? seen.outcome.outcome,
+    atAnswer: seen.compactions,
+    ...(await compactionsOf(worker)),
+    health: await worker.call("health"),
+    state: { A1: state.A1?.status, B1: state.B1?.status },
+    requests: users(await trace(worker)),
+  };
+}
+
+export const REFUSED_SHAPES = {
+  "tool-bearing": {
+    gate: "A1+tool",
+    options: {
+      tools: ["A1"],
+      replay: "unsafe",
+      gated: ["A1+tool", "compaction"],
+      failing: ["A1+tool"],
+    },
+  },
+  // A write with model content kept behind the run would land in later context.
+  "unsafe-context": {
+    gate: "A1",
+    note: true,
+    options: { gated: ["A1", "compaction"], failing: ["A1"] },
+  },
+  // c3's run was aborted while A1 ran, and T3 has not recorded that interruption yet.
+  "storage-held": {
+    gate: "A1",
+    interrupted: true,
+    options: { gated: ["A1", "compaction", "X"], failing: ["A1"] },
+  },
+} satisfies Record<
+  string,
+  { gate: string; note?: true; interrupted?: true; options: Record<string, unknown> }
+>;
+
+/** An advance its own checks refuse aborts nothing: c1's background compaction keeps summarizing. */
+export async function compactionAdvanceRefused(files: Files, shape: keyof typeof REFUSED_SHAPES) {
+  const {
+    gate,
+    options,
+    ...change
+  }: (typeof REFUSED_SHAPES)[keyof typeof REFUSED_SHAPES] & {
+    note?: true;
+    interrupted?: true;
+  } = REFUSED_SHAPES[shape];
+  await t3(files.intake, "establish", "established");
+  await using worker = await startWorker(files);
+  await open(worker, { background: true, signal: "honor", ...options });
+  for (const name of ["c1", "c3"]) await worker.call("create", { name });
+  await worker.call("resume");
+  const { entered, failure } = await failWhileCompacting(worker, gate, async () => {
+    if (change.note) await worker.call("note", { conversation: "c1", request: "N1", model: true });
+    if (!change.interrupted) return;
+    await worker.call("submit", { conversation: "c3", request: "X" });
+    await worker.next("entered");
+    await worker.call("abortConversation", { conversation: "c3" });
+  });
+  const advanced = await advance(worker, "c1", failure.taskId);
+  return {
+    entered,
+    advanced: advanced.reason ?? advanced.outcome,
+    ...(await compactionsOf(worker)),
+  };
+}
+
+/**
+ * Advances that wait while c1's compaction is live: on a Harness reopened `paused`, and for a `manual` compaction.
+ * Neither is aborted by the advance; once recovery or the person ends it, the advance places B1.
+ */
+export async function compactionAdvanceWaits(files: Files, shape: "paused" | "manual") {
+  await t3(files.intake, "establish", "established");
+  const conversations: Record<string, unknown> = {};
+  await using first = await startWorker(files);
+  await open(first, {
+    ...(shape === "paused" && { background: true }),
+    signal: "honor",
+    gated: ["A1", "compaction"],
+    failing: ["A1"],
+  });
+  conversations.c1 = await first.call("create", { name: "c1" });
+  await first.call("resume");
+  let failure: { taskId: number };
+  if (shape === "paused") {
+    ({ failure } = await failWhileCompacting(first));
+    await first.kill();
+  } else {
+    await first.call("submit", { conversation: "c1", request: "A0" });
+    await first.call("idle");
+    await first.call("submit", { conversation: "c1", request: "A1" });
+    await first.next("entered");
+    await first.call("submit", { conversation: "c1", request: "B1" });
+    await first.call("releaseToEnd", { conversation: "c1", label: "A1" });
+    failure = await first.call<{ taskId: number }>("failure", { conversation: "c1" });
+    await first.call("compact", { conversation: "c1" });
+    await first.next("entered");
+  }
+  await using second = shape === "paused" ? await startWorker(files) : undefined;
+  const worker = second ?? first;
+  if (second !== undefined) await open(second, { conversations });
+  const waited = await advance(worker, "c1", failure.taskId);
+  const detail = await worker.call<{ scheduling: string; tasks: unknown[] }>("detail", {
+    conversation: "c1",
+  });
+  const ended = shape === "paused" ? (await recover(worker)).tasks : await worker.call("abort");
+  if (second !== undefined) await second.call("resume");
+  const advanced = await advance(worker, "c1", failure.taskId);
+  await worker.call("idle");
+  const state = await worker.call<Record<string, Receipt | null>>("state", {
+    requests: { c1: ["A1", "B1"] },
+  });
+  return {
+    waited: waited.reason ?? waited.outcome,
+    detail: {
+      scheduling: detail.scheduling,
+      tasks: detail.tasks.map((task) => (task as unknown[]).slice(1)),
+    },
+    ended,
+    advanced: advanced.reason ?? advanced.outcome,
+    state: { A1: state.A1?.status, B1: state.B1?.status },
+    requests: users(await trace(worker)),
+  };
+}

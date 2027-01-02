@@ -136,17 +136,50 @@ const runtime = await offlineRuntime(
       });
     if (gated.has(label)) {
       emit({ event: "entered", label });
-      await gate(label).promise;
+      const signal = signals.get(context);
+      await Promise.race([gate(label).promise, ...(signal ? [abortOf(signal)] : [])]);
     }
     const reply = helpers.reply(
       toolCalling.has(label) ? helpers.call("fixture", { tag: label }) : `${label} answer`,
     );
+    if (retryable.has(label))
+      return { ...reply, stopReason: "error" as const, errorMessage: "503 overloaded" };
     return failing.has(label)
       ? { ...reply, stopReason: "error" as const, errorMessage: "synthetic failure" }
       : reply;
   }),
 );
 const { context } = runtime;
+// `honor`: a gated request also ends on its abort signal. `ignore`: the transport never passes that signal on.
+let signalMode: "honor" | "ignore" | undefined;
+const signals = new WeakMap<object, AbortSignal>();
+const abortOf = (signal: AbortSignal) =>
+  new Promise<void>((resolve) =>
+    signal.aborted ? resolve() : signal.addEventListener("abort", () => resolve(), { once: true }),
+  );
+const provider = runtime.options.models.getProvider(runtime.model.provider)!;
+const streamSimple = provider.streamSimple.bind(provider);
+provider.streamSimple = (model, transcript, options) => {
+  if (signalMode === undefined || options?.signal === undefined)
+    return streamSimple(model, transcript, options);
+  const { signal, ...rest } = options;
+  if (signalMode === "ignore") return streamSimple(model, transcript, rest);
+  signals.set(transcript, signal);
+  return streamSimple(model, transcript, options);
+};
+let retryable = new Set<string>();
+let refusals = 0;
+// Every compaction task this process saw, by ID, as its latest commit left it.
+const compactions = new Map<
+  number,
+  {
+    conversationId: number;
+    background: boolean;
+    status: string;
+    abortRequested: boolean;
+    outcome?: string;
+  }
+>();
 const EditDoc = defineDoc<{ edited?: number[] }>({
   kind: "local.edit",
   version: 1,
@@ -207,6 +240,8 @@ const handlers: Record<string, (command: Command) => unknown> = {
     failing = new Set(command.failing as string[]);
     toolCalling = new Set((command.tools ?? []) as string[]);
     toolGated = new Set((command.toolGated ?? []) as string[]);
+    retryable = new Set((command.retryable ?? []) as string[]);
+    if (command.signal !== undefined) signalMode = command.signal as "honor" | "ignore";
     if (command.afterRun)
       runtime.options.registry.install({
         name: "fixture-after-run",
@@ -252,6 +287,7 @@ const handlers: Record<string, (command: Command) => unknown> = {
     fenced.commit = async (batches, receive, commitContext) => {
       const result = await commit(batches, receive, commitContext);
       if (result.refused !== undefined) {
+        refusals++;
         emit({
           event: "refused",
           calls,
@@ -314,6 +350,22 @@ const handlers: Record<string, (command: Command) => unknown> = {
       },
       context,
     );
+    harness.observeCommits({
+      advance({ changes }) {
+        for (const change of changes)
+          if (change.type === "task" && change.value.kind === "pi.compaction") {
+            const { id, conversationId, background, state, abortRequested } = change.value;
+            compactions.set(id, {
+              conversationId,
+              background,
+              status: state.status,
+              abortRequested,
+              ...(state.status === "terminal" && { outcome: state.outcome.status }),
+            });
+          }
+      },
+      end() {},
+    });
     writer = {
       harness,
       storage: fenced,
@@ -436,6 +488,7 @@ const handlers: Record<string, (command: Command) => unknown> = {
     return tasks.map(({ record }) => String(record.id));
   },
   idle: () => open().waitForIdle(context),
+  abortConversation: (command) => conversation(command.conversation).abort(context),
   compact: async (command) => conversation(command.conversation).compact(undefined, context),
   /** A manual compaction run to its end: on a busy conversation its summary waits in the inbox as a queued write. */
   async compacted(command) {
@@ -736,6 +789,62 @@ const handlers: Record<string, (command: Command) => unknown> = {
     open().wake();
   },
   trace: () => ({ calls, requests, toolRuns, runReads }),
+  /** The compactions of `conversation` as [background, status, abort mark, outcome], and the store's refused commits. */
+  compactions: (command) => ({
+    compactions: [...compactions.values()]
+      .filter((task) => task.conversationId === conversation(command.conversation).id)
+      .map((task) => [task.background, task.status, task.abortRequested, task.outcome ?? null]),
+    refusals,
+  }),
+  /** Resolves once a live compaction carries its abort mark. */
+  async abortMarked() {
+    const marked = Promise.withResolvers<void>();
+    const observation = open().observeCommits({
+      advance({ changes }) {
+        for (const change of changes)
+          if (
+            change.type === "task" &&
+            change.value.kind === "pi.compaction" &&
+            change.value.abortRequested
+          )
+            marked.resolve();
+      },
+      end: () => marked.reject(new Error("Session ended before an abort mark")),
+    });
+    const { tasks } = await open().inspect(context);
+    if (tasks.some(({ record }) => record.kind === "pi.compaction" && record.abortRequested))
+      marked.resolve();
+    await marked.promise;
+    observation.detach();
+  },
+  /** Resolves once no compaction is live. */
+  async compactionsEnded() {
+    const ended = Promise.withResolvers<void>();
+    const live = () => [...compactions.values()].some((task) => task.status !== "terminal");
+    const observation = open().observeCommits({
+      advance() {
+        if (!live()) ended.resolve();
+      },
+      end: () => ended.reject(new Error("Session ended with a live compaction")),
+    });
+    if (!live()) ended.resolve();
+    await ended.promise;
+    observation.detach();
+  },
+  /** `advance`, with the compactions of its conversation as they stood when it answered. */
+  async advanceSeen(command) {
+    const outcome = await handlers.advance!(command);
+    return {
+      outcome,
+      compactions: ((await handlers.compactions!(command)) as { compactions: unknown }).compactions,
+    };
+  },
+  /** Whether the Session still commits: a failed one throws. */
+  async health() {
+    await open().commit(async () => {}, context);
+    const { scheduling, tasks } = await open().inspect(context);
+    return { scheduling, live: tasks.length };
+  },
   async state(command) {
     const requests = command.requests as Record<string, string[]>;
     const result: Record<string, unknown> = {};
