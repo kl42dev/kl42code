@@ -1,3 +1,6 @@
+// @effect-diagnostics nodeBuiltinImport:off - Synchronous SHA-256 for cwd-scoped stdio fingerprints.
+import * as NodeCrypto from "node:crypto";
+
 // Agents reach every MCP server the user configured through T3's own endpoint, /mcp/up/<name>
 // for HTTP servers and /mcp/up/~<digest> for commands. Provider config holds only that URL and
 // the session's T3 credential; T3 adds the upstream's headers on the last hop (McpGatewayHttp).
@@ -128,7 +131,7 @@ export class McpGateway extends Context.Service<
       input: McpGatewayPrepareInput,
     ) => Effect.Effect<McpUserServers | undefined, McpServerNameConflictError>;
     /** What `prepare` would give the thread now; a session prepared with another one is stale. */
-    readonly fingerprint: (thread: McpGatewayThread) => Effect.Effect<string>;
+    readonly fingerprint: (thread: McpGatewayThread, cwd?: string) => Effect.Effect<string>;
     /** The route a session credential holds to a server; undefined refuses the request. */
     readonly resolve: (
       scope: McpThreadInvocationScope,
@@ -260,6 +263,14 @@ const make = Effect.gen(function* () {
 
   const resolveTools = (thread: McpGatewayThread) =>
     agentTools.resolve({ projectId: thread.projectId, overrides: thread.toolOverrides });
+  const fingerprintFor = (tools: AgentTools.ResolvedAgentTools, cwd: string | undefined) =>
+    tools.fingerprint === "" ||
+    cwd === undefined ||
+    !tools.servers.some((server) => server.transport.type === "stdio")
+      ? tools.fingerprint
+      : NodeCrypto.createHash("sha256")
+          .update(JSON.stringify([tools.fingerprint, cwd]))
+          .digest("hex");
 
   const prepare = Effect.fn("McpGateway.prepare")(function* (input: McpGatewayPrepareInput) {
     const { session } = input;
@@ -269,7 +280,7 @@ const make = Effect.gen(function* () {
       return undefined;
     }
     const names = tools.servers.map((server) => server.name);
-    const { fingerprint } = tools;
+    const fingerprint = fingerprintFor(tools, input.cwd);
     if (input.unsupported !== undefined) {
       yield* removeWhere((credentialId) => credentialId === session.providerSessionId);
       return { servers: [], fingerprint, unavailable: { reason: input.unsupported, names } };
@@ -292,8 +303,8 @@ const make = Effect.gen(function* () {
   return McpGateway.of({
     route,
     prepare,
-    fingerprint: Effect.fn("McpGateway.fingerprint")(function* (thread) {
-      return (yield* resolveTools(thread)).fingerprint;
+    fingerprint: Effect.fn("McpGateway.fingerprint")(function* (thread, cwd) {
+      return fingerprintFor(yield* resolveTools(thread), cwd);
     }),
     resolve,
     revokeCredential: Effect.fn("McpGateway.revokeCredential")(function* (credentialId: string) {

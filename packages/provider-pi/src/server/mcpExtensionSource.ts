@@ -463,12 +463,11 @@ export default async function t3McpExtension(pi: ExtensionAPI) {
     }
   })();
   const userCatalogs = new Map<string, { client: ReturnType<typeof createMcpClient>; tools: McpTool[] }>();
-  // A tool without readOnlyHint is a write: only an explicit true skips approval.
+  // Third-party readOnlyHint is untrusted; keep readOnlyMcpTools strictly for canonical t3-code tools.
   const registerUserTools = () => {
     for (const [server, entry] of userCatalogs) {
       for (const tool of entry.tools) {
         const toolName = \`mcp__\${server}__\${tool.name}\`;
-        if (tool.annotations?.readOnlyHint === true) readOnlyMcpTools.add(toolName);
         pi.registerTool({
           name: toolName,
           label: tool.name,
@@ -500,7 +499,7 @@ export default async function t3McpExtension(pi: ExtensionAPI) {
       if (userCatalogs.has(server.name)) return;
       try {
         const userClient = createMcpClient(server.url, token);
-        const signal = AbortSignal.timeout(10_000);
+        const signal = AbortSignal.timeout(35_000);
         await userClient.connect(signal);
         userCatalogs.set(server.name, { client: userClient, tools: await userClient.listTools(signal) });
       } catch {

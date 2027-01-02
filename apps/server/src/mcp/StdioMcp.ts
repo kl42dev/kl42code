@@ -4,6 +4,7 @@ import type { McpServerTransport } from "@t3tools/contracts";
 import { signalProcessGroup } from "@t3tools/provider-core/server/processGroup";
 import * as Cause from "effect/Cause";
 import * as Effect from "effect/Effect";
+import * as Fiber from "effect/Fiber";
 import * as Option from "effect/Option";
 import * as Predicate from "effect/Predicate";
 import * as Queue from "effect/Queue";
@@ -214,6 +215,7 @@ export const makeSharedStdioRoute = Effect.fn("StdioMcp.makeSharedStdioRoute")(f
   const pages: Record<string, typeof fields.Type> = { ...saved?.pages };
   let live: Connection | undefined;
   let starting: Promise<Connection> | undefined;
+  let cancelStart: (() => void) | undefined;
   let disposed = false;
   let sequence = 0;
 
@@ -260,15 +262,23 @@ export const makeSharedStdioRoute = Effect.fn("StdioMcp.makeSharedStdioRoute")(f
 
   const launch = (initialize: typeof fields.Type) =>
     Effect.tryPromise({
-      try: async () => {
+      try: async (signal) => {
+        if (disposed || signal.aborted) throw new Error("MCP route closed");
         const connection = await options.connect(push);
+        if (disposed || signal.aborted) {
+          connection.close();
+          throw new Error("MCP route closed");
+        }
         try {
-          const reply = await connection.ask({
-            jsonrpc: "2.0",
-            id: `t3:init:${++sequence}`,
-            method: "initialize",
-            params: initialize,
-          });
+          const reply = await connection.ask(
+            {
+              jsonrpc: "2.0",
+              id: `t3:init:${++sequence}`,
+              method: "initialize",
+              params: initialize,
+            },
+            signal,
+          );
           if (!reply.result) throw new Error("MCP initialization failed");
           connection.send({ jsonrpc: "2.0", method: "notifications/initialized" });
           return { connection, result: reply.result };
@@ -287,19 +297,24 @@ export const makeSharedStdioRoute = Effect.fn("StdioMcp.makeSharedStdioRoute")(f
   const started = (initialize: typeof fields.Type): Promise<Connection> => {
     if (disposed) return Promise.reject(new Error("MCP route closed"));
     if (live && !live.closed) return Promise.resolve(live);
-    starting ??= Effect.runPromiseWith(context)(launch(initialize))
-      .then(({ connection, result }) => {
-        if (disposed) {
-          connection.close();
-          throw new Error("MCP route closed");
-        }
-        live = connection;
-        handshake = result;
-        return connection;
-      })
-      .finally(() => {
-        starting = undefined;
-      });
+    if (starting === undefined) {
+      const fiber = runFork(launch(initialize));
+      cancelStart = () => runFork(Fiber.interrupt(fiber));
+      starting = Effect.runPromiseWith(context)(Fiber.join(fiber))
+        .then(({ connection, result }) => {
+          if (disposed) {
+            connection.close();
+            throw new Error("MCP route closed");
+          }
+          live = connection;
+          handshake = result;
+          return connection;
+        })
+        .finally(() => {
+          cancelStart = undefined;
+          starting = undefined;
+        });
+    }
     return starting;
   };
 
@@ -469,6 +484,7 @@ export const makeSharedStdioRoute = Effect.fn("StdioMcp.makeSharedStdioRoute")(f
     }),
     close: () => {
       disposed = true;
+      cancelStart?.();
       live?.close();
       for (const client of clients.values()) Queue.endUnsafe(client.events);
       clients.clear();

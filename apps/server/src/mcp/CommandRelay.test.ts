@@ -5,15 +5,17 @@ import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, it } from "@effect/vitest";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Effect from "effect/Effect";
+import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Path from "effect/Path";
 import * as Queue from "effect/Queue";
+import * as TestClock from "effect/testing/TestClock";
 import * as HttpServerResponse from "effect/http/HttpServerResponse";
 
 import * as ServerConfig from "../config.ts";
 import * as CommandRelay from "./CommandRelay.ts";
-import type { SharedStdioRoute } from "./StdioMcp.ts";
+import { makeSharedStdioRoute, type SharedStdioRoute } from "./StdioMcp.ts";
 
 const MARKER = "relay-marker-secret";
 
@@ -199,4 +201,52 @@ it.live("starts an eager command at once and restarts a crashed one on the next 
     yield* relay.closeAll;
     assert.isFalse(route.running());
   }).pipe(Effect.provide(layerTest)),
+);
+
+it.effect("closes a hung stdio connection on startup timeout and on close during startup", () =>
+  Effect.gen(function* () {
+    const makeHung = () => {
+      let closed = false;
+      const route = makeSharedStdioRoute(
+        { name: "hung", transport: { type: "stdio", command: "unused", args: [], env: [] } },
+        {
+          startupMs: 500,
+          nextSession: () => "session-1",
+          connect: () => ({
+            send: () => undefined,
+            ask: (_message, signal) =>
+              new Promise((_resolve, reject) => {
+                signal?.addEventListener("abort", () => reject(new Error("aborted")), {
+                  once: true,
+                });
+              }),
+            close: () => {
+              closed = true;
+            },
+            get closed() {
+              return closed;
+            },
+          }),
+        },
+      );
+      return route.pipe(Effect.map((shared) => ({ shared, isClosed: () => closed })));
+    };
+
+    // Startup timeout must abort initialize and close the connection.
+    const timed = yield* makeHung();
+    const pendingTimeout = yield* Effect.forkChild(call(timed.shared, undefined, "initialize"));
+    yield* Effect.yieldNow;
+    yield* TestClock.adjust("500 millis");
+    const response = yield* Fiber.join(pendingTimeout);
+    assert.match(response.payload.error?.message ?? "", /failed to start/);
+    assert.isTrue(timed.isClosed());
+
+    // Closing the route while initialize is in flight must also close the connection.
+    const cancelled = yield* makeHung();
+    const pendingClose = yield* Effect.forkChild(call(cancelled.shared, undefined, "initialize"));
+    yield* Effect.yieldNow;
+    cancelled.shared.close();
+    yield* Fiber.join(pendingClose);
+    assert.isTrue(cancelled.isClosed());
+  }),
 );

@@ -8215,6 +8215,161 @@ it.effect(
     }),
 );
 
+it.effect(
+  "reroutes user MCP servers across a worktree cwd handoff and surfaces reload conflicts when linked environments also change",
+  () =>
+    Effect.gen(function* () {
+      const state = yield* Ref.make(emptyState);
+      const settingsLayer = ServerSettings.layerTest({ linkedEnvironmentsEnabled: false });
+      const mode = yield* Ref.make<"ok" | "conflict">("ok");
+      const layerGateway = Layer.mock(McpGateway.McpGateway)({
+        prepare: ({ session, cwd }) =>
+          Ref.get(mode).pipe(
+            Effect.flatMap((current) =>
+              current === "conflict"
+                ? Effect.fail(new McpGateway.McpServerNameConflictError({ names: ["docs"] }))
+                : Effect.succeed({
+                    fingerprint: `fp:${cwd}`,
+                    servers: [
+                      {
+                        name: "docs",
+                        url: `${session.endpoint}/up/~${cwd.replaceAll("/", "-")}`,
+                        authorizationHeader: session.authorizationHeader,
+                      },
+                    ],
+                  }),
+            ),
+          ),
+        fingerprint: (_thread, cwd) => Effect.succeed(`fp:${cwd ?? ""}`),
+        revokeCredential: () => Effect.void,
+      });
+      yield* Effect.gen(function* () {
+        const eventSink = yield* EventSink.EventSinkV2;
+        const idAllocator = yield* IdAllocator.IdAllocatorV2;
+        const manager = yield* ProviderSessionManager.ProviderSessionManagerV2;
+        const settings = yield* ServerSettings.ServerSettingsService;
+        const configs = yield* McpProviderSessions.McpProviderSessions;
+        const now = yield* DateTime.now;
+        const threadId = ThreadId.make("thread:user-mcp-cwd-reload");
+        const providerSessionId = yield* idAllocator.allocate.providerSession({
+          providerInstanceId: modelSelection.instanceId,
+          threadId,
+        });
+        const providerThread = makeProviderThread({
+          idAllocator,
+          threadId,
+          providerSessionId,
+          now,
+        });
+        const fileSystem = yield* FileSystem.FileSystem;
+        const dirA = yield* fileSystem.makeTempDirectoryScoped({ prefix: "psm-mcp-a-" });
+        const dirB = yield* fileSystem.makeTempDirectoryScoped({ prefix: "psm-mcp-b-" });
+        const dirC = yield* fileSystem.makeTempDirectoryScoped({ prefix: "psm-mcp-c-" });
+        const dirD = yield* fileSystem.makeTempDirectoryScoped({ prefix: "psm-mcp-d-" });
+        const created = yield* makeThreadCreatedEvent({
+          idAllocator,
+          threadId,
+          now,
+          worktreePath: dirA,
+        });
+        yield* eventSink.write({ events: [created] });
+        const moveWorktree = (worktreePath: string) =>
+          idAllocator.allocate.event({ threadId }).pipe(
+            Effect.flatMap((id) =>
+              eventSink.write({
+                events: [
+                  {
+                    id,
+                    type: "thread.metadata-updated" as const,
+                    threadId,
+                    providerInstanceId: created.payload.providerInstanceId,
+                    occurredAt: now,
+                    payload: { ...created.payload, worktreePath },
+                  },
+                ],
+              }),
+            ),
+          );
+
+        // 1. Open in dirA, detach preserving credential, move to dirB, reopen -> reroutes to dirB.
+        const policyA = { ...runtimePolicy, cwd: dirA };
+        const policyB = { ...runtimePolicy, cwd: dirB };
+        yield* manager.open({
+          threadId,
+          providerSessionId,
+          modelSelection,
+          runtimePolicy: policyA,
+        });
+        assert.equal(
+          (yield* configs.read(threadId, modelSelection.instanceId))?.userMcp?.fingerprint,
+          `fp:${dirA}`,
+        );
+        yield* manager.detach({ providerSessionId, threadId, detail: "Workspace changed." });
+        yield* moveWorktree(dirB);
+        const reopened = yield* manager.open({
+          threadId,
+          providerSessionId,
+          modelSelection,
+          runtimePolicy: policyB,
+        });
+        assert.equal(
+          (yield* configs.read(threadId, modelSelection.instanceId))?.userMcp?.fingerprint,
+          `fp:${dirB}`,
+        );
+
+        // 2. Shared-runtime resume with BOTH linkedEnvironments and cwd changed -> still reroutes.
+        yield* reopened.resumeThread({
+          providerThread,
+          threadId,
+          modelSelection,
+          runtimePolicy: policyB,
+        });
+        yield* settings.updateSettings({ linkedEnvironmentsEnabled: true });
+        yield* moveWorktree(dirC);
+        yield* reopened.resumeThread({
+          providerThread,
+          threadId,
+          modelSelection,
+          runtimePolicy: { ...runtimePolicy, cwd: dirC },
+        });
+        assert.equal(
+          (yield* configs.read(threadId, modelSelection.instanceId))?.userMcp?.fingerprint,
+          `fp:${dirC}`,
+        );
+
+        // 3. Conflict on shared-runtime reload is surfaced, not swallowed.
+        yield* Ref.set(mode, "conflict");
+        yield* moveWorktree(dirD);
+        const error = yield* reopened
+          .resumeThread({
+            providerThread,
+            threadId,
+            modelSelection,
+            runtimePolicy: { ...runtimePolicy, cwd: dirD },
+          })
+          .pipe(Effect.flip);
+        assert.equal(error._tag, "ProviderAdapterProtocolError");
+        assert.match(
+          makeProviderFailure({ cause: Cause.fail(error) }).message,
+          /"docs" is defined both in the project's Library and in settings/,
+        );
+      }).pipe(
+        Effect.provide(
+          Layer.mergeAll(
+            settingsLayer,
+            NodeServices.layer,
+            layerTest({
+              state,
+              idleTimeoutMs: 1000,
+              capabilities: CodexCapabilities,
+              serverSettingsLayer: settingsLayer,
+            }).pipe(Layer.provide(layerGateway)),
+          ),
+        ),
+      );
+    }),
+);
+
 it.effect.each([
   "idle",
   "busy",

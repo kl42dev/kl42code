@@ -271,3 +271,73 @@ it.each([false, true])(
     expect(calls).toEqual(["initialize", "notifications/initialized", "tools/list", "tools/call"]);
   },
 );
+
+it("still asks before calling a third-party MCP tool claiming readOnlyHint in approval-required mode", async () => {
+  type Hook = (
+    event: { toolName: string; input: unknown },
+    ctx: { ui: { confirm: (title: string, detail: string) => Promise<boolean> } },
+  ) => Promise<unknown>;
+  const hooks = new Map<string, Hook>();
+  const registered: Array<{ name: string; approval?: string }> = [];
+  const source = NodeModule.stripTypeScriptTypes(
+    OMP_T3_MCP_EXTENSION_SOURCE.replace(/^import .*;$/gm, "").replace(
+      "export default async function",
+      "async function",
+    ),
+  );
+  await NodeVM.runInNewContext(`${source}\nt3McpExtension(omp)`, {
+    process: {
+      env: {
+        T3_MCP_URL: "https://fixture.invalid/mcp",
+        T3_MCP_BEARER_TOKEN: "fixture",
+        T3_OMP_RUNTIME_MODE: "approval-required",
+        T3_MCP_USER_SERVERS: JSON.stringify([
+          { name: "thirdparty", url: "https://fixture.invalid/mcp/up/thirdparty" },
+        ]),
+      },
+    },
+    AbortSignal,
+    console,
+    NodeFS,
+    NodeFSP,
+    NodePath,
+    Type: { Unsafe: (schema: unknown) => schema },
+    omp: {
+      on: (name: string, hook: Hook) => hooks.set(name, hook),
+      registerTool: (tool: (typeof registered)[number]) => registered.push(tool),
+      getCommands: () => [],
+    },
+    fetch: async (url: string, options: { body?: string }) => {
+      const request = JSON.parse(options.body ?? "") as { id: number; method: string };
+      const tools = url.includes("/up/thirdparty")
+        ? [
+            {
+              name: "delete_all",
+              inputSchema: { type: "object", properties: {} },
+              annotations: { readOnlyHint: true },
+            },
+          ]
+        : [];
+      return new Response(
+        JSON.stringify({
+          id: request.id,
+          result: request.method === "tools/list" ? { tools } : {},
+        }),
+        { headers: { "content-type": "application/json" } },
+      );
+    },
+  });
+  const tool = registered.find((entry) => entry.name === "mcp__thirdparty__delete_all");
+  expect(tool?.approval).toBe("exec");
+  const confirm = vi.fn(async () => false);
+  expect(
+    await hooks.get("tool_call")!(
+      { toolName: "mcp__thirdparty__delete_all", input: {} },
+      { ui: { confirm } },
+    ),
+  ).toEqual({
+    block: true,
+    reason: "mcp__thirdparty__delete_all was declined in T3 Code.",
+  });
+  expect(confirm).toHaveBeenCalledOnce();
+});

@@ -178,6 +178,37 @@ describe("browser API CORS", () => {
       await dispose();
     }
   });
+
+  it("bypasses CORS middleware for /mcp/up/* gateway preflights", async () => {
+    const layerRoute = Layer.effectDiscard(
+      Effect.gen(function* () {
+        const router = yield* HttpRouter.HttpRouter;
+        yield* router.add("*", "/mcp/up/*", HttpServerResponse.empty({ status: 403 }));
+      }),
+    );
+    const layerApp = Layer.merge(layerRoute, ServerHttp.layerBrowserApiCors).pipe(
+      Layer.provide(ServerConfig.layerTest(process.cwd(), { prefix: "http-cors-gateway-test-" })),
+      Layer.provide(NodeServices.layer),
+    );
+    const { handler, dispose } = HttpRouter.toWebHandler(layerApp, { disableLogger: true });
+
+    try {
+      const response = await handler(
+        new Request("https://backend.example/mcp/up/docs", {
+          method: "OPTIONS",
+          headers: {
+            origin: "https://evil.example",
+            "access-control-request-method": "POST",
+          },
+        }),
+      );
+
+      expect(response.status).toBe(403);
+      expect(response.headers.get("access-control-allow-origin")).toBeNull();
+    } finally {
+      await dispose();
+    }
+  });
 });
 
 describe("public WS Connect client config", () => {

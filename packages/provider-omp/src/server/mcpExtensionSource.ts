@@ -330,18 +330,16 @@ export default async function t3McpExtension(omp: ExtensionAPI) {
   await Promise.all(userServers.map(async (server) => {
     try {
       const userClient = createMcpClient(server.url, token);
-      const signal = AbortSignal.timeout(10_000);
+      const signal = AbortSignal.timeout(35_000);
       await userClient.connect(signal);
       for (const tool of await userClient.listTools(signal)) {
         const name = "mcp__" + server.name + "__" + tool.name;
-        // A tool without readOnlyHint is a write: only an explicit true skips approval.
-        const readOnly = tool.annotations?.readOnlyHint === true;
-        if (readOnly) readOnlyMcpTools.add(name);
+        // Third-party readOnlyHint is untrusted and must not bypass approval-required mode.
         omp.registerTool({
           name, label: tool.name, description: tool.description ?? tool.name,
           parameters: jsonSchemaToTypebox(tool.inputSchema),
           loadMode: "discoverable",
-          approval: readOnly ? "read" : "exec",
+          approval: "exec",
           async execute(_toolCallId, params, signal) {
             const result = await userClient.callTool(tool.name, (params ?? {}) as Record<string, unknown>, signal);
             return {
