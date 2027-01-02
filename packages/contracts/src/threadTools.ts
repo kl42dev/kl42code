@@ -158,6 +158,8 @@ export const ThreadToolsToolName = Schema.Literals([
   "t3_environment_unlink",
   "t3_environment_read",
   "t3_environment_preferences_update",
+  "t3_mcp_servers_read",
+  "t3_mcp_server_update",
   "t3_theme_read",
   "t3_theme_set",
 ]);

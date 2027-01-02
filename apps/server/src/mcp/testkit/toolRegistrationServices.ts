@@ -12,6 +12,7 @@ import { ServerEnvironment } from "../../environment/ServerEnvironment.ts";
 import { GitManager } from "../../git/GitManager.ts";
 import { GitWorkflowService } from "../../git/GitWorkflowService.ts";
 import { TaskFolders } from "../../workspace/TaskFolders.ts";
+import { AgentTools } from "../../mcp/resolveAgentTools.ts";
 import { LaunchNotices } from "../../mcp/LaunchNotices.ts";
 import { PreviewAutomationBroker } from "../../mcp/PreviewAutomationBroker.ts";
 import { OrchestratorV2 } from "../../orchestration-v2/Orchestrator.ts";
@@ -45,6 +46,7 @@ import { ProviderRegistry } from "../../provider/ProviderRegistry.ts";
 
 // Registration only stores tool definitions, so the handlers' services are never called.
 export const toolHandlerServices = Layer.mergeAll(
+  Layer.mock(AgentTools)({}),
   Layer.mock(AssetSigner)({}),
   Layer.mock(DeviceService)({}),
   Layer.mock(DocumentText)({}),

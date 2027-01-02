@@ -1,5 +1,6 @@
 import { ActivePromptSkillNames, StoredActivePromptSkills } from "./activePrompts.ts";
 import {
+  EagerMcpServersPatch,
   McpServerName,
   McpServerProjectOverridesPatch,
   mcpServerRefusalMessage,
@@ -2373,7 +2374,13 @@ export const ServerSettingsPatch = Schema.Struct({
   ),
 
   mcpServers: Schema.optionalKey(McpServersPatch),
+  /** Changes single MCP servers on a project without replacing its other overrides. */
+  projectMcpServersPatch: Schema.optionalKey(
+    Schema.Record(ProjectId, McpServerProjectOverridesPatch),
+  ),
+  /** Replaces the whole list; `eagerMcpServersPatch` changes single servers. */
   eagerMcpServers: Schema.optionalKey(Schema.Array(McpServerName)),
+  eagerMcpServersPatch: Schema.optionalKey(EagerMcpServersPatch),
 
   offerChat: Schema.optionalKey(Schema.Boolean),
 });
@@ -2413,11 +2420,16 @@ export function requiredScopesForServerSettingsPatch(
       changesSettings = true;
     }
   }
-  const projectMcpServers = Object.values(patch.projectSettingsOverrides ?? {}).map(
-    (overrides) => overrides?.mcpServers,
-  );
+  const projectMcpServers = [
+    ...Object.values(patch.projectSettingsOverrides ?? {}).map(
+      (overrides) => overrides?.mcpServers,
+    ),
+    ...Object.values(patch.projectMcpServersPatch ?? {}),
+  ];
   if ([patch.mcpServers, ...projectMcpServers].some(definesMcpServers)) changesProviders = true;
-  if (patch.eagerMcpServers !== undefined) changesProviders = true;
+  if (patch.eagerMcpServers !== undefined || patch.eagerMcpServersPatch !== undefined) {
+    changesProviders = true;
+  }
   // A reference can name any secret the store holds; choosing where one goes is provider authority.
   if (containsSecretReference(patch)) changesProviders = true;
   // Removing a secret provider also clears the settings fields that read from it.

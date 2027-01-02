@@ -612,6 +612,25 @@ describe("scoped settings writes", () => {
     ).toEqual({ projectSettingsOverrides: { [projectId]: null } });
   });
 
+  it("clears a project's last setting beside its MCP servers when it inherits again", () => {
+    const withServers = environment("Server", {
+      settings: {
+        projectSettingsOverrides: {
+          [projectId]: {
+            defaultThreadEnvMode: "worktree",
+            mcpServers: { docs: { enabled: false } },
+          },
+        },
+      },
+    });
+    expect(
+      planScopedSettingsPatch(checkout, [laptop, withServers], { defaultThreadEnvMode: null })
+        .serverWrites[0]?.patch,
+    ).toEqual({
+      projectSettingsOverrides: { [projectId]: { mcpServers: { docs: { enabled: false } } } },
+    });
+  });
+
   it("never substitutes an environment-default write for an invalid scope", () => {
     const scope = resolveSettingsScope({ machine: "removed" }, [group], environments);
     const plan = planScopedSettingsPatch(scope, environments, { enableAgentBrowserAccess: false });

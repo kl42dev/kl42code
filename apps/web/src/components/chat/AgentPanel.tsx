@@ -40,6 +40,7 @@ import {
 } from "./AgentTasksSection";
 import { DirectAgentToolsSection, LinkedAgentToolsSection } from "./AgentToolsSection";
 import { ContextPolicySection } from "./ContextPolicyControls";
+import { ThreadMcpServersSection } from "./ThreadMcpServersSection";
 import { UsageMeter } from "./UsageMeter";
 
 export interface AgentPanelProps {
@@ -252,7 +253,12 @@ function DirectAgentMetaSection(
       panel={panel}
       canEditContextPolicy={contextPolicyActions.canEdit}
       onSaveContextPolicy={contextPolicyActions.savePolicy}
-      toolsSection={<DirectAgentToolsSection threadRef={props.threadRef} />}
+      toolsSection={
+        <>
+          <ThreadMcpServersSection threadRef={props.threadRef} />
+          <DirectAgentToolsSection threadRef={props.threadRef} />
+        </>
+      }
       compactAction={
         compaction === "hidden" ? null : (
           <Button

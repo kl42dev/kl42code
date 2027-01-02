@@ -208,6 +208,8 @@ const groups = {
   environment: [
     descriptor("t3_environment_read", "read", "none"),
     descriptor("t3_environment_preferences_update", "write", "resource", live, mode, origin),
+    descriptor("t3_mcp_servers_read", "read", "none"),
+    descriptor("t3_mcp_server_update", "write", "resource", live, mode, origin),
     descriptor("t3_theme_read", "read", "none"),
     descriptor("t3_theme_set", "write", "resource", live, mode),
   ],

@@ -98,7 +98,12 @@ const makeHandler = Effect.gen(function* () {
       if ((yield* agentTools.withheld) !== undefined) return false;
       const current = yield* settings.getSettings;
       const thread = yield* projections.findThread(threadId);
-      return gatewayStillAllows(current, thread?.deletedAt === null ? thread : null, routed);
+      return gatewayStillAllows(
+        current,
+        thread?.deletedAt === null ? thread : null,
+        routed,
+        settings.managedPolicy,
+      );
     },
     (effect) => effect.pipe(Effect.orElseSucceed(() => false)),
   );

@@ -19,7 +19,14 @@ import {
   selectAgentPanelThreadCosts,
   type AgentPanelConfig,
 } from "@t3tools/client-runtime/state/threads";
-import type { CommandId, ScopedThreadRef, ThreadContextPolicy } from "@t3tools/contracts";
+import {
+  canSwitchThreadTools,
+  threadMcpServerPatch,
+  threadMcpServers,
+  threadMcpServersOffReason,
+  type ThreadMcpServer,
+} from "@t3tools/client-runtime/tools-settings";
+import { CommandId, type ScopedThreadRef, type ThreadContextPolicy } from "@t3tools/contracts";
 import { Atom } from "effect/reactivity";
 import { msg } from "gt-react";
 
@@ -34,6 +41,7 @@ import {
   rightPanelHostRef,
   useRightPanelStore,
 } from "../../rightPanelStore";
+import { randomUUID } from "../../lib/utils";
 import { connectionAtomRuntime } from "../../connection/runtime";
 import { m } from "../../i18n/messages";
 import {
@@ -42,6 +50,8 @@ import {
   useThreadSynchronized,
 } from "../../state/entities";
 import { orchestrationEnvironment } from "../../state/orchestration";
+import { useIsTeamShare } from "../../state/presentation";
+import { useEnvironmentQuery } from "../../state/query";
 import { peerLinkEnvironment } from "../../state/peerLinks";
 import { serverEnvironment } from "../../state/server";
 import { environmentSession } from "../../state/session";
@@ -229,6 +239,74 @@ export function useWebContextPolicyActions(
     return { ok: true };
   };
   return { canEdit, savePolicy };
+}
+
+const TOOL_OVERRIDES_PERMISSION_PROBE = { type: "thread.tool-overrides.set" } as const;
+
+export type ThreadMcpServersView =
+  | { readonly kind: "disabled"; readonly reason: string }
+  | {
+      readonly kind: "servers";
+      readonly servers: ReadonlyArray<ThreadMcpServer>;
+      readonly canEdit: boolean;
+      /** The thread is working, so a switch has to wait. */
+      readonly busy: boolean;
+      /** Resolves to what went wrong, or null once saved. */
+      readonly switchServer: (server: ThreadMcpServer, enabled: boolean) => Promise<string | null>;
+    };
+
+/** The MCP servers this thread's sessions get, or null where there is nothing to show. */
+export function useThreadMcpServers(
+  threadRef: ScopedThreadRef,
+  supported: boolean,
+): ThreadMcpServersView | null {
+  const { environmentId, threadId } = threadRef;
+  const isTeamShare = useIsTeamShare(environmentId);
+  const projection = useQuietThreadProjection(threadRef)?.projection ?? null;
+  const enabled = supported && !isTeamShare && projection !== null;
+  const permitted = useAtomValue(
+    orchestrationEnvironment.v2.dispatchCommand.permissionAtom(
+      enabled ? environmentId : null,
+      TOOL_OVERRIDES_PERMISSION_PROBE,
+    ),
+  );
+  const list = useEnvironmentQuery(
+    enabled ? serverEnvironment.agentTools({ environmentId, input: { threadId } }) : null,
+  );
+  const dispatchCommand = useAtomCommand(orchestrationEnvironment.v2.dispatchCommand, {
+    reportFailure: false,
+  });
+  if (!supported) return null;
+  const offReason = threadMcpServersOffReason(isTeamShare, list.data);
+  if (offReason !== undefined) return { kind: "disabled", reason: offReason };
+  if (!enabled || list.data === null) return null;
+  const servers = threadMcpServers(list.data, projection.thread.toolOverrides);
+  if (servers.length === 0) return null;
+  return {
+    kind: "servers",
+    servers,
+    canEdit: permitted,
+    busy: !canSwitchThreadTools(projection),
+    switchServer: async (server, next) => {
+      const result = await dispatchCommand({
+        environmentId,
+        input: {
+          type: "thread.tool-overrides.set",
+          commandId: CommandId.make(randomUUID()),
+          threadId,
+          toolOverridesPatch: threadMcpServerPatch(server, next),
+        },
+      });
+      if (result._tag === "Success") {
+        list.refresh();
+        return null;
+      }
+      return isAtomCommandInterrupted(result)
+        ? null
+        : (thrownErrorMessage(squashAtomCommandFailure(result), m) ??
+            m(msg("Could not switch the MCP server.")));
+    },
+  };
 }
 
 export function useLinkedAgentTools(

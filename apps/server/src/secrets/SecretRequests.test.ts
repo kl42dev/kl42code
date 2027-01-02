@@ -364,6 +364,28 @@ it.effect("two concurrent uses of one ref hand the value out once", () =>
   ),
 );
 
+it.effect("a batch with a ref that can't be used, or one ref twice, uses none of them", () =>
+  withService(({ service }) =>
+    Effect.gen(function* () {
+      yield* service.answer({
+        threadId,
+        turnItemId,
+        answer: { type: "save", secret: "ghp_secret" },
+      });
+      const ref = Option.getOrThrow(yield* service.savedRef({ threadId, turnItemId }));
+      for (const refs of [
+        [ref, SecretRef.make(ref.replace(/.$/, (last) => (last === "0" ? "1" : "0")))],
+        [ref, ref],
+      ]) {
+        yield* service.consumeAll({ refs, projectId }).pipe(Effect.flip);
+      }
+      assert.deepEqual(yield* service.consumeAll({ refs: [ref], projectId }), ["ghp_secret"]);
+      const again = yield* service.consumeAll({ refs: [ref], projectId }).pipe(Effect.flip);
+      assert.equal(again.reason, "ref_unavailable");
+    }),
+  ),
+);
+
 it.effect("a save that loses to the card closing deletes the value and says so", () =>
   withService(
     ({ service, stored }) =>

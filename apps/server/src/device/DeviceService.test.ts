@@ -543,6 +543,7 @@ const fixture = Effect.fn("fixture")(function* (
       ServerSettings.ServerSettingsService.of({
         updateProviderInstance: () => Effect.die("Unexpected provider mutation"),
         updateGatewayPreset: () => Effect.die("Unexpected gateway mutation"),
+        updateMcpServer: () => Effect.die("Unexpected MCP server mutation"),
         withSettingsSnapshot: (use) => Effect.flatMap(Ref.get(settings), use),
         start: Effect.void,
         ready: Effect.void,

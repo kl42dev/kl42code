@@ -442,6 +442,18 @@ describe("resolveWorktreeCleanup", () => {
     });
     expect(resolveWorktreeCleanup(reset, projectId)).toEqual(inherited);
   });
+  it("clears a project's last setting beside its MCP servers", () => {
+    const mcpServers = { docs: { enabled: false } };
+    const settings = applyServerSettingsPatch(DEFAULT_SERVER_SETTINGS, {
+      projectSettingsOverrides: { [projectId]: { defaultAutoPull: true, mcpServers } },
+    });
+    const cleared = applyServerSettingsPatch(settings, {
+      projectSettingsOverrides: {
+        [projectId]: clearProjectSettingsOverrides(settings, projectId, ["defaultAutoPull"]),
+      },
+    });
+    expect(cleared.projectSettingsOverrides[projectId]).toEqual({ mcpServers });
+  });
   it("completes partial machine custom rules and preserves them across edits", () => {
     const initial = applyServerSettingsPatch(DEFAULT_SERVER_SETTINGS, {
       storageCleanup: { worktreeAfterDays: 8, worktreeSettledAfterDays: 0, worktreeOnDelete: true },

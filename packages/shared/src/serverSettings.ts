@@ -284,6 +284,49 @@ function mergeProjectMcpServersPatch(
   return Object.fromEntries(next);
 }
 
+const mergeEagerMcpServersPatch = (
+  current: ReadonlyArray<string>,
+  patch: Readonly<Record<string, boolean>>,
+): ReadonlyArray<string> => [
+  ...current.filter((name) => !Object.hasOwn(patch, name) || patch[name]),
+  ...Object.keys(patch).filter((name) => patch[name] && !current.includes(name)),
+];
+
+/**
+ * One server set (`null` removes it) on the environment, or on `projectId` with its other overrides
+ * kept. `eager` is stored with a project's own server and in `eagerMcpServers` for the environment's.
+ */
+export function setMcpServer(
+  settings: ServerSettings,
+  projectId: ProjectId | undefined,
+  name: string,
+  server: McpServerProjectOverride | null,
+): ServerSettings {
+  if (projectId === undefined) {
+    const eager = server === null ? false : server.eager;
+    return {
+      ...settings,
+      mcpServers: mergeMcpServersPatch(settings.mcpServers, { [name]: server }),
+      eagerMcpServers: mergeEagerMcpServersPatch(
+        settings.eagerMcpServers,
+        eager === undefined ? {} : { [name]: eager },
+      ),
+    };
+  }
+  const { mcpServers = {}, ...others } = settings.projectSettingsOverrides[projectId] ?? {};
+  const merged = mergeProjectMcpServersPatch(mcpServers, { [name]: server });
+  return {
+    ...settings,
+    projectSettingsOverrides: {
+      ...settings.projectSettingsOverrides,
+      [projectId]: {
+        ...others,
+        ...(Object.keys(merged).length === 0 ? {} : { mcpServers: merged }),
+      },
+    },
+  };
+}
+
 // Secret persistence keys tokens by trimmed, lowercased host, so merge on the same key.
 const byHost = (tokens: unknown) =>
   Object.fromEntries(
@@ -348,6 +391,21 @@ function mergeProjectSettingsOverridesPatch(
         ? {}
         : { providerInstances: storedProviderInstances }),
     });
+  }
+  return Object.fromEntries(next);
+}
+
+function mergeProjectMcpServersOverridesPatch(
+  current: Readonly<Record<string, ProjectSettingsOverrides>>,
+  patch: Readonly<Record<string, McpServerProjectOverridesPatch>>,
+): Record<string, ProjectSettingsOverrides> {
+  const next = new Map(Object.entries(current));
+  for (const [projectId, serversPatch] of Object.entries(patch)) {
+    const stored = next.get(projectId);
+    const { mcpServers: _replaced, ...others } = stored ?? {};
+    const mcpServers = mergeProjectMcpServersPatch(stored?.mcpServers ?? {}, serversPatch);
+    const keptMcpServers = Object.keys(mcpServers).length === 0 ? {} : { mcpServers };
+    next.set(projectId, { ...others, ...keptMcpServers });
   }
   return Object.fromEntries(next);
 }
@@ -467,6 +525,8 @@ export function applyServerSettingsPatch(
     usagePriceOverrides: usagePriceOverridesPatch,
     usageModelAliases: usageModelAliasesPatch,
     mcpServers: mcpServersPatch,
+    projectMcpServersPatch,
+    eagerMcpServersPatch,
     // Entry replacement: deepMerge would keep keys the client meant to clear.
     projectSettingsOverrides: projectSettingsOverridesPatch,
     // Only the server can apply this patch and stamp a revision.
@@ -650,14 +710,22 @@ export function applyServerSettingsPatch(
           },
         }
       : {}),
-    ...(projectSettingsOverridesPatch !== undefined
+    ...(projectSettingsOverridesPatch !== undefined || projectMcpServersPatch !== undefined
       ? {
           projectSettingsOverrides: Object.fromEntries(
             Object.entries(
-              mergeProjectSettingsOverridesPatch(
-                current.projectSettingsOverrides,
-                projectSettingsOverridesPatch,
-              ),
+              (() => {
+                const afterEntries =
+                  projectSettingsOverridesPatch !== undefined
+                    ? mergeProjectSettingsOverridesPatch(
+                        current.projectSettingsOverrides,
+                        projectSettingsOverridesPatch,
+                      )
+                    : current.projectSettingsOverrides;
+                return projectMcpServersPatch !== undefined
+                  ? mergeProjectMcpServersOverridesPatch(afterEntries, projectMcpServersPatch)
+                  : afterEntries;
+              })(),
             ).filter(([, entry]) => Object.values(entry).some((value) => value !== undefined)),
           ),
         }
@@ -677,7 +745,14 @@ export function applyServerSettingsPatch(
     ...(mcpServersPatch !== undefined
       ? { mcpServers: mergeMcpServersPatch(current.mcpServers, mcpServersPatch) }
       : {}),
-    ...(patch.eagerMcpServers !== undefined ? { eagerMcpServers: patch.eagerMcpServers } : {}),
+    ...(patch.eagerMcpServers !== undefined || eagerMcpServersPatch !== undefined
+      ? {
+          eagerMcpServers: mergeEagerMcpServersPatch(
+            patch.eagerMcpServers ?? current.eagerMcpServers,
+            eagerMcpServersPatch ?? {},
+          ),
+        }
+      : {}),
     ...(usageLimitSourcesPatch !== undefined
       ? {
           usageLimitSources: mergeSettingsEntries(

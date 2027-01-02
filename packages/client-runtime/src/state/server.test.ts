@@ -2634,3 +2634,99 @@ describe("resource telemetry history", () => {
       }),
   );
 });
+
+describe("agentTools", () => {
+  it.effect.each([
+    {
+      label: "authorizes when session has orchestration:read",
+      scopes: [AuthOrchestrationReadScope],
+    },
+    { label: "denies without calling the wire when orchestration:read is missing", scopes: [] },
+  ])("$label", ({ scopes }) =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        let calls = 0;
+        const expected = { mcpServers: [] };
+        const client = {
+          [WS_METHODS.toolsList]: () =>
+            Effect.sync(() => {
+              calls++;
+              return expected;
+            }),
+        } as unknown as WsRpcProtocolClient;
+        const supervisor = EnvironmentSupervisor.EnvironmentSupervisor.of({
+          target: TARGET,
+          state: yield* SubscriptionRef.make<SupervisorConnectionState>({
+            ...AVAILABLE_CONNECTION_STATE,
+            phase: "connected",
+          }),
+          session: yield* SubscriptionRef.make(Option.some(session(client))),
+          prepared: yield* SubscriptionRef.make(
+            Option.some<PreparedConnection>({
+              environmentId: TARGET.environmentId,
+              label: TARGET.label,
+              httpBaseUrl: TARGET.httpBaseUrl,
+              socketUrl: "wss://environment.example.test/ws",
+              httpAuthorization: { _tag: "Bearer", token: "test-token" },
+              target: TARGET,
+            }),
+          ),
+          connect: Effect.void,
+          disconnect: Effect.void,
+          retryNow: Effect.void,
+        });
+        const environments = EnvironmentRegistry.EnvironmentRegistry.of({
+          run: (_id, effect) =>
+            Effect.provideService(effect, EnvironmentSupervisor.EnvironmentSupervisor, supervisor),
+          followStream: (_id, stream) =>
+            Stream.provideService(stream, EnvironmentSupervisor.EnvironmentSupervisor, supervisor),
+        } as EnvironmentRegistry.EnvironmentRegistry["Service"]);
+        // Deliberately omit RpcPermissionGuard so the query must wire its own session guard.
+        const runtime = Atom.runtime(
+          Layer.mergeAll(
+            Layer.succeed(EnvironmentRegistry.EnvironmentRegistry, environments),
+            RpcHttp.layerRemoteHttpClient(async () =>
+              Response.json({
+                authenticated: true,
+                auth: {
+                  policy: "remote-reachable",
+                  bootstrapMethods: [],
+                  sessionMethods: [],
+                  sessionCookieName: "test",
+                },
+                scopes,
+                permissions: scopes,
+              }),
+            ),
+            Layer.succeed(Persistence.EnvironmentCacheStore, {
+              loadServerConfig: () => Effect.succeedNone,
+            } as unknown as Persistence.EnvironmentCacheStore["Service"]),
+          ),
+        );
+        const atoms = createServerEnvironmentAtoms(runtime, {
+          initialConfigValueAtom: () => Atom.make(CONFIG),
+        });
+        const registry = yield* Effect.acquireRelease(Effect.sync(AtomRegistry.make), (value) =>
+          Effect.sync(() => value.dispose()),
+        );
+        const query = atoms.agentTools({ environmentId: TARGET.environmentId, input: {} });
+        const exit = yield* AtomRegistry.getResult(registry, query, {
+          suspendOnWaiting: true,
+        }).pipe(Effect.exit);
+        if (scopes.includes(AuthOrchestrationReadScope)) {
+          expect(Exit.isSuccess(exit)).toBe(true);
+          if (Exit.isSuccess(exit)) expect(exit.value).toEqual(expected);
+          expect(calls).toBe(1);
+        } else {
+          expect(Exit.isFailure(exit)).toBe(true);
+          if (Exit.isFailure(exit)) {
+            const error = Cause.squash(exit.cause) as { _tag?: string; message?: string };
+            expect(error._tag).toBe("EnvironmentAuthorizationError");
+            expect(error.message).toContain(AuthOrchestrationReadScope);
+          }
+          expect(calls).toBe(0);
+        }
+      }),
+    ),
+  );
+});

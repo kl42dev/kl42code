@@ -40,6 +40,7 @@ export type SettingsPath =
   | "/settings/access"
   | "/settings/ws-connect"
   | "/settings/skills"
+  | "/settings/tools"
   | "/settings/secrets"
   | "/settings/maintenance"
   | "/settings/labs"
@@ -80,6 +81,7 @@ export interface SettingsSearchItem {
   readonly peerLinksOnly?: boolean;
   readonly fastWorktreeCheckoutOnly?: boolean;
   readonly activePromptsOnly?: boolean;
+  readonly mcpServersOnly?: boolean;
   readonly textGeneratorsOnly?: boolean;
   readonly secondary?: boolean;
   readonly requiresThreadAutoSettlement?: boolean;
@@ -99,6 +101,7 @@ export interface SettingsSearchAvailability {
   readonly hasPeerLinkHost?: boolean;
   readonly hasFastWorktreeCheckoutEnvironment?: boolean;
   readonly hasActivePromptsEnvironment?: boolean;
+  readonly hasMcpServersEnvironment?: boolean;
   /** An environment without a provider allow-list, which hides text generators. */
   readonly hasTextGeneratorsEnvironment?: boolean;
   readonly hasPrimaryEnvironment?: boolean;
@@ -125,6 +128,7 @@ export const SETTINGS_SECTION_LABELS: Readonly<Record<SettingsPath, string>> = {
   "/settings/access": msg("Sharing & access"),
   "/settings/ws-connect": msg("Connect", { $context: "product name" }),
   "/settings/skills": msg("Skills"),
+  "/settings/tools": msg("Tools"),
   "/settings/secrets": msg("Secrets"),
   "/settings/maintenance": msg("Maintenance"),
   "/settings/labs": msg("Labs"),
@@ -167,6 +171,7 @@ export const SETTINGS_NAV_GROUPS: ReadonlyArray<{
       "/settings/providers",
       "/settings/threads",
       "/settings/skills",
+      "/settings/tools",
       "/settings/browser",
       "/settings/devices",
       "/settings/scheduled-tasks",
@@ -1570,6 +1575,13 @@ export const SETTINGS_SEARCH_ITEMS = [
     ],
   },
   {
+    id: "mcp-servers",
+    title: msg("MCP servers"),
+    to: "/settings/tools",
+    searchTerms: [msg("model context protocol tools command url header token environment project")],
+    mcpServersOnly: true,
+  },
+  {
     id: "connect-registry",
     title: msg("Connect registry"),
     to: "/settings/skills",
@@ -1643,6 +1655,7 @@ const SETTINGS_CATEGORY_SCOPES: Readonly<Record<SettingsPath, SettingsSearchScop
   "/settings/access": "connections",
   "/settings/ws-connect": "connections",
   "/settings/skills": null,
+  "/settings/tools": null,
   "/settings/secrets": null,
   "/settings/scheduled-tasks": null,
   "/settings/maintenance": null,
@@ -1788,6 +1801,7 @@ export function filterAvailableSettingsSearchItems(
       (!item.fastWorktreeCheckoutOnly ||
         availability.hasFastWorktreeCheckoutEnvironment === true) &&
       (!item.activePromptsOnly || availability.hasActivePromptsEnvironment === true) &&
+      (!item.mcpServersOnly || availability.hasMcpServersEnvironment === true) &&
       (!item.textGeneratorsOnly || availability.hasTextGeneratorsEnvironment === true),
   );
 }

@@ -157,6 +157,35 @@ it.effect("lists a thread's servers with its own switches applied", () =>
   }).pipe(Effect.provide(agentTools(Effect.succeedNone))),
 );
 
+it.effect("follows settings where the policy locks servers, whatever the thread saved", () =>
+  Effect.gen(function* () {
+    const tools = yield* AgentTools;
+    const { mcpServers } = yield* tools.list({ threadId });
+    assert.deepEqual(
+      mcpServers.map(({ name, enabled, managedBy }) => [name, enabled, managedBy]),
+      [
+        ["off", false, "Example Corp"],
+        ["on", true, "Example Corp"],
+        ["own", true, "Example Corp"],
+      ],
+    );
+    const overrides = { mcpServers: { on: false, off: true } };
+    const resolved = yield* tools.resolve({ projectId, overrides });
+    assert.deepEqual(
+      resolved.servers.map(({ name }) => name),
+      ["on", "own"],
+    );
+  }).pipe(
+    Effect.provide(
+      agentTools(Effect.succeedNone, {
+        schemaVersion: 1,
+        organization: "Example Corp",
+        settings: { mcpServers: { locked: true, value: {} } },
+      }),
+    ),
+  ),
+);
+
 it.effect.each([
   ["an active enrollment", Effect.succeedSome({} as never)],
   [

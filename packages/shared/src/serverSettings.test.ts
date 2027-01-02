@@ -709,6 +709,31 @@ describe("serverSettings helpers", () => {
     ).toStrictEqual({ defaultAutoPull: false });
   });
 
+  it("clears the last non-MCP preference on a legacy whole-entry replacement while keeping MCP servers", () => {
+    const projectId = ProjectId.make("project-a");
+    const mcpServers = { docs: { enabled: false } };
+    const current = applyServerSettingsPatch(DEFAULT_SERVER_SETTINGS, {
+      projectSettingsOverrides: {
+        [projectId]: { defaultAutoPull: true, mcpServers },
+      },
+    });
+    const reset = applyServerSettingsPatch(current, {
+      projectSettingsOverrides: {
+        [projectId]: { mcpServers },
+      },
+    });
+    expect(reset.projectSettingsOverrides[projectId]).toStrictEqual({ mcpServers });
+    const switched = applyServerSettingsPatch(current, {
+      projectMcpServersPatch: {
+        [projectId]: { docs: { enabled: true } },
+      },
+    });
+    expect(switched.projectSettingsOverrides[projectId]).toStrictEqual({
+      defaultAutoPull: true,
+      mcpServers: { docs: { enabled: true } },
+    });
+  });
+
   it("prunes a reset even if stored override keys have undefined values", () => {
     const projectId = ProjectId.make("project-a");
     const current = decodeServerSettings(skillsSettings.malformedPreviouslyUnknown);

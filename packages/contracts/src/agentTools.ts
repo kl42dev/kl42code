@@ -144,6 +144,10 @@ export const McpServerProjectOverridesPatch = Schema.Record(
   Schema.NullOr(McpServerProjectPatch),
 ).check(KnownMcpServerNames);
 export type McpServerProjectOverridesPatch = typeof McpServerProjectOverridesPatch.Type;
+/** Whether each named server starts with every session; the others stay as they are. */
+export const EagerMcpServersPatch = Schema.Record(Schema.String, Schema.Boolean).check(
+  KnownMcpServerNames,
+);
 
 const THREAD_TOOL_SWITCHES_MAX = 100;
 const ThreadToolSwitches = Schema.Record(
@@ -166,6 +170,12 @@ export const ThreadToolOverrides = Schema.Struct({
   skills: Schema.optionalKey(ThreadToolSwitches),
 });
 export type ThreadToolOverrides = typeof ThreadToolOverrides.Type;
+
+/** Changes the named switches and keeps the rest; `null` follows settings again. */
+export const ThreadToolOverridesPatch = Schema.Struct({
+  mcpServers: Schema.Record(McpServerName, Schema.NullOr(Schema.Boolean)),
+});
+export type ThreadToolOverridesPatch = typeof ThreadToolOverridesPatch.Type;
 
 /** An MCP server as a provider session receives it: enabled, with secrets and references filled in. */
 export interface ResolvedMcpServer {
@@ -220,6 +230,8 @@ export const AgentToolsMcpServer = Schema.Struct({
   unavailable: Schema.optionalKey(Schema.String),
   /** Variables saved as plain text that look like credentials. */
   plainTextCredentials: Schema.optionalKey(Schema.Array(Schema.String)),
+  /** The organization whose policy locks it, so threads can't switch it. */
+  managedBy: Schema.optionalKey(Schema.String),
 });
 export type AgentToolsMcpServer = typeof AgentToolsMcpServer.Type;
 
