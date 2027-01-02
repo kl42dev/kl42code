@@ -21,6 +21,7 @@ import {
   RunId,
   RuntimeMode,
   ThreadId,
+  ThreadLaunchIssue,
   type ModelSelection as ModelSelectionType,
   type ProjectId as ProjectIdType,
   type ProviderInteractionMode as ProviderInteractionModeType,
@@ -54,6 +55,7 @@ const QueuedThreadCreationSchema = Schema.Struct({
   pullRequestReference: Schema.optional(Schema.String),
   repositories: Schema.optional(Schema.Array(Schema.String)),
   startsFromRepositoryDefaults: Schema.optional(Schema.Boolean),
+  issue: Schema.optional(ThreadLaunchIssue),
 });
 
 export const QueuedThreadMessageSchema = Schema.Struct({
@@ -75,6 +77,7 @@ export const QueuedThreadMessageSchema = Schema.Struct({
   compactBeforeSend: Schema.optional(Schema.Boolean),
   freshContext: Schema.optional(Schema.Boolean),
   runtimeMode: Schema.optional(RuntimeMode),
+  expectedRuntimeMode: Schema.optionalKey(RuntimeMode),
   interactionMode: Schema.optional(ProviderInteractionMode),
   creation: Schema.optional(QueuedThreadCreationSchema),
   sourceDraftKey: Schema.optional(Schema.String),
@@ -97,6 +100,8 @@ export interface QueuedThreadCreation {
   readonly repositories?: ReadonlyArray<string>;
   /** The project folder is no Git repository, so a new worktree needs no base branch. */
   readonly startsFromRepositoryDefaults?: boolean;
+  /** Linked to the thread once it exists. */
+  readonly issue?: ThreadLaunchIssue;
 }
 
 export interface QueuedThreadMessage {
@@ -110,6 +115,7 @@ export interface QueuedThreadMessage {
   readonly attachments: ReadonlyArray<DraftComposerAttachment>;
   readonly modelSelection?: ModelSelectionType;
   readonly runtimeMode?: RuntimeModeType;
+  readonly expectedRuntimeMode?: RuntimeModeType;
   readonly interactionMode?: ProviderInteractionModeType;
   /** Captured at enqueue because draining may occur long after the tap. */
   readonly dispatchMode?: ComposerDispatchMode;
@@ -345,6 +351,7 @@ export function shouldRetryThreadOutboxDelivery(error: unknown): boolean {
   if (typeof error === "object" && error !== null && "_tag" in error) {
     switch (error._tag) {
       case "OrchestrationDispatchCommandError":
+      case "OrchestrationV2DispatchCommandError":
       case "EnvironmentAuthorizationError":
         return false;
       case "ConnectionTransientError":

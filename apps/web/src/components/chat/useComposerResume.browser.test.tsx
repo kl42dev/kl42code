@@ -1,4 +1,4 @@
-import { EnvironmentId, ProviderInstanceId, RunId, ThreadId } from "@t3tools/contracts";
+import { CommandId, EnvironmentId, ProviderInstanceId, RunId, ThreadId } from "@t3tools/contracts";
 import type { AtomCommandResult } from "@t3tools/client-runtime/state/runtime";
 import { AsyncResult } from "effect/reactivity";
 import { expect, it, vi } from "vite-plus/test";
@@ -38,10 +38,13 @@ const threadAModel = { instanceId: ProviderInstanceId.make("codex"), model: "gpt
 const threadBModel = { instanceId: ProviderInstanceId.make("claudeAgent"), model: "claude-opus" };
 
 function composerShowing(selectedModelSelection: typeof threadAModel) {
-  return { getSendContext: () => ({ selectedModelSelection }) } as never;
+  return {
+    getSendContext: () => ({ selectedModelSelection, runtimeMode: "approval-required" }),
+  } as never;
 }
 
 function ResumeButton(props: {
+  readonly activeThread: Parameters<typeof useComposerResume>[0]["activeThread"];
   readonly composerRef: ComposerHandleRef;
   readonly persistSettings: () => Promise<AtomCommandResult<void, unknown>>;
 }) {
@@ -49,7 +52,7 @@ function ResumeButton(props: {
     environmentId: EnvironmentId.make("environment:test"),
     routeThreadKey: "environment:test:thread:a",
     currentRouteThreadKeyRef: { current: "environment:test:thread:a" },
-    activeThread: { id: threadA } as never,
+    activeThread: props.activeThread,
     resumableRunId: RunId.make("run:interrupted"),
     hasHeldQueuedRuns: false,
     canResume: true,
@@ -57,7 +60,7 @@ function ResumeButton(props: {
     isRevertingCheckpoint: false,
     threadDetailLoading: false,
     activeEnvironmentUnavailable: false,
-    runtimeMode: "full-access",
+    runtimeMode: "approval-required",
     interactionMode: "default",
     localCheckoutBranchMismatch: null,
     composerRef: props.composerRef,
@@ -74,22 +77,45 @@ function ResumeButton(props: {
   );
 }
 
-it("continues on the resumed thread's model after the composer moves to another thread", async () => {
-  const { startedTurn } = setup();
-  const settingsPersisted = deferred<AtomCommandResult<void, unknown>>();
-  // ChatView keeps one composer across thread routes, so its ref follows navigation.
-  const composerRef: ComposerHandleRef = { current: composerShowing(threadAModel) };
-  await using screen = await render(
-    <ResumeButton composerRef={composerRef} persistSettings={() => settingsPersisted.promise} />,
-  );
+it.each([
+  {
+    label: "a waiting upgrade the client knows about",
+    runtimeMode: "approval-required",
+    runtimeModeChange: {
+      requestId: CommandId.make("raise"),
+      status: "waiting",
+      requestedMode: "full-access",
+    },
+  },
+  {
+    label: "a provider mapping full access to supervised",
+    runtimeMode: "full-access",
+    runtimeModeChange: null,
+  },
+] as const)(
+  "continues with the resumed thread’s model and access for $label",
+  async ({ runtimeMode, runtimeModeChange }) => {
+    const { startedTurn } = setup();
+    const settingsPersisted = deferred<AtomCommandResult<void, unknown>>();
+    // ChatView keeps one composer across thread routes, so its ref follows navigation.
+    const composerRef: ComposerHandleRef = { current: composerShowing(threadAModel) };
+    await using screen = await render(
+      <ResumeButton
+        activeThread={{ id: threadA, runtimeMode, runtimeModeChange } as never}
+        composerRef={composerRef}
+        persistSettings={() => settingsPersisted.promise}
+      />,
+    );
 
-  await screen.getByRole("button", { name: "Resume" }).click();
-  composerRef.current = composerShowing(threadBModel);
-  settingsPersisted.resolve(AsyncResult.success(undefined));
+    await screen.getByRole("button", { name: "Resume" }).click();
+    composerRef.current = composerShowing(threadBModel);
+    settingsPersisted.resolve(AsyncResult.success(undefined));
 
-  expect(await startedTurn.promise).toMatchObject({
-    threadId: threadA,
-    manualContinuationOfRunId: "run:interrupted",
-    modelSelection: threadAModel,
-  });
-});
+    expect(await startedTurn.promise).toMatchObject({
+      threadId: threadA,
+      manualContinuationOfRunId: "run:interrupted",
+      modelSelection: threadAModel,
+      expectedRuntimeMode: "full-access",
+    });
+  },
+);

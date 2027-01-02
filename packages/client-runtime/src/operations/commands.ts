@@ -28,6 +28,7 @@ import {
   type RuntimeMode,
   type RuntimeRequestId,
   type ThreadId,
+  type ThreadLaunchIssue,
   type EnvironmentId,
   type ScopedThreadRef,
   type DispatchGuardedRemoteComposerStopInput,
@@ -205,6 +206,24 @@ export interface SetThreadActivePromptsInput extends ThreadCommandInput {
   readonly skillNames: ReadonlyArray<string> | null;
 }
 
+type ThreadRosterCommand = Extract<
+  OrchestrationV2Command,
+  {
+    readonly type:
+      | "thread.link.record"
+      | "thread.link.hide"
+      | "thread.link.unhide"
+      | "thread.link.remove"
+      | "thread.note.set";
+  }
+>;
+
+/** A change to a thread's links or note, in the wire command's own shape. */
+export type EditThreadRosterInput = WithOptionalCommandId<ThreadRosterCommand>;
+type WithOptionalCommandId<Command> = Command extends unknown
+  ? Omit<Command, "commandId"> & Pick<CommandMetadata, "commandId">
+  : never;
+
 interface StartThreadBootstrap {
   readonly createThread?: {
     readonly projectId: ProjectId;
@@ -215,6 +234,7 @@ interface StartThreadBootstrap {
     readonly branch: string | null;
     readonly worktreePath: string | null;
     readonly createdAt: string;
+    readonly initialIssues?: ReadonlyArray<ThreadLaunchIssue>;
   };
   readonly prepareWorktree?: {
     readonly requireWorktree?: boolean;
@@ -229,6 +249,7 @@ interface StartThreadBootstrap {
 }
 
 export interface StartThreadTurnInput extends ThreadCommandInput {
+  readonly expectedRuntimeMode?: RuntimeMode | undefined;
   readonly manualContinuationOfRunId?: RunId;
   readonly message: {
     readonly messageId: MessageId;
@@ -267,6 +288,7 @@ export interface RespondToThreadApprovalInput extends ThreadCommandInput {
 }
 
 export interface RespondToThreadUserInputInput extends ThreadCommandInput {
+  readonly expectedRuntimeMode?: RuntimeMode | undefined;
   readonly requestId: RuntimeRequestId;
   readonly answers: ProviderUserInputAnswers;
   readonly attachmentsByQuestionId?: import("@t3tools/contracts").UserInputAttachments;
@@ -305,10 +327,12 @@ export interface MergeThreadBackInput extends CommandMetadata {
 }
 
 export interface ResumeThreadQueueInput extends ThreadCommandInput {
+  readonly expectedRuntimeMode?: RuntimeMode | undefined;
   readonly runId?: RunId;
 }
 
 export interface PromoteQueuedRunInput extends ThreadCommandInput {
+  readonly expectedRuntimeMode?: RuntimeMode | undefined;
   readonly queuedRunId: RunId;
   readonly targetRunId: RunId;
 }
@@ -343,8 +367,33 @@ const allocateCommandId = Effect.fn("EnvironmentCommands.allocateCommandId")(fun
   return CommandId.make(yield* random.uuidV4());
 });
 
+const expectedMode = (mode: RuntimeMode | undefined) =>
+  mode === undefined ? {} : { expectedRuntimeMode: mode };
+
 const dispatch = (command: OrchestrationV2Command) =>
   request(ORCHESTRATION_V2_WS_METHODS.dispatchCommand, command);
+
+/** An older server would reject the command as malformed, so its capability is checked first. */
+export const editThreadRoster = Effect.fn("EnvironmentCommands.editThreadRoster")(function* (
+  input: EditThreadRosterInput,
+) {
+  // One session for the check and the send: a reconnect in between can reach another version.
+  const session = yield* currentSession();
+  const config = yield* session.initialConfig;
+  if (config.environment.capabilities.threadLinksV1 !== true) {
+    const supervisor = yield* EnvironmentSupervisor.EnvironmentSupervisor;
+    return yield* new EnvironmentRpcUnavailableError({
+      environmentId: supervisor.target.environmentId,
+      ...translatableMessage(
+        msg("Update this environment's server to use thread links and notes."),
+      ),
+    });
+  }
+  return yield* requestInSession(session, ORCHESTRATION_V2_WS_METHODS.dispatchCommand, {
+    ...input,
+    commandId: yield* allocateCommandId(input),
+  });
+});
 
 // The socket can close after the server accepted the frame but before it answered.
 // The server replays an accepted commandId from its receipt, so the same command
@@ -652,6 +701,7 @@ export const closeGuestShare = Effect.fn("EnvironmentCommands.closeGuestShare")(
 });
 
 export interface ResolveGuestMessageInput extends ThreadCommandInput {
+  readonly expectedRuntimeMode?: RuntimeMode | undefined;
   readonly guestMessageId: GuestMessageId;
   readonly decision: "send" | "dismiss";
   readonly creationSource?: "web" | "mobile";
@@ -674,6 +724,7 @@ export const resolveGuestMessage = Effect.fn("EnvironmentCommands.resolveGuestMe
     commandId,
     threadId: input.threadId,
     messageId: MessageId.make(commandId),
+    ...expectedMode(input.expectedRuntimeMode),
     guestMessageId: input.guestMessageId,
     text: "",
     attachments: [],
@@ -892,6 +943,19 @@ export const setThreadActivePrompts = Effect.fn("EnvironmentCommands.setThreadAc
 // it when manualContinuationOfRunId is set.
 const MANUAL_CONTINUATION_FALLBACK_TEXT = "Continue where you left off.";
 
+/** Servers without `threadLaunchIssues` drop a launch's issues, so each is linked by a command. */
+const linkIssuesOnOlderServer = Effect.fn("EnvironmentCommands.linkIssuesOnOlderServer")(function* (
+  threadId: ThreadId,
+  projectId: ProjectId,
+  issues: ReadonlyArray<ThreadLaunchIssue>,
+) {
+  const config = yield* getInitialServerConfig();
+  if (config.environment.capabilities.threadLaunchIssues === true) return;
+  for (const { branchName: _, ...issue } of issues) {
+    yield* linkThreadIssue({ ...issue, threadId, projectId, source: "manual" });
+  }
+});
+
 export const startThreadTurn = Effect.fn("EnvironmentCommands.startThreadTurn")(function* (
   input: StartThreadTurnInput,
 ) {
@@ -956,7 +1020,9 @@ export const startThreadTurn = Effect.fn("EnvironmentCommands.startThreadTurn")(
       commandId,
       creationSource: input.creationSource ?? "web",
       threadId: input.threadId,
-      ...(bootstrap === undefined ? { reuseExistingThread: true } : {}),
+      ...(bootstrap === undefined
+        ? { reuseExistingThread: true, ...expectedMode(input.expectedRuntimeMode) }
+        : {}),
       projectId: thread.projectId,
       title: input.titleSeed ?? thread.title,
       generateTitle: input.titleSeed !== undefined,
@@ -964,6 +1030,7 @@ export const startThreadTurn = Effect.fn("EnvironmentCommands.startThreadTurn")(
       runtimeMode: input.runtimeMode,
       interactionMode: input.interactionMode,
       workspaceStrategy,
+      ...(bootstrap?.initialIssues === undefined ? {} : { initialIssues: bootstrap.initialIssues }),
       initialMessage: {
         messageId: input.message.messageId,
         text: input.message.text,
@@ -971,7 +1038,16 @@ export const startThreadTurn = Effect.fn("EnvironmentCommands.startThreadTurn")(
         attachments,
       },
     });
-    return yield* resend ? resendAfterSocketLoss(launch) : launch;
+    const launched = yield* resend ? resendAfterSocketLoss(launch) : launch;
+    if (bootstrap?.initialIssues?.length) {
+      // The thread has started either way; its prompt still carries the issue's URL.
+      yield* linkIssuesOnOlderServer(
+        input.threadId,
+        bootstrap.projectId,
+        bootstrap.initialIssues,
+      ).pipe(Effect.timeoutOption("5 seconds"), Effect.ignore);
+    }
+    return launched;
   }
 
   const requestedMode = input.dispatchMode ?? "auto";
@@ -979,6 +1055,7 @@ export const startThreadTurn = Effect.fn("EnvironmentCommands.startThreadTurn")(
     return yield* dispatchMessage(
       {
         type: "message.dispatch",
+        ...expectedMode(input.expectedRuntimeMode),
         commandId,
         createdBy: "user",
         creationSource: input.creationSource ?? "web",
@@ -1026,6 +1103,7 @@ export const startThreadTurn = Effect.fn("EnvironmentCommands.startThreadTurn")(
   return yield* dispatchMessage(
     {
       type: "message.dispatch",
+      ...expectedMode(input.expectedRuntimeMode),
       commandId,
       createdBy: "user",
       creationSource: input.creationSource ?? "web",
@@ -1326,6 +1404,7 @@ export const respondToThreadUserInput = Effect.fn("EnvironmentCommands.respondTo
         commandId: yield* allocateCommandId(input),
         threadId: input.threadId,
         requestId: input.requestId,
+        ...expectedMode(input.expectedRuntimeMode),
         answers: input.answers,
         ...(input.attachmentsByQuestionId === undefined
           ? {}
@@ -1467,11 +1546,10 @@ export const resumeThreadQueue = Effect.fn("EnvironmentCommands.resumeThreadQueu
 ) {
   const { threadId, runId } = input;
   const commandId = yield* allocateCommandId(input);
+  const target = { commandId, threadId, ...expectedMode(input.expectedRuntimeMode) };
   // Replaying Resume can release a newer queue head after the original run fails.
-  if (runId === undefined) return yield* dispatch({ type: "queue.resume", commandId, threadId });
-  return yield* resendAfterSocketLoss(
-    dispatch({ type: "queued-run.start", commandId, threadId, runId }),
-  );
+  if (runId === undefined) return yield* dispatch({ type: "queue.resume", ...target });
+  return yield* resendAfterSocketLoss(dispatch({ type: "queued-run.start", ...target, runId }));
 });
 
 export const promoteQueuedRun = Effect.fn("EnvironmentCommands.promoteQueuedRun")(function* (
@@ -1482,6 +1560,7 @@ export const promoteQueuedRun = Effect.fn("EnvironmentCommands.promoteQueuedRun"
       type: "queued-message.promote-to-steer",
       commandId: yield* allocateCommandId(input),
       threadId: input.threadId,
+      ...expectedMode(input.expectedRuntimeMode),
       queuedRunId: input.queuedRunId,
       targetRunId: input.targetRunId,
     }),

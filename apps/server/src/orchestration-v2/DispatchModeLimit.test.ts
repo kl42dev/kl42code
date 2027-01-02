@@ -2,10 +2,15 @@ import { assert, it } from "@effect/vitest";
 import {
   CommandId,
   EventId,
+  GuestMessageId,
   MessageId,
   ProjectId,
   ProviderDriverKind,
   ProviderInstanceId,
+  RunId,
+  THREAD_ACCESS_CHANGED_MESSAGE,
+  type RuntimeMode,
+  type OrchestrationV2Command,
   ThreadId,
 } from "@t3tools/contracts";
 import * as DateTime from "effect/DateTime";
@@ -170,6 +175,205 @@ const sendMessage = (threadId: ThreadId, id: string) => ({
   dispatchMode: { type: "start_immediately" as const },
   createdBy: "user" as const,
   creationSource: "web" as const,
+});
+
+it.layer(layerTest)("access shown at send", (it) => {
+  const accessCases: ReadonlyArray<{
+    label: string;
+    mode: RuntimeMode;
+    expected?: RuntimeMode;
+    change?: { requestedMode: RuntimeMode; status: "waiting" | "applying" | "failed" };
+    refused?: true;
+  }> = [
+    { label: "equal", mode: "approval-required", expected: "approval-required" },
+    { label: "narrower", mode: "approval-required", expected: "full-access" },
+    { label: "older client", mode: "full-access" },
+    {
+      label: "waiting downgrade",
+      mode: "full-access",
+      expected: "approval-required",
+      change: { requestedMode: "approval-required", status: "waiting" },
+    },
+    {
+      label: "observed waiting upgrade",
+      mode: "approval-required",
+      expected: "full-access",
+      change: { requestedMode: "full-access", status: "waiting" },
+    },
+    {
+      label: "unseen waiting upgrade",
+      mode: "approval-required",
+      expected: "approval-required",
+      change: { requestedMode: "full-access", status: "waiting" },
+      refused: true,
+    },
+    {
+      label: "applying upgrade",
+      mode: "approval-required",
+      expected: "approval-required",
+      change: { requestedMode: "full-access", status: "applying" },
+      refused: true,
+    },
+    {
+      label: "failed downgrade",
+      mode: "full-access",
+      expected: "approval-required",
+      change: { requestedMode: "approval-required", status: "failed" },
+      refused: true,
+    },
+  ];
+  it.effect.each(accessCases)(
+    "checks a send against $label",
+    ({ label, mode, expected, change, refused }) =>
+      Effect.gen(function* () {
+        const orchestrator = yield* Orchestrator.OrchestratorV2;
+        const sink = yield* EventSink.EventSinkV2;
+        const threadId = ThreadId.make(`thread:access-case:${label}`);
+        yield* createThread(threadId);
+        if (change?.status === "waiting") {
+          yield* orchestrator.dispatch(sendMessage(threadId, `active:${label}`));
+        }
+        const { thread } = yield* orchestrator.getThreadRecords(threadId, []);
+        yield* sink.write({
+          events: [
+            {
+              id: EventId.make(`event:access-case:mode:${label}`),
+              type: "thread.runtime-mode-updated",
+              threadId,
+              occurredAt: yield* DateTime.now,
+              payload: {
+                ...thread,
+                runtimeMode: mode,
+                ...(change === undefined
+                  ? {}
+                  : {
+                      runtimeModeChange: { ...change, requestId: CommandId.make("mode-change") },
+                    }),
+              },
+            },
+          ],
+        });
+        const result = yield* orchestrator
+          .dispatch({
+            ...sendMessage(threadId, `access-case:${label}`),
+            ...(expected === undefined ? {} : { expectedRuntimeMode: expected }),
+          })
+          .pipe(Effect.result);
+        const { runs } = yield* orchestrator.getThreadRecords(threadId, ["runs"]);
+        if (refused) {
+          assert.ok(result._tag === "Failure");
+          assert.equal(result.failure.message, THREAD_ACCESS_CHANGED_MESSAGE);
+          assert.lengthOf(runs, change?.status === "waiting" ? 1 : 0);
+        } else {
+          if (result._tag === "Failure") return yield* result.failure;
+          assert.lengthOf(runs, change?.status === "waiting" ? 2 : 1);
+          if (change?.status === "waiting") assert.equal(runs.at(-1)?.status, "queued");
+        }
+      }),
+  );
+
+  const threadId = ThreadId.make("thread:access-command");
+  const runId = RunId.make("run:access-command");
+  const target = {
+    threadId,
+    commandId: CommandId.make("command:access"),
+    expectedRuntimeMode: "approval-required",
+  } as const;
+  const message = { ...sendMessage(threadId, "access-command"), ...target };
+  const commandCases: ReadonlyArray<
+    readonly [string, Extract<OrchestrationV2Command, { readonly threadId: ThreadId }>]
+  > = [
+    ["enqueue", { ...message, dispatchMode: { type: "queue_after_active" } }],
+    ["steer", { ...message, dispatchMode: { type: "steer_active", targetRunId: runId } }],
+    ["restart", { ...message, dispatchMode: { type: "restart_active", targetRunId: runId } }],
+    ["guest send", { ...message, guestMessageId: GuestMessageId.make("guest:access") }],
+    ["resume", { ...target, type: "queue.resume" }],
+    ["start selected", { ...target, type: "queued-run.start", runId }],
+    [
+      "promote",
+      {
+        ...target,
+        type: "queued-message.promote-to-steer",
+        queuedRunId: runId,
+        targetRunId: runId,
+      },
+    ],
+  ];
+  it.effect.each(commandCases)("refuses stale access before planning %s", ([label, command]) =>
+    Effect.gen(function* () {
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const threadId = ThreadId.make(`thread:access-command:${label}`);
+      const sink = yield* EventSink.EventSinkV2;
+      yield* createThread(threadId);
+      yield* orchestrator.dispatch({
+        type: "thread.runtime-mode.set",
+        commandId: CommandId.make(`raise:access-command:${label}`),
+        threadId,
+        runtimeMode: "full-access",
+      });
+      const before = yield* sink.latestSequence({ threadId });
+      const error = yield* orchestrator
+        .dispatch({ ...command, threadId, commandId: CommandId.make(`access:${label}`) })
+        .pipe(Effect.flip);
+      assert.equal(error._tag, "OrchestratorCommandRejectedError");
+      assert.equal(error.message, THREAD_ACCESS_CHANGED_MESSAGE);
+      assert.equal(yield* sink.latestSequence({ threadId }), before);
+    }),
+  );
+
+  it.effect("rejects a stale send before starting queued work and replays the rejection", () =>
+    Effect.gen(function* () {
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const sink = yield* EventSink.EventSinkV2;
+      const threadId = ThreadId.make("thread:stale-send");
+      yield* createThread(threadId);
+      yield* orchestrator.dispatch(sendMessage(threadId, "running-before-stale-send"));
+      yield* orchestrator.dispatch({
+        ...sendMessage(threadId, "queued-before-stale-send"),
+        dispatchMode: { type: "queue_after_active" },
+      });
+      const { thread, runs } = yield* orchestrator.getThreadRecords(threadId, ["runs"]);
+      const [running] = runs;
+      const occurredAt = yield* DateTime.now;
+      yield* sink.write({
+        events: [
+          {
+            id: EventId.make("event:stale-send:raise"),
+            type: "thread.runtime-mode-updated",
+            threadId,
+            occurredAt,
+            payload: { ...thread, runtimeMode: "full-access" },
+          },
+          {
+            id: EventId.make("event:stale-send:complete"),
+            type: "run.updated",
+            threadId,
+            runId: running!.id,
+            providerInstanceId: running!.providerInstanceId,
+            occurredAt,
+            payload: { ...running!, status: "completed" },
+          },
+        ],
+      });
+      const command = {
+        ...sendMessage(threadId, "stale-send"),
+        expectedRuntimeMode: "approval-required" as const,
+      };
+      const before = yield* sink.latestSequence({ threadId });
+      const rejected = yield* orchestrator.dispatch(command).pipe(Effect.flip);
+      assert.equal(rejected._tag, "OrchestratorCommandRejectedError");
+      assert.equal(yield* sink.latestSequence({ threadId }), before);
+
+      yield* orchestrator.dispatch({
+        type: "thread.runtime-mode.set",
+        commandId: CommandId.make("lower:stale-send"),
+        threadId,
+        runtimeMode: "approval-required",
+      });
+      const replay = yield* orchestrator.dispatch(command).pipe(Effect.flip);
+      assert.equal(replay._tag, "OrchestratorCommandPreviouslyRejectedError");
+    }),
+  );
 });
 
 /** A thread that ran in full access before the policy arrived, as an import or an older build leaves it. */

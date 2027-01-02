@@ -4,6 +4,7 @@ import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import { AsyncResult, Atom, type AtomRegistry } from "effect/reactivity";
 import {
+  ORCHESTRATION_V2_WS_METHODS,
   WS_METHODS,
   type EnvironmentId,
   type OrchestrationV2ShellSnapshot,
@@ -17,10 +18,12 @@ import {
   createAtomCommandScheduler,
   createEnvironmentCommand,
   createEnvironmentRpcCommand,
+  provideCommandPermissionGuard,
   environmentConnectionAtom,
 } from "./runtime.ts";
 import { waitForTitleRegenerationOutcome } from "./threadTitleRegeneration.ts";
 import {
+  type EditThreadRosterInput,
   type InterruptThreadTurnInput,
   type UpdateThreadMetadataInput,
   archiveThread,
@@ -30,6 +33,7 @@ import {
   createThread,
   deleteThread,
   editQueuedRun,
+  editThreadRoster,
   interruptThreadTurn,
   forkSideChat,
   forkThreadFromRun,
@@ -65,6 +69,7 @@ import {
   visitThread,
   watchThreadPullRequest,
 } from "../operations/commands.ts";
+import { createCommandPermissions } from "./commandPermissions.ts";
 import { connectionProjectionPhase } from "../connection/model.ts";
 import type { EnvironmentRegistry } from "../connection/registry.ts";
 import * as EnvironmentSupervisor from "../connection/supervisor.ts";
@@ -186,6 +191,10 @@ export function createThreadEnvironmentAtoms<R, E>(
     input: { readonly threadId: ThreadId; readonly server: string; readonly noticeAt: number },
   ) =>
     mcpNoticeSignedInFamily(JSON.stringify([mcpSignInKey(environmentId, input), input.noticeAt]));
+  const dispatchPermissions = createCommandPermissions(
+    runtime,
+    ORCHESTRATION_V2_WS_METHODS.dispatchCommand,
+  );
   const sent = {
     armTitleRegeneration: createEnvironmentCommand(runtime, {
       label: "environment-data:commands:thread:regenerate-title",
@@ -354,6 +363,13 @@ export function createThreadEnvironmentAtoms<R, E>(
     setActivePrompts: createEnvironmentCommand(runtime, {
       label: "environment-data:commands:thread:set-active-prompts",
       execute: setThreadActivePrompts,
+      scheduler,
+      concurrency,
+    }),
+    editRoster: createEnvironmentCommand(runtime, {
+      label: "environment-data:commands:thread:edit-roster",
+      execute: (input: EditThreadRosterInput, registry) =>
+        editThreadRoster(input).pipe(provideCommandPermissionGuard(runtime, registry)),
       scheduler,
       concurrency,
     }),
@@ -536,9 +552,17 @@ export function createThreadEnvironmentAtoms<R, E>(
     ...commands,
     regenerateTitle,
     rowActionsAtom,
+    /** Whether this session may change a thread's links and note; both need the same grant. */
+    editRosterPermissionAtom: (environmentId: EnvironmentId | null) =>
+      dispatchPermissions.permissionAtom(environmentId, { type: "thread.link.record" }),
     mcpSignedInAtom,
     snapshotAtom: optimistic.snapshotAtom,
     pendingThreadIdsAtom: optimistic.pendingThreadIdsAtom,
+    setRuntimeMode: optimistic.wrap(
+      commands.setRuntimeMode,
+      (thread) => thread,
+      (input) => (input.apply === "cancel" ? null : input.runtimeMode),
+    ),
     settle: optimistic.wrap(commands.settle, (thread, _input, now, accepted) =>
       !accepted &&
       (thread.pendingRuntimeRequest !== null ||

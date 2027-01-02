@@ -1,3 +1,8 @@
+import {
+  showThreadAccessRefusal,
+  threadComposerErrorsAtom,
+} from "../../state/thread-composer-error";
+import { useThreadAccessMode } from "../../state/use-thread-access-mode";
 import { type StaticScreenProps, useNavigation } from "@react-navigation/native";
 import { errorDisplayMessage } from "@t3tools/client-runtime/errors";
 import { managedRecoveryPresentation } from "@t3tools/client-runtime/managed-provider-host";
@@ -155,6 +160,8 @@ export function ThreadQueueSheet({ route }: StaticScreenProps<QueueTarget>) {
   const m = useMessages();
   const baseWorkflow = useThreadQueueWorkflow(target);
   const threadKey = scopedThreadKey(target.environmentId, target.threadId);
+  const readAccessAtTap = useThreadAccessMode(useQuietThreadShell(target), target);
+  const commandError = useAtomValue(threadComposerErrorsAtom)[threadKey]?.message;
   const editing = useQueuedRunEdit(threadKey);
   const pendingRequests = useAtomValue(environmentThreadDetails.pendingRequestsAtom(target));
   const editBlockedReason = queuedRunEditBlockedReason(
@@ -242,16 +249,17 @@ export function ThreadQueueSheet({ route }: StaticScreenProps<QueueTarget>) {
     busyRef.current = true;
     setBusyRunId(runId);
     void Haptics.selectionAsync();
+    const input = { threadId: target.threadId, expectedRuntimeMode: readAccessAtTap() };
     const result =
       action === "remove"
         ? await cancel(buildCancelQueuedRunCommand({ ...target, runId }))
         : workflow?.canSendNow
-          ? await resume({ ...target, input: { threadId: target.threadId, runId } })
+          ? await resume({ ...target, input: { ...input, runId } })
           : workflow?.activeRun && workflow.canPromoteToSteer
             ? await promote({
                 ...target,
                 input: {
-                  threadId: target.threadId,
+                  ...input,
                   queuedRunId: runId,
                   targetRunId: workflow.activeRun.id,
                 },
@@ -261,6 +269,7 @@ export function ThreadQueueSheet({ route }: StaticScreenProps<QueueTarget>) {
     setBusyRunId(null);
     if (action === "steer" && result?._tag === "Failure" && !isAtomCommandInterrupted(result)) {
       const error = squashAtomCommandFailure(result);
+      if (showThreadAccessRefusal(threadKey, error)) return;
       Dialog.alert(
         m(msg("Could not send queued message")),
         errorDisplayMessage(error, m) ?? m(msg("Try again.")),
@@ -299,13 +308,14 @@ export function ThreadQueueSheet({ route }: StaticScreenProps<QueueTarget>) {
               setResuming(true);
               const result = await resumeHeldQueue({
                 ...target,
-                input: { threadId: target.threadId },
+                input: { threadId: target.threadId, expectedRuntimeMode: readAccessAtTap() },
               });
               busyRef.current = false;
               setResuming(false);
               // A usage limit holds the queue until the composer's Resume thread continues the run.
               if (result._tag === "Failure" && !isAtomCommandInterrupted(result)) {
                 const error = squashAtomCommandFailure(result);
+                if (showThreadAccessRefusal(threadKey, error)) return;
                 Dialog.alert(
                   gt("Could not resume queue"),
                   errorDisplayMessage(error, m) ?? gt("Try again."),
@@ -319,6 +329,7 @@ export function ThreadQueueSheet({ route }: StaticScreenProps<QueueTarget>) {
           {queueBlockedReason}
         </Text>
       ) : null}
+      {commandError && <Text accessibilityLiveRegion="polite">{commandError}</Text>}
       {editBlockedReason !== null && queuedRuns.length > 0 ? (
         <Text className="py-3 text-sm text-foreground-muted">{editBlockedReason}</Text>
       ) : null}

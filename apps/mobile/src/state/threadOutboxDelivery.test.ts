@@ -5,9 +5,11 @@ import {
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
 import {
+  THREAD_ACCESS_CHANGED_MESSAGE,
   CommandId,
   ComposerContextId,
   EnvironmentId,
+  IssueTrackerKind,
   MessageId,
   ProjectId,
   ProviderInstanceId,
@@ -954,6 +956,15 @@ describe("thread outbox recovery rollback", () => {
           workspaceMode: "local",
           branch: null,
           worktreePath: null,
+          issue: {
+            tracker: IssueTrackerKind.make("linear"),
+            host: "linear.app",
+            scope: "ENG",
+            key: "ENG-7",
+            url: "https://linear.app/acme/issue/ENG-7",
+            displayKey: "ENG-7",
+            title: "Fix the parser",
+          },
         },
       };
       yield* Effect.promise(() => harness.manager.enqueue(message));
@@ -966,6 +977,7 @@ describe("thread outbox recovery rollback", () => {
         text: message.text,
         attachments: message.attachments,
         modelSelection: message.modelSelection,
+        issue: message.creation!.issue,
         project: {
           environmentId: message.environmentId,
           projectId: message.creation!.projectId,
@@ -979,6 +991,19 @@ describe("thread outbox recovery rollback", () => {
           `${message.environmentId}:${message.threadId}`
         ],
       ).toEqual({ kind: "failed", message, reason: "rejected by server" });
+
+      // "Edit task" adds what was typed under the failed thread to that draft.
+      composerDrafts.setComposerDraftText(
+        `${message.environmentId}:${message.threadId}`,
+        "Please include tests",
+      );
+      yield* Effect.promise(() => recoverFailedThreadDraft(message));
+      expect(
+        composerDrafts.getComposerDraftSnapshot(`new-task:restored-${message.messageId}`),
+      ).toMatchObject({
+        text: `${message.text}\n\nPlease include tests`,
+        issue: message.creation!.issue,
+      });
     }),
   );
 
@@ -1006,19 +1031,30 @@ describe("thread outbox recovery rollback", () => {
     }),
   );
 
-  it.effect("does not record a creation outcome for a rejected follow-up message", () =>
+  it.effect("restores a refused follow-up and its attachment once", () =>
     Effect.gen(function* () {
-      const message = queuedMessage({ messageId: "message-followup-restore", text: "follow up" });
+      const message = queuedMessage({
+        messageId: "message-followup-restore",
+        text: "follow up",
+        fileUri: "file:///documents/follow-up.pdf",
+      });
+      const threadKey = `${message.environmentId}:${message.threadId}`;
       yield* Effect.promise(() => harness.manager.enqueue(message));
 
-      expect(yield* restoreRejectedQueuedMessage(message, "rejected")).toBe("restored");
+      expect(yield* restoreRejectedQueuedMessage(message, THREAD_ACCESS_CHANGED_MESSAGE)).toBe(
+        "restored",
+      );
 
+      expect(composerDrafts.getComposerDraftSnapshot(threadKey)).toMatchObject({
+        text: message.text,
+        attachments: message.attachments,
+      });
+      expect(remainingMessages()).toEqual([]);
       expect(appAtomRegistry.get(pendingThreadCreationOutcomesAtom)).toEqual({});
-      expect(
-        appAtomRegistry.get(threadComposerErrorsAtom)[
-          `${message.environmentId}:${message.threadId}`
-        ],
-      ).toEqual({ message: "rejected", messageId: message.messageId });
+      expect(appAtomRegistry.get(threadComposerErrorsAtom)[threadKey]).toEqual({
+        message: THREAD_ACCESS_CHANGED_MESSAGE,
+        messageId: message.messageId,
+      });
     }),
   );
 

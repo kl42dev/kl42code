@@ -124,3 +124,21 @@ export function resolveSubagentPillSegment(
     ),
   };
 }
+
+/** The pill counts everyone at work across the whole thread; once none are, it shows its turn. */
+export function resolveThreadRosterPillSegment(
+  activeCount: number,
+  turn: ThreadTurnSubagents | null,
+  resolve: MFunctionType = mFallback,
+): SubagentPillSegment | null {
+  if (activeCount === 0) return resolveSubagentPillSegment(turn, resolve);
+  return {
+    label: resolve(msg("{count} active", { count: activeCount })),
+    accessibilityLabel: resolve(
+      msg(
+        "{count, plural, one {{count} agent or linked thread active} other {{count} agents or linked threads active}}",
+        { count: activeCount },
+      ),
+    ),
+  };
+}

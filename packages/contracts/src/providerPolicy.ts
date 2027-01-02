@@ -5,6 +5,7 @@ import {
 } from "./chatAttachment.ts";
 import * as Schema from "effect/Schema";
 
+import type { OrchestrationV2ThreadShell } from "./orchestrationV2.ts";
 import { TrimmedNonEmptyString } from "./baseSchemas.ts";
 
 export const ProviderApprovalPolicy = Schema.Literals([
@@ -41,6 +42,15 @@ const RUNTIME_MODE_RANK: Record<RuntimeMode, number> = {
 /** Whether `mode` grants the agent more than `ceiling`; no ceiling allows every mode. */
 export const isRuntimeModeAbove = (mode: RuntimeMode, ceiling: RuntimeMode | undefined): boolean =>
   ceiling !== undefined && RUNTIME_MODE_RANK[mode] > RUNTIME_MODE_RANK[ceiling];
+
+export function getThreadAccessMode(
+  thread: Pick<OrchestrationV2ThreadShell, "runtimeMode" | "runtimeModeChange">,
+): RuntimeMode {
+  const change = thread.runtimeModeChange;
+  return change?.status === "waiting" || change?.status === "applying"
+    ? change.requestedMode
+    : thread.runtimeMode;
+}
 
 export const ProviderInteractionMode = Schema.Literals(["default", "plan"]);
 export type ProviderInteractionMode = typeof ProviderInteractionMode.Type;
@@ -94,3 +104,6 @@ export const UserInputAttachmentAnswerPayload = Schema.Struct({
   attachmentsByQuestionId: UserInputAttachments,
 });
 export type UserInputAttachmentAnswerPayload = typeof UserInputAttachmentAnswerPayload.Type;
+
+export const THREAD_ACCESS_CHANGED_MESSAGE =
+  "The thread now has wider access. Check its access and send again.";

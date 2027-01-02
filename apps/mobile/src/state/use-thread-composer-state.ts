@@ -90,6 +90,7 @@ import {
 } from "../features/threads/pending-thread-feed";
 import { threadAllowsProviderSwitch } from "./thread-provider-switching";
 import { appAtomRegistry } from "./atom-registry";
+import { getThreadAccessMode } from "./thread-access";
 import { pendingThreadCreationMessage } from "./pending-thread-creation";
 import type { SideChatMessage } from "../features/threads/useStartSideChat";
 import {
@@ -385,10 +386,13 @@ export function useThreadComposerState(input: {
       : modelSelection,
     serverConfig?.providers ?? [],
   );
-  const runtimeMode = selectedDraft.runtimeMode ?? selectedThread?.runtimeMode ?? null;
   const selectedProvider = serverConfig?.providers.find(
     (provider) => provider.instanceId === modelSelection?.instanceId,
   );
+  const runtimeMode =
+    (selectedThread?.runtimeModeChange === undefined ? selectedDraft.runtimeMode : undefined) ??
+    selectedThread?.runtimeMode ??
+    null;
   const interactionModeAvailable =
     selectedProvider !== undefined && selectedProvider.showInteractionModeToggle !== false;
   const interactionMode = selectedThread
@@ -762,6 +766,7 @@ export function useThreadComposerState(input: {
     const draft = getComposerDraftSnapshot(threadKey);
     if (appAtomRegistry.get(composerContextImportsAtom)[threadKey]) return null;
     const thread = selectedThreadShell;
+    const expectedRuntimeMode = getThreadAccessMode(thread);
     const text = draft.text.trim();
     const attachments = draft.attachments;
     if (
@@ -1045,7 +1050,10 @@ export function useThreadComposerState(input: {
       attachments,
       context: draft.context,
       modelSelection,
-      runtimeMode: draft.runtimeMode ?? thread.runtimeMode,
+      runtimeMode:
+        (thread.runtimeModeChange === undefined ? draft.runtimeMode : undefined) ??
+        thread.runtimeMode,
+      expectedRuntimeMode,
       interactionMode: interactionModeForSend,
       ...(compactBeforeSend
         ? { compactBeforeSend, dispatchMode: "queue" as const }
@@ -1162,6 +1170,7 @@ export function useThreadComposerState(input: {
       restoreToDraft: false,
       attachments: [],
       modelSelection,
+      expectedRuntimeMode: getThreadAccessMode(thread),
       runtimeMode: thread.runtimeMode,
       interactionMode: DEFAULT_PROVIDER_INTERACTION_MODE,
       createdAt: metadata.createdAt,

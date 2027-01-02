@@ -373,6 +373,17 @@ Subagent threads started by the agent can't take messages; message the parent
 thread instead. When such a subagent needs an approval or an answer, the parent
 thread asks for it.
 
+A thread also lists the threads its agent started or linked, here or on a linked
+machine, with their status. Find them under **Lineage** in the thread details card
+on web and desktop, and in **Agents** on mobile: long-press the thread's title and
+choose **Agents and linked threads**. Choose **Link thread…** to add one yourself.
+**Hide** tucks a link away under **Hidden links**, where you can bring it back;
+**Unlink** removes it. Neither changes the other thread. A thread that another
+thread's agent started names it in the header.
+
+Use **Add note…** in the same place to keep goals or decisions with a thread. Its
+agents can read and change the note too.
+
 Expand a tool call in the conversation to see its full command and output.
 Summaries shorten shell wrappers and can still describe the latest call after it
 finishes; the call's own result shows its status.

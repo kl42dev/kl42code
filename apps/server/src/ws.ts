@@ -2252,6 +2252,8 @@ export const layerWsRpc = (
         [ORCHESTRATION_V2_WS_METHODS.stopWorkflow]: (input) => threadManagement.stopWorkflow(input),
         [ORCHESTRATION_V2_WS_METHODS.forceStopThread]: (input) =>
           threadManagement.forceStopThread(input),
+        [ORCHESTRATION_V2_WS_METHODS.holdQueuedRunForEdit]: (input) =>
+          orchestrationEngine.holdQueuedRunForEdit(input),
         [ORCHESTRATION_V2_WS_METHODS.getWorkflowScript]: (input) =>
           readWorkflowScript({ scriptPath: input.scriptPath }),
         [ORCHESTRATION_V2_WS_METHODS.steerNativeChild]: (input) =>
@@ -2469,6 +2471,9 @@ export const layerWsRpc = (
                           ...(input.reuseExistingThread === undefined
                             ? {}
                             : { reuseExistingThread: input.reuseExistingThread }),
+                          ...(input.expectedRuntimeMode === undefined
+                            ? {}
+                            : { expectedRuntimeMode: input.expectedRuntimeMode }),
                           projectId: input.projectId,
                           title: input.title,
                           ...(input.generateTitle === undefined
@@ -2478,6 +2483,9 @@ export const layerWsRpc = (
                           runtimeMode: input.runtimeMode,
                           interactionMode: input.interactionMode,
                           workspaceStrategy: input.workspaceStrategy,
+                          ...(input.initialIssues === undefined
+                            ? {}
+                            : { initialIssues: input.initialIssues }),
                           ...(input.initialMessage === undefined
                             ? {}
                             : {
@@ -2540,7 +2548,10 @@ export const layerWsRpc = (
                       new OrchestrationV2ThreadLaunchError({
                         commandId: input.commandId,
                         projectId: input.projectId,
-                        message: "Failed to launch thread",
+                        message:
+                          (input.expectedRuntimeMode === undefined
+                            ? undefined
+                            : userFacingDispatchErrorMessage(cause)) ?? "Failed to launch thread",
                         cause,
                       }),
                     ServerRuntimeStartupError: (cause) =>

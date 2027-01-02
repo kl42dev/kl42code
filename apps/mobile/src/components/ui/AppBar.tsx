@@ -3,8 +3,8 @@ import { useGT, useLocale, useMessages } from "gt-react-native";
 import { Toolbar } from "./Toolbar";
 import { AppActivityIndicator } from "./AppActivityIndicator";
 import type { HeaderBarButtonMailSearchToolbarItem, SearchBarCommands } from "react-native-screens";
-import { NavigationContext, NavigationRouteContext } from "@react-navigation/native";
-import { use, useId, useLayoutEffect, useRef, useSyncExternalStore } from "react";
+import { NavigationContext } from "@react-navigation/native";
+import { use, useId, useLayoutEffect, useRef } from "react";
 import { View } from "react-native";
 import { createNativeHeaderMenu } from "./nativeHeaderMenu.ios";
 import { ScreenHeaderButton } from "./ScreenHeaderButton";
@@ -14,6 +14,7 @@ import { useDeviceType } from "../../native/native-layout-metrics";
 import { isDuoDevice } from "../../lib/device-type";
 import { useAdaptiveWorkspaceLayout } from "../../features/layout/AdaptiveWorkspaceLayout";
 import { useSidebarToggle } from "../../features/layout/useSidebarToggle";
+import { useThreadOpenedFrom } from "../../features/layout/workspace/useThreadOpenedFrom";
 import { InspectorCloseContext } from "../../features/layout/inspector-bar-store";
 import {
   createNativeMailSearchToolbarItem,
@@ -68,17 +69,9 @@ export function AppBar(props: AppBarProps) {
       ? { ...props.backInSplitView, onPress: splitBackPress }
       : null;
   const navigation = use(NavigationContext);
-  const route = use(NavigationRouteContext);
-  // A thread opened from another thread sits on it, not beside the list, so it keeps Back.
-  const threadBelow = useSyncExternalStore(
-    (onChange) => navigation?.addListener("state", onChange) ?? (() => {}),
-    () => {
-      const routes = navigation?.getState()?.routes;
-      const index = routes?.findIndex((candidate) => candidate.key === route?.key) ?? -1;
-      return route?.name === "Thread" && index > 0 && routes?.[index - 1]?.name === "Thread";
-    },
-  );
-  const listBeside = layout.usesSplitView && props.onBackToList !== undefined && !threadBelow;
+  const openedFrom = useThreadOpenedFrom();
+  const listBeside =
+    layout.usesSplitView && props.onBackToList !== undefined && openedFrom === null;
   const rootBack =
     !layout.usesSplitView && props.onBackToList && navigation?.canGoBack() === false
       ? props.onBackToList

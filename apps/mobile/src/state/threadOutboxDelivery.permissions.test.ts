@@ -1,4 +1,5 @@
 import {
+  IssueTrackerKind,
   AuthOrchestrationOperateScope,
   CommandId,
   DEFAULT_SERVER_SETTINGS,
@@ -333,6 +334,33 @@ describe("queued PR checkout", () => {
     expect(remaining()).toEqual([]);
   });
 
+  it.each([
+    [
+      "with its issue while the text has the URL",
+      "Work on ENG-7\nhttps://linear.app/acme/issue/ENG-7",
+      true,
+    ],
+    ["without its issue once the text is about something else", "Update the changelog", false],
+  ])("launches a task %s", async (_, text, linked) => {
+    setOperateGrant("secondary", true);
+    const queued = queuedPullRequest();
+    const issue = {
+      tracker: IssueTrackerKind.make("linear"),
+      host: "linear.app",
+      scope: "ENG",
+      key: "ENG-7",
+      url: "https://linear.app/acme/issue/ENG-7",
+      displayKey: "ENG-7",
+      title: "Fix the parser",
+    };
+    await state.manager.enqueue({ ...queued, text, creation: { ...queued.creation!, issue } });
+    state.checkout.mockResolvedValueOnce(AsyncResult.success(preparedCheckout));
+    await runDrain();
+    expect(state.start.mock.calls[0]?.[0].input.bootstrap.createThread.initialIssues).toEqual(
+      linked ? [issue] : undefined,
+    );
+  });
+
   it("keeps the PR source queued on a transport failure without starting the agent", async () => {
     setOperateGrant("secondary", true);
     const queued = queuedPullRequest();
@@ -378,7 +406,7 @@ afterEach(() => {
 
 describe("queued task operation access", () => {
   it("parks a connected read-only target, then delivers its unchanged queue after a grant", async () => {
-    const queued = message({ interactionMode: "plan" });
+    const queued = message({ expectedRuntimeMode: "approval-required", interactionMode: "plan" });
     await state.manager.enqueue(queued);
     startDelivery();
     expect(state.start).not.toHaveBeenCalled();
@@ -388,6 +416,7 @@ describe("queued task operation access", () => {
     await runDrain();
     expect(state.start).toHaveBeenCalledOnce();
     expect(state.start.mock.calls[0]?.[0].input.interactionMode).toBe("plan");
+    expect(state.start.mock.calls[0]?.[0].input.expectedRuntimeMode).toBe("approval-required");
     expect(state.interaction).not.toHaveBeenCalled();
     expect(remaining()).toEqual([]);
   });

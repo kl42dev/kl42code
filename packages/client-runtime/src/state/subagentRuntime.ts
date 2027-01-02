@@ -99,6 +99,27 @@ export function isLiveSubagentTurnItem(item: OrchestrationV2TurnItem): boolean {
   return item.type === "subagent" && isOrchestrationV2WorkActive(item.status);
 }
 
+/** Follow-ups queued to one child thread, here or linked, are separate items but one subagent. */
+export function countLiveSubagentTurnItems(items: Iterable<OrchestrationV2TurnItem>): number {
+  let count = 0;
+  const threads = new Set<string>();
+  for (const item of items) {
+    if (item.type !== "subagent" || !isOrchestrationV2WorkActive(item.status)) continue;
+    const key =
+      item.childThreadId !== null
+        ? `local:${item.childThreadId}`
+        : item.remoteChild !== undefined
+          ? `remote:${item.remoteChild.environmentId}:${item.remoteChild.threadId}`
+          : null;
+    if (key !== null) {
+      if (threads.has(key)) continue;
+      threads.add(key);
+    }
+    count += 1;
+  }
+  return count;
+}
+
 export function waitingOnSubagentsLabel(count: number, resolve: MFunctionType = mFallback): string {
   return resolve(
     msg("{count, plural, =1 {Waiting on a subagent} other {Waiting on {count} subagents}}", {

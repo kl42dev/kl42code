@@ -1,3 +1,4 @@
+import { showThreadAccessRefusal } from "../../state/thread-composer-error";
 import { isScratchProject } from "@t3tools/client-runtime/state/projects";
 import { getMobileSidebarMode } from "../home/useChatMode";
 import { startMobileThread } from "./startMobileThread";
@@ -107,11 +108,17 @@ import { useSelectedThreadRequests } from "../../state/use-selected-thread-reque
 import { useSelectedThreadWorktree } from "../../state/use-selected-thread-worktree";
 import { useRetainMobileComposerStop } from "../../state/remoteComposerStop";
 import { NativeWorkspaceTabActivityContext } from "../../native/v5-workspace-context";
+import { createQueuedRunEditHold } from "@t3tools/client-runtime/queued-run-edit";
+import { connectionAtomRuntime } from "../../connection/runtime";
+import { isAppActive, subscribeAppState } from "../../lib/appState";
+import { appAtomRegistry } from "../../state/atom-registry";
+import { serverEnvironment } from "../../state/server";
 import { useThreadComposerState } from "../../state/use-thread-composer-state";
 import { resolveMergeBackTargetThreadId } from "@t3tools/client-runtime/state/thread-relationships";
 import { resolveLatestMergeBackRun } from "@t3tools/client-runtime/state/thread-workflows";
 import { useTeamScope } from "../../state/team-scope";
 import { threadEnvironment } from "../../state/threads";
+import { useThreadRoster } from "../../state/threadRoster";
 import {
   EMPTY_ENVIRONMENT_THREAD_STATE,
   agentPanelCompactionBlocked,
@@ -235,10 +242,18 @@ function ThreadUnavailableScreen(props: {
 /** A thread that can't load leaves for the Chat list or a new Code task instead of a dead end. */
 function UnavailableThreadDraftRedirect(props: { readonly environmentId: EnvironmentId }) {
   const navigation = useNavigation();
+  const route = useRoute();
+  const isFocused = useIsFocused();
   const projects = useProjects();
   const teamScope = useTeamScope();
   const serverConfigs = useServerConfigs();
   const leave = useEffectEvent(() => {
+    const state = navigation.getState();
+    if (!state) return;
+    const top = state.routes[state.index];
+    if (top?.key !== route.key || top.params !== route.params) return;
+    const replace = (action: ReturnType<typeof StackActions.replace>) =>
+      navigation.dispatch({ ...action, target: state.key });
     const replacement = unavailableThreadReplacement({
       teamScope,
       mode: getMobileSidebarMode(),
@@ -248,13 +263,13 @@ function UnavailableThreadDraftRedirect(props: { readonly environmentId: Environ
         isScratchProject(project, serverConfigs.get(project.environmentId)?.scratchWorkspaceRoot),
     });
     if (replacement.kind === "home") {
-      navigation.dispatch(StackActions.replace("Home"));
+      replace(StackActions.replace("Home"));
       return;
     }
     const { project } = replacement;
     startMobileThread({
       mode: "code",
-      openThreadRoute: (params) => navigation.dispatch(StackActions.replace("Thread", params)),
+      openThreadRoute: (params) => replace(StackActions.replace("Thread", params)),
       code: project
         ? {
             requestId: uuidv4(),
@@ -264,10 +279,10 @@ function UnavailableThreadDraftRedirect(props: { readonly environmentId: Environ
         : { requestId: uuidv4() },
     });
   });
-  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- replaces this route once on mount, since the thread it showed is gone
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- a retained stack screen can redirect only when it is on top
   useEffect(() => {
-    leave();
-  }, []);
+    if (isFocused) leave();
+  }, [isFocused]);
   return <OpeningThreadLoadingScreen />;
 }
 
@@ -415,6 +430,13 @@ function LiveThreadRouteController(props: ThreadRouteScreenProps) {
   );
 }
 
+const retainQueuedRunEditHold = createQueuedRunEditHold(
+  connectionAtomRuntime,
+  serverEnvironment,
+  appAtomRegistry,
+  { read: isAppActive, subscribe: subscribeAppState },
+);
+
 function ThreadRouteContent({
   route,
   inspectorPresentation,
@@ -465,6 +487,17 @@ function ThreadRouteContent({
       requests.activePendingUserInput !== null || selectedThread?.hasPendingUserInput === true,
     stopActive,
   });
+  const editRunId = stopActive ? composer.queuedRunEdit?.runId : undefined;
+  const editEnvironmentId = selectedThreadDetailRef?.environmentId;
+  const editThreadId = selectedThreadDetailRef?.threadId;
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- Renews the server hold for the visible editor.
+  useEffect(() => {
+    if (editRunId && editEnvironmentId && editThreadId)
+      return retainQueuedRunEditHold(
+        { environmentId: editEnvironmentId, threadId: editThreadId },
+        editRunId,
+      );
+  }, [editEnvironmentId, editRunId, editThreadId]);
   const gitState = useSelectedThreadGitState();
   const gitActions = useSelectedThreadGitActions();
   useThreadStatusAnnouncements({
@@ -604,15 +637,18 @@ function ThreadRouteContent({
       : scopeThreadRef(delegatedFrom.environmentId, delegatedFrom.threadId);
   // The title it had at delegation, until this client sees the parent itself.
   const delegatedFromThread = useThreadShell(delegatedFromRef);
+  const launchedFrom = useThreadRoster(selectedThreadDetailRef)?.launchedFrom ?? null;
   const headerSubtitle = [
     selectedThreadProject?.title ?? null,
     selectedEnvironmentConnection?.environmentLabel ?? null,
-    // A linked environment's delegated task names its parent; other linked work its origin.
+    // Delegated or launched work names the thread it came from; other linked work its origin.
     delegatedFrom !== null
       ? gt("Subagent of {title}", { title: delegatedFromThread?.title ?? delegatedFrom.title })
-      : selectedThread?.linkOrigin
-        ? gt("From {origin}", { origin: selectedThread.linkOrigin.label })
-        : null,
+      : launchedFrom !== null
+        ? gt("Started by {title}", { title: launchedFrom.title ?? gt("Untitled thread") })
+        : selectedThread?.linkOrigin
+          ? gt("From {origin}", { origin: selectedThread.linkOrigin.label })
+          : null,
   ]
     .filter(Boolean)
     .join(" · ");
@@ -736,6 +772,8 @@ function ThreadRouteContent({
     });
     if (result._tag === "Failure" && !isAtomCommandInterrupted(result)) {
       const error = squashAtomCommandFailure(result);
+      const threadKey = scopedThreadKey(selectedThread.environmentId, selectedThread.id);
+      if (showThreadAccessRefusal(threadKey, error)) return;
       Dialog.alert(
         gt("Could not resume thread"),
         errorDisplayMessage(error, m) ?? gt("Try again."),
@@ -878,17 +916,18 @@ function ThreadRouteContent({
       return;
     }
     clearPendingThreadCreationOutcome(routeThreadIdentity);
-    navigation.dispatch(
-      StackActions.replace("Thread", {
-        // Existing draft: reopen the composer recovered from the failed send.
+    selectDetail({
+      name: "Thread",
+      params: {
         draft: {
+          // Existing draft: reopen the composer recovered from the failed send.
           draftId: restoredNewTaskDraftKey(creation.messageId),
           environmentId: String(creation.environmentId),
           projectId: String(creation.creation.projectId),
           ...(selectedThreadProject ? { title: selectedThreadProject.title } : {}),
         },
-      }),
-    );
+      },
+    });
   };
   const setupTurnStartedAt = composer.selectedThreadActivityRun?.startedAt ?? null;
   const { visible: worktreeSetup } = useWorktreeSetup({
@@ -957,6 +996,7 @@ function ThreadRouteContent({
         worktreePath: null,
         startFromOrigin: false,
         worktreeBranchName: "",
+        ...(selectedThread.issues ? { initialIssues: selectedThread.issues } : {}),
       }),
     });
     localResendBusy.current = false;

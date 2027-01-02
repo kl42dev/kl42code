@@ -24,6 +24,7 @@ import {
   type ThreadRelationshipEdge,
   type ThreadRelationshipWalkRow,
 } from "@t3tools/client-runtime/state/thread-relationships";
+import { type ThreadRosterLink } from "@t3tools/client-runtime/state/thread-roster";
 import {
   canDetachThreadProviderSession,
   resolveLatestMergeBackRun,
@@ -65,12 +66,16 @@ import {
   BotIcon,
   ChevronDownIcon,
   CornerLeftUpIcon,
+  EyeOffIcon,
   GitForkIcon,
+  Link2Icon,
   MessagesSquareIcon,
   MoreHorizontalIcon,
   PlusIcon,
   SquareIcon,
+  StickyNoteIcon,
   UnplugIcon,
+  type LucideIcon,
 } from "lucide-react";
 import { msg, T, useGT, useMessages, Var } from "gt-react";
 import { useRef, useState, type ComponentProps, type ReactNode } from "react";
@@ -84,11 +89,18 @@ import {
   useProjects,
   useQuietThreadProjection,
   useQuietThreadShell,
+  useThreadOutline,
   useThreadRelationshipShells,
   useHiddenThreadKeys,
   useAnyEnvironmentHiding,
 } from "../../state/entities";
 import { useEnvironment, useEnvironmentProviders } from "../../state/environments";
+import { useLinkedEnvironments } from "../../state/peerLinks";
+import {
+  useEditThreadRoster,
+  useThreadRoster,
+  useThreadRosterAccess,
+} from "../../state/threadRoster";
 import { serverEnvironment } from "../../state/server";
 import {
   applyProviderInstanceSettings,
@@ -117,6 +129,8 @@ import {
 } from "./agentTasks.logic";
 import { ThreadRelationshipIcon, threadRelationshipStatusLabel } from "./ThreadRelationshipIcon";
 import { ThreadLineageWorkflowRow } from "./ThreadLineageWorkflowRow";
+import { LinkThreadDialog, ThreadNoteDialog } from "./ThreadRosterDialogs";
+import { LaunchedFromRow, LinkedThreadRow, ThreadNoteRow } from "./ThreadRosterRows";
 import { useSideThreadTrigger } from "../../hooks/useSideThreadTrigger";
 import { openSideThread, resolveThreadOpenRoute } from "../../lib/sideChatPane";
 
@@ -181,20 +195,25 @@ type RemoteSubagent = OrchestrationV2Subagent & {
 };
 
 /** A task delegated to a linked environment has no thread here, so it gets its own row kind. */
-type LineageRow = ThreadRelationshipWalkRow | { readonly remote: RemoteSubagent };
+type LineageRow =
+  | ThreadRelationshipWalkRow
+  | { readonly remote: RemoteSubagent }
+  | { readonly link: ThreadRosterLink };
 
 const lineageRowStatus = (row: LineageRow) =>
-  "remote" in row ? row.remote.status : row.edge.status;
+  "remote" in row ? row.remote.status : "link" in row ? row.link.status : row.edge.status;
 
 const isFinishedAgentStatus = (status: string | null | undefined) =>
   ["completed", "failed", "error", "cancelled", "interrupted", "idle"].includes(status ?? "");
 
 function ThreadLineageGroup<Row extends LineageRow>(props: {
   readonly label: string | null;
+  readonly icon?: LucideIcon;
   readonly rows: ReadonlyArray<Row>;
   readonly expanded: boolean;
   readonly children: (rows: ReadonlyArray<Row>) => ReactNode;
 }) {
+  const { icon: Icon = BotIcon } = props;
   const [expanded, setExpanded] = useState(props.expanded);
   const [visibleCount, setVisibleCount] = useState(THREAD_LINEAGE_INITIAL_COUNT);
   const { visibleRows, hiddenCount } = resolveThreadLineageWindow(props.rows, visibleCount);
@@ -207,7 +226,7 @@ function ThreadLineageGroup<Row extends LineageRow>(props: {
     <div>
       {props.label ? (
         <ThreadDetailsControl aria-expanded={expanded} onClick={() => setExpanded(!expanded)}>
-          <BotIcon aria-hidden className={THREAD_DETAILS_PANEL_ICON_CLASS} />
+          <Icon aria-hidden className={THREAD_DETAILS_PANEL_ICON_CLASS} />
           <span className={cn(THREAD_DETAILS_PANEL_LABEL_CLASS, "min-w-0 flex-1 truncate")}>
             {props.label}
           </span>
@@ -1052,7 +1071,26 @@ export function ThreadRelationshipsPanel(props: {
   const gt = useGT();
   const m = useMessages();
   const ref = scopeThreadRef(props.environmentId, props.threadId);
-  const projection = useQuietThreadProjection(ref)?.projection ?? null;
+  const projection = useThreadOutline(ref)?.projection ?? null;
+  const roster = useThreadRoster(ref);
+  const rosterEditable = useThreadRosterAccess(props.environmentId) === "editable";
+  const editRoster = useEditThreadRoster(ref);
+  const environmentNames = useLinkedEnvironments(props.showLineage ? props.environmentId : null);
+  const rosterOwner = threadKey(ref);
+  const [rosterDialog, setRosterDialog] = useState<{
+    readonly kind: "link" | "note";
+    readonly owner: string;
+  } | null>(null);
+  // The panel stays mounted across threads, but a dialog's draft belongs to the one it opened on.
+  if (
+    rosterDialog !== null &&
+    (rosterDialog.owner !== rosterOwner || (rosterDialog.kind === "link" && !rosterEditable))
+  ) {
+    setRosterDialog(null);
+  }
+  // A save can finish after its dialog was replaced, so it closes only its own.
+  const closeRosterDialog = () =>
+    setRosterDialog((current) => (current === rosterDialog ? null : current));
   const providersByEnvironment = useEnvironmentProviders();
   const settings = useAtomValue(serverEnvironment.settingsValueAtom(props.environmentId));
   const relationshipShells = useThreadRelationshipShells(ref);
@@ -1162,13 +1200,15 @@ export function ThreadRelationshipsPanel(props: {
         : { ...row, edge: { ...row.edge, status: workflowGroup.workflow.status } };
     });
   const canMerge = mergeTargetThreadId !== null && latestMergeBackRun !== null;
+  const liveShellIds = new Set(relationshipShells.map((thread) => thread.id));
   const unlistedThreadIds = relationshipRows
     .filter(
       ({ threadId, edge }) =>
-        !relationshipShells.some((thread) => thread.id === threadId) &&
+        !liveShellIds.has(threadId) &&
         (edge.kind !== "subagent" || !subagentsByThreadId.get(threadId)?.title),
     )
     .map(({ threadId }) => threadId);
+  const unlistedIds = new Set(unlistedThreadIds);
   const threadTitles = useEnvironmentQuery(
     unlistedThreadIds.length === 0
       ? null
@@ -1182,7 +1222,7 @@ export function ThreadRelationshipsPanel(props: {
   const visibleRelationships = relationshipRows.filter(
     ({ threadId, edge }) =>
       edge.kind === "subagent" ||
-      !unlistedThreadIds.includes(threadId) ||
+      !unlistedIds.has(threadId) ||
       !threadTitles.isSuccess ||
       threadTitles.isPending ||
       Object.hasOwn(resolvedThreadTitles, threadId),
@@ -1202,8 +1242,10 @@ export function ThreadRelationshipsPanel(props: {
     return isFinishedAgentStatus(edge.status) ? "previous" : "active";
   });
   const { remoteActive = [], remotePrevious = [] } = groupBy(
-    (projection?.subagents ?? [])
+    (roster?.subagents ?? [])
       .filter((agent): agent is RemoteSubagent => agent.remoteChild !== undefined)
+      // Only a thread known to be hidden: an unloaded one follows this visible thread.
+      .filter(({ remoteChild }) => !hiddenKeys.has(threadKey(remoteChild)))
       .map((remote) => ({ remote })),
     ({ remote }) => (isFinishedAgentStatus(remote.status) ? "remotePrevious" : "remoteActive"),
   );
@@ -1239,9 +1281,14 @@ export function ThreadRelationshipsPanel(props: {
     targets: activeSubagentTargets,
     enabled: activeSubagentTargets.length > 0,
   });
+  const links = roster?.links ?? [];
+  const hiddenLinks = roster?.hiddenLinks ?? [];
+  const launchedFrom = roster?.launchedFrom ?? null;
+  const note = roster?.note ?? null;
   const groups: ReadonlyArray<{
     id: string;
     label: string | null;
+    icon?: LucideIcon;
     rows: ReadonlyArray<LineageRow>;
     expanded: boolean;
   }> = [
@@ -1253,11 +1300,31 @@ export function ThreadRelationshipsPanel(props: {
       rows: [...previous, ...remotePrevious],
       expanded: false,
     },
+    {
+      id: "links",
+      label: gt("Linked threads"),
+      icon: Link2Icon,
+      rows: links.map((link) => ({ link })),
+      expanded: true,
+    },
+    {
+      id: "hidden-links",
+      label: gt("Hidden links"),
+      icon: EyeOffIcon,
+      rows: hiddenLinks.map((link) => ({ link })),
+      expanded: false,
+    },
   ];
   const runningCount =
-    (projection?.subagents.filter(
-      (agent) => agent.childThreadId === null && agent.status === "running",
-    ).length ?? 0) + active.filter(({ edge }) => edge.status === "running").length;
+    (roster?.subagents.filter(
+      (agent) =>
+        agent.childThreadId === null &&
+        agent.remoteChild === undefined &&
+        agent.status === "running",
+    ).length ?? 0) +
+    [...active, ...remoteActive, ...links.map((link) => ({ link }))].filter(
+      (row) => lineageRowStatus(row) === "running",
+    ).length;
 
   // A linked environment's agent may have delegated this thread from there.
   const delegatedFrom = currentThread?.delegatedFrom;
@@ -1271,6 +1338,12 @@ export function ThreadRelationshipsPanel(props: {
       remoteActive.length > 0 ||
       remotePrevious.length > 0 ||
       delegatedFrom !== undefined ||
+      launchedFrom !== null ||
+      note !== null ||
+      links.length > 0 ||
+      hiddenLinks.length > 0 ||
+      // Linking a thread and adding a note start from this heading.
+      rosterEditable ||
       // Disconnect lives in this heading, so a thread with only side chats still shows it.
       (canDetach && sideChats.length > 0));
   const sideChatsVisible = props.showSideChats && sideChats.length > 0;
@@ -1392,8 +1465,33 @@ export function ThreadRelationshipsPanel(props: {
     />
   );
 
+  const rosterRowContext = {
+    parentRef: ref,
+    environmentNames,
+    anyInstanceBadge: hasInstanceBadge(providerEntries),
+    onOpenLocal: openSideThreadRow,
+  };
+
   return (
     <>
+      {rosterDialog?.kind === "link" ? (
+        <LinkThreadDialog
+          key={rosterOwner}
+          threadRef={ref}
+          roster={roster}
+          environmentNames={environmentNames}
+          onClose={closeRosterDialog}
+        />
+      ) : null}
+      {rosterDialog?.kind === "note" ? (
+        <ThreadNoteDialog
+          key={rosterOwner}
+          threadRef={ref}
+          note={note}
+          editable={rosterEditable}
+          onClose={closeRosterDialog}
+        />
+      ) : null}
       {lineageVisible ? (
         <ThreadDetailsSection
           headingId="thread-details-lineage-heading"
@@ -1409,11 +1507,15 @@ export function ThreadRelationshipsPanel(props: {
             related.length > 0 ||
             active.length > 0 ||
             remoteActive.length > 0 ||
-            delegatedFrom !== undefined
+            delegatedFrom !== undefined ||
+            launchedFrom !== null ||
+            note !== null ||
+            links.length > 0 ||
+            rosterEditable
           }
           data-thread-relationships-panel
           actions={
-            canDetach ? (
+            canDetach || rosterEditable ? (
               <Menu>
                 <MenuTrigger
                   render={
@@ -1429,22 +1531,51 @@ export function ThreadRelationshipsPanel(props: {
                   <MoreHorizontalIcon className="size-3.5" />
                 </MenuTrigger>
                 <MenuPopup align="end" className="min-w-60 max-w-(--available-width)">
-                  <MenuItem onClick={() => void detach()}>
-                    <UnplugIcon className="size-3.5" />
-                    <T>Disconnect agent session</T>
-                  </MenuItem>
+                  {rosterEditable ? (
+                    <>
+                      <MenuItem
+                        onClick={() => setRosterDialog({ kind: "link", owner: rosterOwner })}
+                      >
+                        <Link2Icon className="size-3.5" />
+                        <T>Link thread…</T>
+                      </MenuItem>
+                      <MenuItem
+                        onClick={() => setRosterDialog({ kind: "note", owner: rosterOwner })}
+                      >
+                        <StickyNoteIcon className="size-3.5" />
+                        {note === null ? <T>Add note…</T> : <T>Edit note…</T>}
+                      </MenuItem>
+                    </>
+                  ) : null}
+                  {canDetach ? (
+                    <MenuItem onClick={() => void detach()}>
+                      <UnplugIcon className="size-3.5" />
+                      <T>Disconnect agent session</T>
+                    </MenuItem>
+                  ) : null}
                 </MenuPopup>
               </Menu>
             ) : null
           }
         >
-          {delegatedFrom === undefined ? null : (
+          {note === null ? null : (
+            <ThreadNoteRow
+              text={note.text}
+              onOpen={() => setRosterDialog({ kind: "note", owner: rosterOwner })}
+            />
+          )}
+          {delegatedFrom === undefined && launchedFrom === null ? null : (
             <ThreadLineageRowList hiddenCount={0} onShowMore={() => {}}>
-              <DelegatedFromRow
-                delegatedFrom={delegatedFrom}
-                fallbackLabel={currentThread?.linkOrigin?.label}
-                anyInstanceBadge={hasInstanceBadge(providerEntries)}
-              />
+              {delegatedFrom === undefined ? null : (
+                <DelegatedFromRow
+                  delegatedFrom={delegatedFrom}
+                  fallbackLabel={currentThread?.linkOrigin?.label}
+                  anyInstanceBadge={hasInstanceBadge(providerEntries)}
+                />
+              )}
+              {launchedFrom === null ? null : (
+                <LaunchedFromRow launchedFrom={launchedFrom} {...rosterRowContext} />
+              )}
             </ThreadLineageRowList>
           )}
           {groups.map((group) => (
@@ -1464,6 +1595,16 @@ export function ThreadRelationshipsPanel(props: {
                         .get(row.remote.remoteChild.environmentId)
                         ?.find((entry) => entry.instanceId === row.remote.providerInstanceId)}
                       anyInstanceBadge={hasInstanceBadge(providerEntries)}
+                    />
+                  ) : "link" in row ? (
+                    <LinkedThreadRow
+                      key={row.link.id}
+                      link={row.link}
+                      hidden={group.id === "hidden-links"}
+                      editable={rosterEditable}
+                      disabled={editRoster.pending}
+                      onEdit={(change, failureTitle) => void editRoster.edit(change, failureTitle)}
+                      {...rosterRowContext}
                     />
                   ) : (
                     renderRelationshipRow(row)

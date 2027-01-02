@@ -9,7 +9,11 @@ import {
 } from "@t3tools/contracts";
 import * as DateTime from "effect/DateTime";
 
-import { deriveThreadTurnSubagents, resolveSubagentPillSegment } from "./threadSubagents.ts";
+import {
+  deriveThreadTurnSubagents,
+  resolveSubagentPillSegment,
+  resolveThreadRosterPillSegment,
+} from "./threadSubagents.ts";
 
 const at = (iso: string) => DateTime.makeUnsafe(iso);
 
@@ -322,5 +326,19 @@ describe("deriveThreadTurnSubagents", () => {
       label: "1 done",
       accessibilityLabel: "1 agent done",
     });
+  });
+
+  it("counts everyone active in the thread, then falls back to the turn", () => {
+    const turn = deriveThreadTurnSubagents({
+      runs: [activeRun],
+      subagents: [subagent({ id: "a", status: "completed" })],
+    });
+
+    expect(resolveThreadRosterPillSegment(3, turn)?.label).toBe("3 active");
+    expect(resolveThreadRosterPillSegment(1, null)?.accessibilityLabel).toBe(
+      "1 agent or linked thread active",
+    );
+    expect(resolveThreadRosterPillSegment(0, turn)?.label).toBe("1 done");
+    expect(resolveThreadRosterPillSegment(0, null)).toBeNull();
   });
 });

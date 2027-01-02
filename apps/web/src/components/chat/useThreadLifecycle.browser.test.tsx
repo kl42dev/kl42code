@@ -111,7 +111,7 @@ function threadInput(threadId: string, branch: string) {
   const thread = { id: ref.threadId, environmentId, branch, worktreePath: null };
   return {
     routeThreadKey: scopedThreadKey(ref),
-    activeThread: thread as never,
+    activeThread: thread as EnvironmentThreadShell,
     activeThreadId: ref.threadId,
     activeThreadRef: ref,
     threadDetailRef: ref,
@@ -157,6 +157,38 @@ it.each([
   );
 });
 
+it.each(["Resume", "Clear"])(
+  "sends the goal %s command with the thread’s access",
+  async (label) => {
+    setup();
+    const base = threadInput("goal", "main");
+    const thread = {
+      ...base,
+      activeThread: {
+        ...base.activeThread,
+        runtimeMode: "approval-required",
+        goal: { objective: "Finish the work", status: "paused" },
+      },
+    } as ThreadInput;
+    const dispatch = vi.fn(async () => ({ _tag: "Success" }));
+    state.switchRef = dispatch;
+    await using screen = await render(
+      <RestoreBranchHarness
+        thread={thread}
+        currentRouteThreadKeyRef={{ current: thread.routeThreadKey }}
+        refreshGitStatus={() => undefined}
+        focusComposer={() => undefined}
+      />,
+    );
+    await screen.getByRole("button", { name: label, exact: true }).click();
+    expect(dispatch).toHaveBeenCalledWith(
+      expect.objectContaining({
+        input: expect.objectContaining({ expectedRuntimeMode: "approval-required" }),
+      }),
+    );
+  },
+);
+
 function RestoreBranchHarness(props: {
   readonly thread: ThreadInput;
   readonly currentRouteThreadKeyRef: { readonly current: string | null };
@@ -171,7 +203,7 @@ function RestoreBranchHarness(props: {
     currentRouteThreadKeyRef: props.currentRouteThreadKeyRef,
     canOperateThread: true,
     clientSettingsHydrated: true,
-    activeThreadShell: null,
+    activeThreadShell: props.thread.activeThread,
     activeProject: null,
     limitRecoveryHoldsSnooze: false,
     activeLatestRun: null as never,
@@ -186,7 +218,12 @@ function RestoreBranchHarness(props: {
     activePendingUserInput: null as never,
     gitStatusQuery: { refresh: props.refreshGitStatus },
     nowMinute: "",
-    composerRef: { current: { focusAtEnd: props.focusComposer } } as never,
+    composerRef: {
+      current: {
+        focusAtEnd: props.focusComposer,
+        getSendContext: () => ({ providerAvailable: true, interactionMode: "default" }),
+      },
+    } as never,
     composerDraftTarget: { kind: "thread", ref: props.thread.activeThreadRef } as never,
     sendInFlightRef: { current: false },
     setOptimisticUserMessages: () => undefined,
@@ -212,6 +249,7 @@ function RestoreBranchHarness(props: {
           <div>{lifecycle.attentionNow.actions}</div>
         </section>
       ) : null}
+      {lifecycle.goalNow?.actions}
       {lifecycle.workNow?.actions}
       <button
         type="button"

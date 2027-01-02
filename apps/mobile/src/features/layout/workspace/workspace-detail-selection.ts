@@ -40,20 +40,7 @@ export function selectWorkspaceDetail(
   return { type: SELECT_WORKSPACE_DETAIL, payload: sheet ? { detail, sheet } : { detail } };
 }
 
-const IDENTITY = {
-  Thread: ["environmentId", "threadId"],
-  PullRequest: ["environmentId", "projectId", "repository", "number", "host"],
-  Issue: ["environmentId", "projectId", "tracker", "host", "scope", "issueKey", "url"],
-} as const;
-
 type RouteLike = { readonly name: string; readonly key?: string; readonly params?: object };
-
-function showsDetail(route: RouteLike, detail: WorkspaceDetail) {
-  if (route.name !== detail.name) return false;
-  const current = route.params as Readonly<Record<string, unknown>> | undefined;
-  const target = detail.params as Readonly<Record<string, unknown>> | undefined;
-  return IDENTITY[detail.name].every((key) => current?.[key] === target?.[key]);
-}
 
 // UIKit pops a card by native Back before the router hears of it, so a row tapped meanwhile
 // must not reuse the card on its way out.
@@ -74,17 +61,32 @@ function workspaceDetailState<
   const { workspace } = workspaceRoutesOf(state.routes.slice(0, state.index + 1));
   const leaving = workspace.findIndex((route) => route.key !== undefined && route.key === popping);
   const live = leaving < 0 ? workspace : workspace.slice(0, leaving);
-  const home = live.find((route) => route.name === "Home") ?? { name: "Home" };
-  const page = live.find((route) => route.name !== "Home" && route.name !== "Settings");
-  const reused =
-    live.findLast((route) => showsDetail(route, detail)) ??
-    (page?.name === detail.name ? page : undefined);
+  const homeIndex = live.findIndex((route) => route.name === "Home");
+  const home = homeIndex < 0 ? { name: "Home" } : live[homeIndex]!;
+  // Only the first page above Home survives selection; keeping a higher page would remove its parent.
+  const page = live[homeIndex + 1];
+  const reused = page?.name === detail.name ? page : undefined;
   const routes = [
     home,
     reused ? { ...reused, params: detail.params } : { name: detail.name, params: detail.params },
     ...(sheet ? [sheet] : []),
   ];
   return { ...state, index: routes.length - 1, routes };
+}
+
+/**
+ * What the thread page `key` was drilled into from. Such a page sits on that one, not beside the
+ * list, so it needs Back in a split view too. A selected thread has only Home below it.
+ */
+export function threadOpenedFrom(
+  state: { readonly routes: readonly RouteLike[] } | undefined,
+  key: string | undefined,
+) {
+  const index = state?.routes.findIndex((route) => route.key === key) ?? -1;
+  if (state?.routes[index]?.name !== "Thread") return null;
+  const below = state.routes[index - 1]?.name;
+  if (below === "Thread") return "thread";
+  return below?.startsWith("Issue") || below?.startsWith("PullRequest") ? "work-item" : null;
 }
 
 /** Root stack router overrides that handle `selectWorkspaceDetail`. */

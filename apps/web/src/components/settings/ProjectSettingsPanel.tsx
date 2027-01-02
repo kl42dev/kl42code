@@ -53,6 +53,7 @@ import {
   ProjectFaviconPickerDialog,
 } from "./ProjectFaviconPickerDialog";
 import { ProjectCapabilities } from "./ProjectCapabilities";
+import { ProjectIssueTrackerSettings } from "./IssueTrackerSettings";
 import { ProjectActionsSettings } from "./ProjectActionsSettings";
 import { ProjectContextPolicySettings } from "./ProjectContextPolicySettings";
 import { ProjectDefaultsSettings } from "./ProjectDefaultsSettings";
@@ -700,6 +701,7 @@ function ProjectDetail({
         <ProjectActionsSettings />
         <ProjectCapabilities members={group.memberProjects} />
         <ProjectRepositoriesSettings members={group.memberProjects} />
+        <ProjectIssueTrackerSettings members={group.memberProjects} />
         {checkoutChoices}
         <SettingsSection title={gt("Danger")}>
           <SettingsRow

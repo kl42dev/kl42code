@@ -325,6 +325,10 @@ const launchThreadCore = Effect.fn("ThreadMessageIntake.launchThread")(function*
       const notAccepted =
         error.operation === "resolve-project" ||
         error.operation === "read-receipt" ||
+        (error.operation === "update-thread" &&
+          isOrchestratorError(error.cause) &&
+          (error.cause._tag === "OrchestratorCommandRejectedError" ||
+            error.cause._tag === "OrchestratorCommandPreviouslyRejectedError")) ||
         ((error.operation === "create-thread" || error.operation === "dispatch-message") &&
           (isOrchestratorError(error.cause) || isThreadManagementError(error.cause)) &&
           // Projection errors under create-thread can occur after the message commit.

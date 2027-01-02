@@ -149,6 +149,7 @@ export const ExecutionEnvironmentCapabilities = Schema.Struct({
   threadSnooze: Schema.optionalKey(Schema.Boolean),
   /** Serves `orchestration.forceStopThread`; hide Force stop where it is absent. */
   threadForceStop: Schema.optionalKey(Schema.Boolean),
+  queuedRunEditHold: Schema.optionalKey(Schema.Boolean),
   /** Every protocol-2 server sends this; older mobile builds still read it. */
   environmentThemes: Schema.optionalKey(Schema.Boolean),
   usageLimitSources: Schema.optionalKey(Schema.Boolean),
@@ -266,6 +267,8 @@ export const ExecutionEnvironmentCapabilities = Schema.Struct({
   linkedThreadRefreshes: Schema.optionalKey(Schema.Boolean),
   /** Answers `issues.linkedThreads`, the threads an issue is linked to. */
   issueLinkedThreads: Schema.optionalKey(Schema.Boolean),
+  /** Links a launch's `initialIssues` to the thread it creates; older servers ignore them. */
+  threadLaunchIssues: Schema.optionalKey(Schema.Boolean),
   /** Honors `offerChat` in server settings; older servers ignore the patch and always offer Chat. */
   offerChatSetting: Schema.optionalKey(Schema.Boolean),
   /** Accepts `sidebar.switchMode` in keybindings config and upsert/remove RPCs. */
@@ -274,6 +277,8 @@ export const ExecutionEnvironmentCapabilities = Schema.Struct({
   libraryMcpAuthorV1: Schema.optionalKey(Schema.Literal(true)),
   /** Keeps more than one account per standalone issue tracker; older servers keep one. */
   issueTrackerAccounts: Schema.optionalKey(Schema.Boolean),
+  /** Honors a project's `defaultIssueTracker`; older servers ignore it. */
+  defaultIssueTracker: Schema.optionalKey(Schema.Boolean),
 });
 export type ExecutionEnvironmentCapabilities = typeof ExecutionEnvironmentCapabilities.Type;
 

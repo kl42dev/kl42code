@@ -3,6 +3,7 @@ import { thrownErrorMessage } from "@t3tools/client-runtime/errors";
 import { m } from "~/i18n/messages";
 import { useAtomValue } from "@effect/atom-react";
 import {
+  createQueuedRunEditHold,
   makeQueuedRunEditStore,
   makeQueuedRunsAtom,
 } from "@t3tools/client-runtime/queued-run-edit";
@@ -27,6 +28,7 @@ import {
   type OrchestrationMessageContext,
   type PreviewAnnotationPayload,
   type RunId,
+  type RuntimeMode,
   type ScopedThreadRef,
   type ThreadContextRecord,
   type ThreadId,
@@ -37,7 +39,8 @@ import {
   stripAttachmentOnlyBootstrapPrompt,
 } from "@t3tools/shared/composerContextReferences";
 import { Atom } from "effect/reactivity";
-import type { RefObject } from "react";
+import { useEffect, type RefObject } from "react";
+import { connectionAtomRuntime } from "../../connection/runtime";
 import { useAssetUrls } from "../../assets/assetUrls";
 import {
   queuedRunEditDraftId,
@@ -64,7 +67,7 @@ import type { TerminalContextDraft } from "../../lib/terminalContext";
 import type { ComposerSubmissionIntent } from "../../composer-logic";
 import type { ReviewCommentContext } from "../../reviewCommentContext";
 import { appAtomRegistry } from "../../rpc/atomRegistry";
-import { environmentServerConfigsAtom } from "../../state/server";
+import { environmentServerConfigsAtom, serverEnvironment } from "../../state/server";
 import {
   environmentThreadDetails,
   environmentThreadShells,
@@ -98,6 +101,19 @@ const queuedRunEdits = makeQueuedRunEditStore<EditingQueuedRun>({
   registry: appAtomRegistry,
   label: "web-queued-run-edits",
 });
+
+const retainQueuedRunEditHold = createQueuedRunEditHold(
+  connectionAtomRuntime,
+  serverEnvironment,
+  appAtomRegistry,
+  {
+    read: () => document.visibilityState === "visible",
+    subscribe: (changed) => {
+      document.addEventListener("visibilitychange", changed);
+      return () => document.removeEventListener("visibilitychange", changed);
+    },
+  },
+);
 
 interface QueuedRunEditContent {
   readonly prompt: string;
@@ -218,6 +234,7 @@ export function useQueuedRunEdit(input: {
   readonly activeThreadId: ThreadId | null;
   readonly serverProjection: ThreadStructure | null;
   readonly promptRef: { current: string };
+  readonly readThreadAccessMode?: () => RuntimeMode | undefined;
   readonly composerRef: RefObject<ChatComposerHandle | null>;
 }) {
   const {
@@ -234,6 +251,12 @@ export function useQueuedRunEdit(input: {
   const editKey = scopedThreadKey(routeThreadRef);
   const storedEdit = useAtomValue(queuedRunEdits.atom)[editKey] ?? null;
   const editing = activeThreadId === null ? null : storedEdit;
+  const editingRunId = editing?.runId;
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- Renews the server hold while this editor is visible.
+  useEffect(() => {
+    if (activeThreadId === null || editingRunId === undefined) return;
+    return retainQueuedRunEditHold({ environmentId, threadId: activeThreadId }, editingRunId);
+  }, [activeThreadId, editingRunId, environmentId]);
   const isSaving = useAtomValue(queuedRunEdits.savingAtom)[editKey] === true;
   const draftTarget =
     editing === null ? threadDraftTarget : queuedRunEditDraftId(routeThreadRef, editing.runId);
@@ -361,7 +384,10 @@ export function useQueuedRunEdit(input: {
   });
 
   // The same move as the queued row's "Send now" while a turn runs.
-  const steerSavedRun = async (edited: EditingQueuedRun) => {
+  const steerSavedRun = async (
+    edited: EditingQueuedRun,
+    expectedRuntimeMode: RuntimeMode | undefined,
+  ) => {
     const projection = appAtomRegistry.get(
       environmentThreadDetails.quietThreadAtom({ environmentId, threadId: edited.threadId }),
     )?.projection;
@@ -386,6 +412,7 @@ export function useQueuedRunEdit(input: {
         threadId: edited.threadId,
         queuedRunId: edited.runId,
         targetRunId: workflow.activeRun.id,
+        expectedRuntimeMode,
       },
     });
     if (result._tag === "Failure" && !isAtomCommandInterrupted(result)) {
@@ -410,6 +437,7 @@ export function useQueuedRunEdit(input: {
     },
   ) => {
     if (editing === null || isSaving) return;
+    const expectedRuntimeMode = input.readThreadAccessMode?.();
     const newAttachments = [...content.images, ...content.files];
     if (
       editing.existingAttachments.length + newAttachments.length >
@@ -489,7 +517,7 @@ export function useQueuedRunEdit(input: {
     // A plain submit means "Update queued message"; only the opposite-action shortcut or
     // modifier-click asks to steer, as it does for a new follow-up.
     if (submission?.submissionIntent === "alternate" && submission.dispatchMode === "steer") {
-      await steerSavedRun(editing);
+      await steerSavedRun(editing, expectedRuntimeMode);
     }
   };
 

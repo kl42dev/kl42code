@@ -11,6 +11,7 @@ import {
   ThreadId,
   type OrchestrationV2Command,
   type OrchestrationV2ShellSnapshot,
+  type RuntimeMode,
 } from "@t3tools/contracts";
 import * as DateTime from "effect/DateTime";
 import * as SecureRandom from "effect/crypto/SecureRandom";
@@ -35,6 +36,7 @@ import {
 import * as EnvironmentSupervisor from "../connection/supervisor.ts";
 import type { RpcSession } from "../rpc/session.ts";
 import { createThreadEnvironmentAtoms } from "./threadCommands.ts";
+import { bindExpectedThreadAccess } from "./threadLifecycle.ts";
 import * as ThreadHistoryController from "./threadHistoryController.ts";
 
 const ENVIRONMENT_ID = EnvironmentId.make("remote");
@@ -168,6 +170,7 @@ const makeHarness = Effect.fn("TestThreadCommands.makeHarness")(function* (optio
   registry.mount(visibleAtom);
   return {
     registry,
+    getThreadAccessMode: bindExpectedThreadAccess(registry),
     commands,
     snapshotAtom,
     visibleAtom,
@@ -177,6 +180,231 @@ const makeHarness = Effect.fn("TestThreadCommands.makeHarness")(function* (optio
     connectionFollowed,
   };
 });
+
+it.effect.each(["immediate", "failed", "observed"] as const)(
+  "uses the local access pick only until it is resolved (%s)",
+  (scenario) =>
+    Effect.gen(function* () {
+      const h = yield* makeHarness();
+      const source = h.snapshotAtom(ENVIRONMENT_ID);
+      const setMode = (runtimeMode: "approval-required" | "full-access") =>
+        h.registry.set(source, {
+          ...SNAPSHOT,
+          threads: [{ ...SNAPSHOT.threads[0]!, runtimeMode }],
+        });
+      const readMode = () =>
+        h.getThreadAccessMode({
+          ...h.registry.get(source)!.threads[0]!,
+          environmentId: ENVIRONMENT_ID,
+        });
+      const originalMode = scenario === "observed" ? "full-access" : "approval-required";
+      const chosenMode = scenario === "observed" ? "approval-required" : "full-access";
+      setMode(originalMode);
+      const pick = yield* Effect.forkChild(
+        Effect.exit(
+          h.commands.setRuntimeMode.run(h.registry, {
+            environmentId: ENVIRONMENT_ID,
+            input: { threadId: THREAD_ID, runtimeMode: chosenMode, apply: "when-idle" },
+          }),
+        ),
+        { startImmediately: true },
+      );
+      const request = yield* Queue.take(h.requests);
+      expect(readMode()).toBe(chosenMode);
+      const immediateMode = scenario === "immediate" ? readMode() : undefined;
+      if (scenario === "failed") {
+        yield* Deferred.fail(request.reply, new Error("Permission change refused"));
+        yield* Fiber.join(pick);
+        expect(readMode()).toBe(originalMode);
+      } else if (scenario === "observed") {
+        yield* Deferred.succeed(request.reply, { sequence: 2 });
+        yield* Fiber.join(pick);
+        h.registry.set(source, {
+          ...SNAPSHOT,
+          snapshotSequence: 2,
+          threads: [
+            {
+              ...SNAPSHOT.threads[0]!,
+              runtimeMode: originalMode,
+              runtimeModeChange: {
+                requestId: CommandId.make("observed"),
+                status: "waiting",
+                requestedMode: chosenMode,
+              },
+            },
+          ],
+        });
+        expect(readMode()).toBe(chosenMode);
+        setMode(chosenMode);
+        setMode(originalMode);
+        expect(readMode()).toBe(originalMode);
+      }
+      const send = yield* Effect.forkChild(
+        Effect.exit(
+          h.commands.startTurn.run(h.registry, {
+            environmentId: ENVIRONMENT_ID,
+            input: {
+              threadId: THREAD_ID,
+              message: {
+                messageId: MessageId.make("message:mode"),
+                role: "user",
+                text: "Send now",
+                attachments: [],
+              },
+              runtimeMode: "approval-required",
+              expectedRuntimeMode: immediateMode ?? readMode(),
+              interactionMode: "default",
+            },
+          }),
+        ),
+        { startImmediately: true },
+      );
+      if (scenario === "immediate") {
+        yield* Deferred.succeed(request.reply, { sequence: 2 });
+        yield* Fiber.join(pick);
+      }
+      const message = yield* Queue.take(h.requests);
+      expect(message.command).toMatchObject({
+        type: "message.dispatch",
+        expectedRuntimeMode: scenario === "immediate" ? chosenMode : originalMode,
+      });
+      yield* Deferred.succeed(message.reply, { sequence: 3 });
+      yield* Fiber.join(send);
+    }),
+);
+
+it.effect.each([
+  { name: "QA 111, peer raises after Auto", first: "full-access", second: "auto", fails: false },
+  { name: "QA 108, Full follows Auto", first: "auto", second: "full-access", fails: false },
+  { name: "failed second pick", first: "full-access", second: "auto", fails: true },
+] as const)("uses the latest submitted pick across replies ($name)", ({ first, second, fails }) =>
+  Effect.gen(function* () {
+    const h = yield* makeHarness();
+    const source = h.snapshotAtom(ENVIRONMENT_ID);
+    const shell = { ...SNAPSHOT.threads[0]!, environmentId: ENVIRONMENT_ID };
+    const mode = () =>
+      h.getThreadAccessMode({
+        ...h.registry.get(source)!.threads[0]!,
+        environmentId: ENVIRONMENT_ID,
+      });
+    const pick = (runtimeMode: RuntimeMode) =>
+      Effect.forkChild(
+        Effect.exit(
+          h.commands.setRuntimeMode.run(h.registry, {
+            environmentId: ENVIRONMENT_ID,
+            input: { threadId: THREAD_ID, runtimeMode, apply: "when-idle" },
+          }),
+        ),
+        { startImmediately: true },
+      );
+
+    const firstPick = yield* pick(first);
+    const firstRequest = yield* Queue.take(h.requests);
+    const secondPick = yield* pick(second);
+    const expectedRuntimeMode = mode();
+    expect(expectedRuntimeMode).toBe(second);
+
+    h.registry.set(source, {
+      ...SNAPSHOT,
+      snapshotSequence: 2,
+      threads: [{ ...shell, runtimeMode: first }],
+    });
+    yield* Deferred.succeed(firstRequest.reply, { sequence: 2 });
+    yield* Fiber.join(firstPick);
+    const secondRequest = yield* Queue.take(h.requests);
+    expect(mode()).toBe(second);
+    if (fails) {
+      yield* Deferred.fail(secondRequest.reply, new Error("Permission change refused"));
+      yield* Fiber.join(secondPick);
+      expect(mode()).toBe(first);
+      return;
+    }
+    const send = yield* Effect.forkChild(
+      h.commands.startTurn.run(h.registry, {
+        environmentId: ENVIRONMENT_ID,
+        input: {
+          threadId: THREAD_ID,
+          message: {
+            messageId: MessageId.make("message:rapid-pick"),
+            role: "user",
+            text: "Send now",
+            attachments: [],
+          },
+          runtimeMode: shell.runtimeMode,
+          expectedRuntimeMode,
+          interactionMode: "default",
+        },
+      }),
+      { startImmediately: true },
+    );
+    h.registry.set(source, {
+      ...SNAPSHOT,
+      snapshotSequence: 4,
+      threads: [{ ...shell, runtimeMode: "full-access" }],
+    });
+    expect(mode()).toBe(second);
+    yield* Deferred.succeed(secondRequest.reply, { sequence: 3 });
+    yield* Fiber.join(secondPick);
+    expect(mode()).toBe("full-access");
+    const message = yield* Queue.take(h.requests);
+    expect(message.command).toMatchObject({
+      type: "message.dispatch",
+      expectedRuntimeMode: second,
+    });
+    yield* Deferred.succeed(message.reply, { sequence: 5 });
+    yield* Fiber.join(send);
+  }),
+);
+
+it.effect.each(["snapshot first", "reply first", "registry reset", "cancel"] as const)(
+  "keeps a detail-only pick until its answer and the environment sequence arrive (%s)",
+  (order) =>
+    Effect.gen(function* () {
+      const h = yield* makeHarness();
+      const source = h.snapshotAtom(ENVIRONMENT_ID);
+      const shell = {
+        ...SNAPSHOT.threads[0]!,
+        runtimeMode: "approval-required" as const,
+        environmentId: ENVIRONMENT_ID,
+      };
+      const mode = () => h.getThreadAccessMode(shell);
+      h.registry.set(source, { ...SNAPSHOT, threads: [] });
+      const pick = yield* Effect.forkChild(
+        h.commands.setRuntimeMode.run(h.registry, {
+          environmentId: ENVIRONMENT_ID,
+          input: { threadId: THREAD_ID, runtimeMode: "auto", apply: "when-idle" },
+        }),
+        { startImmediately: true },
+      );
+      const request = yield* Queue.take(h.requests);
+      expect(mode()).toBe("auto");
+      if (order === "snapshot first") {
+        h.registry.set(source, { ...SNAPSHOT, threads: [], snapshotSequence: 2 });
+        expect(mode()).toBe("auto");
+      }
+      yield* Deferred.succeed(request.reply, { sequence: 2 });
+      yield* Fiber.join(pick);
+      if (order !== "snapshot first") expect(mode()).toBe("auto");
+      if (order === "reply first") {
+        h.registry.set(source, { ...SNAPSHOT, threads: [], snapshotSequence: 2 });
+      } else if (order === "registry reset") {
+        h.registry.reset();
+      } else if (order === "cancel") {
+        const cancel = yield* Effect.forkChild(
+          h.commands.setRuntimeMode.run(h.registry, {
+            environmentId: ENVIRONMENT_ID,
+            input: { threadId: THREAD_ID, runtimeMode: "auto", apply: "cancel" },
+          }),
+          { startImmediately: true },
+        );
+        const reply = yield* Queue.take(h.requests);
+        expect(mode()).toBe("approval-required");
+        yield* Deferred.succeed(reply.reply, { sequence: 3 });
+        yield* Fiber.join(cancel);
+      }
+      expect(mode()).toBe("approval-required");
+    }),
+);
 
 describe("history loading", () => {
   it.effect("sends a message on the thread while earlier history is loading", () =>

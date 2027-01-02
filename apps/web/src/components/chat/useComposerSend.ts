@@ -35,6 +35,7 @@ import {
   ProviderInteractionMode,
   RuntimeMode,
 } from "@t3tools/contracts";
+import { draftLaunchIssues } from "@t3tools/client-runtime/issue-presentation";
 import { deriveThreadTitleSeed } from "@t3tools/client-runtime/operations";
 import { wasBootstrapThreadDeleted } from "@t3tools/client-runtime/errors";
 import {
@@ -125,6 +126,7 @@ import {
   startAttachmentUpload,
 } from "../../lib/attachmentUploadQueue";
 import { appAtomRegistry } from "../../rpc/atomRegistry";
+import { getThreadAccessMode } from "../../state/threadAccess";
 import { fileAttachmentCapabilityBlockReason } from "./composerAttachmentFiles";
 import { useLinkedEnvironments } from "../../state/peerLinks";
 import { readEnvironmentScope } from "../../state/session";
@@ -447,6 +449,8 @@ export function useComposerSend(input: ComposerSendInput) {
       return;
     }
 
+    const expectedRuntimeMode =
+      isServerThread && activeThread ? getThreadAccessMode(activeThread) : undefined;
     const sendCtx = composerRef.current?.getSendContext(directAnnotation?.image ? 1 : 0);
     const notifyApprovalChanged = () =>
       toastManager.add(
@@ -1504,6 +1508,7 @@ export function useComposerSend(input: ComposerSendInput) {
           },
           modelSelection: ctxSelectedModelSelection,
           runtimeMode,
+          expectedRuntimeMode,
           interactionMode: sendInteractionMode,
           dispatchMode: "queue",
         },
@@ -1516,6 +1521,13 @@ export function useComposerSend(input: ComposerSendInput) {
     let backgroundDraftOpened = false;
     let turnStartSucceeded = false;
     if (failure === null && turnAttachmentsResult._tag === "Success") {
+      // Read the live session, not the render snapshot: the draft is finalized away once the
+      // thread exists.
+      const draftSession =
+        isLocalDraftThread && draftId !== null
+          ? useComposerDraftStore.getState().getDraftSession(draftId)
+          : null;
+      const checkoutPullRequestUrl = checkoutPullRequestUrlToLink(draftSession);
       const bootstrap =
         isLocalDraftThread || baseBranchForWorktree
           ? {
@@ -1530,6 +1542,7 @@ export function useComposerSend(input: ComposerSendInput) {
                       branch: activeThreadBranch,
                       worktreePath: activeThread.worktreePath,
                       createdAt: activeThread.createdAt,
+                      ...draftLaunchIssues(draftSession?.issue, outgoingMessageText),
                     },
                   }
                 : {}),
@@ -1548,13 +1561,6 @@ export function useComposerSend(input: ComposerSendInput) {
           : undefined;
       const backgroundThreadRef = opensBackgroundDraft
         ? scopeThreadRef(environmentId, threadIdForSend)
-        : null;
-      // Read the live session, not the render snapshot: the draft is finalized away once the
-      // thread exists.
-      const checkoutPullRequestUrl = isLocalDraftThread
-        ? checkoutPullRequestUrlToLink(
-            draftId === null ? null : useComposerDraftStore.getState().getDraftSession(draftId),
-          )
         : null;
       if (backgroundThreadRef) beginBackgroundDraftSubmissionByRef(backgroundThreadRef);
       const startPromise = startThreadTurn({
@@ -1575,6 +1581,7 @@ export function useComposerSend(input: ComposerSendInput) {
           modelSelection: ctxSelectedModelSelection,
           titleSeed: title,
           runtimeMode,
+          expectedRuntimeMode,
           interactionMode: sendInteractionMode,
           dispatchMode: turnDispatchMode,
           onApprovalWaiting: () =>
