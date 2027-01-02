@@ -79,7 +79,7 @@ Choose **Deliveries** in the webhook's menu to see what was sent, and **Send tes
 to try it now. A webhook turns itself off when the receiver answers 410 or when 10
 events in a row are not accepted. Turn it back on with its switch.
 
-Archiving a thread turns off its webhooks. Deleting a thread or project deletes them.
+Archiving a thread turns off its webhooks, and unarchiving turns them back on. Deleting a thread or project deletes them.
 When you restore a backup as a new environment, its webhooks start turned off so that
 the two do not both report. Turn on the ones you want there.
 
