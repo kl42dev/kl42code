@@ -43,7 +43,7 @@ const EPOCH_2 = 2;
 const INCARNATION = "intake-incarnation-1";
 const sha = (value: string) => NodeCrypto.createHash("sha256").update(value).digest("hex");
 
-// Verbatim receipts from the real F1 `FactoryIntakeStore` (notes/factory-master/f4a2/f1-receipt-proof.sh).
+// Verbatim receipts written by the real `FactoryIntakeStore`.
 const REAL_F1_MAIN: FactorySavedInput = {
   environmentId: "env-1",
   sourceNamespace: "source-1",
@@ -79,7 +79,7 @@ const REAL_F1_HELD_SIDE: FactorySavedInput = {
   releaseEligible: false,
   heldByGeneration: 1,
 };
-// Literals from the independent calculation in notes/factory-master/f2b3cj2a0/vectors.py.
+// Literals calculated independently of T3 code.
 const UNICODE_SIDE: FactorySavedInput = {
   ...REAL_F1_MAIN,
   requestId: "request-unicode",
@@ -2649,7 +2649,7 @@ it("refuses a receipt whose saved F1 fields no longer prove it, and any noncanon
   expect(nativeRequestKeyOf("delivery-7")).toBe("t3f:delivery-7");
   expect(fingerprintOf(REAL_F1_MAIN)).toBe(REAL_F1_MAIN.fingerprint);
   expect(fingerprintOf(UNICODE_SIDE)).toBe(UNICODE_SIDE.fingerprint);
-  // Reservation digests from notes/factory-master/f2b3cj2a1proof/vectors.log; a hold is not null.
+  // Reservation digests calculated independently; a hold is not null.
   expect(
     [
       REAL_F1_MAIN,
@@ -2693,7 +2693,7 @@ it("refuses a receipt whose saved F1 fields no longer prove it, and any noncanon
   ] as const) {
     expect(parseTarget(reservation)).toEqual(parsed);
   }
-  // notes/factory-master/f2b3cj2a0/master-vectors.log, at instance i, factory f and revision r1.
+  // Calculated independently, at instance i, factory f and revision r1.
   const refs = [
     { stagedId: "č1", sha256: "f".repeat(64), byteSize: 90 },
     { stagedId: "id2", sha256: "5".repeat(64), byteSize: 3 },

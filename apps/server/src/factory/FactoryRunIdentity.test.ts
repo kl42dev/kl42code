@@ -974,7 +974,7 @@ it.effect(
       // The core keeps IDs, positions, tool names and effects: no body, queue, verdict or request key.
       const coreJson = String(written.run![0]!.core_json);
       assert.strictEqual(JSON.parse(coreJson)[0], "run-core-v1");
-      // Written out independently: notes/factory-master/f2b3cj2b3b0/vectors.log, STORED_RUN_A.
+      // Written out independently of the encoder under test.
       assert.strictEqual(
         coreJson,
         `["run-core-v1","interrupted",30,["storage-1","instance-1","factory-1","main","main","conversation-1"],[["receipt",11,"unanswered",20,true,"${b1.receiptId}",${b1.sequence},"delivery-b1","revision-1","person","user-1",true,null],["receipt",12,"unanswered",21,true,"${b2.receiptId}",${b2.sequence},"delivery-b2","revision-1","schedule","schedule-1",false,null],["unattributed",13,"input","unanswered"],["receipt",16,"unanswered",24,true,"${u.receiptId}",${u.sequence},"delivery-u","revision-1","person","user-1",true,null]],[[22,"call-1","offline"],[22,"call-2","offline"],[26,"call-3","read"]],"possible"]`,
@@ -2739,7 +2739,7 @@ it.effect("refuses a pass outside the recorded scope, observation or chronology"
   }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
 );
 
-// Literal bytes from notes/factory-master/f2b3cj2b3b0/vectors.py, computed without T3 code.
+// Literal bytes computed without T3 code.
 const MAX = Number.MAX_SAFE_INTEGER;
 const CORE_ATTRIBUTED: FactoryRunCore = {
   reason: "interrupted",
