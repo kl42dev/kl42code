@@ -110,6 +110,35 @@ function derive(
 }
 
 describe("deriveThreadRoster", () => {
+  it("lists the idle threads a captain took over once, and counts the ones at work", () => {
+    const children = [
+      shell("tracked", { status: "running" }),
+      shell("idle"),
+      shell("busy", { status: "running", activityRunStatus: "running" }),
+    ];
+    const roster = (captain: boolean) =>
+      deriveThreadRoster({
+        environmentId: here,
+        projection: projectionOf({
+          subagents: [
+            subagent("task", { childThreadId: ThreadId.make("tracked"), status: "running" }),
+          ],
+          threadLinks: [link("idle")],
+          ...(captain ? { thread: { captain: { promotedAt: "2026-12-31T10:00:00.000Z" } } } : {}),
+        }),
+        shellOf: (ref) => children.find(({ id }) => id === ref.threadId) ?? null,
+        children,
+      });
+    const captains = roster(true);
+    expect(captains.runThreads?.map(({ title, active }) => [title, active])).toEqual([
+      ["Live idle", false],
+      ["Live busy", true],
+    ]);
+    expect(captains.links).toEqual([]);
+    expect(captains.activeSubagentCount).toBe(2);
+    expect(roster(false)).not.toHaveProperty("runThreads");
+  });
+
   it("reads a link's live title and status, and falls back to what the link recorded", () => {
     const roster = derive(
       {

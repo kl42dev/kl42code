@@ -36,6 +36,14 @@ export interface ThreadRosterLink {
   readonly note: string | null;
 }
 
+/** A thread this one runs without a task of its own: a captain took it over while it was idle. */
+export interface ThreadRosterRunThread {
+  readonly target: ThreadRosterTarget;
+  readonly title: string;
+  readonly status: string;
+  readonly active: boolean;
+}
+
 export interface ThreadRosterOrigin {
   readonly target: ThreadRosterTarget;
   readonly title: string | null;
@@ -44,6 +52,8 @@ export interface ThreadRosterOrigin {
 export interface ThreadRoster {
   /** Every subagent of the thread, one per child thread, oldest first. */
   readonly subagents: ReadonlyArray<OrchestrationV2Subagent>;
+  /** Only a captain has these. */
+  readonly runThreads?: ReadonlyArray<ThreadRosterRunThread>;
   readonly links: ReadonlyArray<ThreadRosterLink>;
   readonly hiddenLinks: ReadonlyArray<ThreadRosterLink>;
   readonly launchedFrom: ThreadRosterOrigin | null;
@@ -53,11 +63,15 @@ export interface ThreadRoster {
 }
 
 type RosterShell = Pick<EnvironmentThreadShell, "title" | "source">;
+type RosterChild = RosterShell & Pick<EnvironmentThreadShell, "environmentId" | "id">;
 type RosterProjection = Pick<
   OrchestrationV2ThreadProjection,
   "runs" | "subagents" | "threadLinks"
 > & {
-  readonly thread: Pick<OrchestrationV2ThreadProjection["thread"], "id" | "launchedFrom" | "note">;
+  readonly thread: Pick<
+    OrchestrationV2ThreadProjection["thread"],
+    "id" | "launchedFrom" | "note" | "captain"
+  >;
 };
 
 const ACTIVE_THREAD_STATUSES: ReadonlySet<string | null> = new Set([
@@ -178,6 +192,8 @@ export function deriveThreadRoster(input: {
   readonly environmentId: EnvironmentId;
   readonly projection: RosterProjection;
   readonly shellOf: (ref: ScopedThreadRef) => RosterShell | null;
+  /** The threads whose lineage names this one as their parent. */
+  readonly children?: ReadonlyArray<RosterChild>;
   /** Whether a filter keeps the thread out of every list, so its title must not show here either. */
   readonly isFiltered?: (ref: ScopedThreadRef, shell: RosterShell | null) => boolean;
 }): ThreadRoster {
@@ -213,11 +229,32 @@ export function deriveThreadRoster(input: {
     return { shell, target: { ...ref, isLocal: ref.environmentId === environmentId } };
   };
 
+  const runThreads =
+    projection.thread.captain == null
+      ? []
+      : (input.children ?? []).flatMap((child): ReadonlyArray<ThreadRosterRunThread> => {
+          const resolved = resolve(child.environmentId, child.id);
+          if (resolved === null || subagentKeys.has(threadKey(resolved.target))) return [];
+          const status = shellStatus(child);
+          return [
+            {
+              target: resolved.target,
+              title: child.title,
+              status,
+              active: ACTIVE_THREAD_STATUSES.has(status),
+            },
+          ];
+        });
+  const listedKeys = new Set([
+    ...subagentKeys,
+    ...runThreads.map(({ target }) => threadKey(target)),
+  ]);
+
   const links: ThreadRosterLink[] = [];
   const hiddenLinks: ThreadRosterLink[] = [];
   for (const link of projection.threadLinks ?? []) {
     const resolved = resolve(link.targetEnvironmentId, link.targetThreadId);
-    if (resolved === null || subagentKeys.has(threadKey(resolved.target))) continue;
+    if (resolved === null || listedKeys.has(threadKey(resolved.target))) continue;
     const status = resolved.shell === null ? null : shellStatus(resolved.shell);
     (link.hiddenAt === null ? links : hiddenLinks).push({
       id: link.id,
@@ -232,12 +269,14 @@ export function deriveThreadRoster(input: {
 
   return {
     subagents,
+    ...(runThreads.length === 0 ? {} : { runThreads }),
     links,
     hiddenLinks,
     launchedFrom: resolveThreadRosterOrigin(projection.thread.launchedFrom, resolve),
     note: projection.thread.note ?? null,
-    activeSubagentCount: subagents.filter(({ status }) => isOrchestrationV2WorkActive(status))
-      .length,
+    activeSubagentCount:
+      subagents.filter(({ status }) => isOrchestrationV2WorkActive(status)).length +
+      runThreads.filter(({ active }) => active).length,
     activeLinkCount: links.filter(({ active }) => active).length,
   };
 }
@@ -287,7 +326,9 @@ export function selectThreadLinkCandidates(input: {
       const child = subagentThreadRef(subagent, ref.environmentId);
       return child === null ? [] : [threadKey(child)];
     }),
-    ...[...roster.links, ...roster.hiddenLinks].map(({ target }) => threadKey(target)),
+    ...[...roster.links, ...roster.hiddenLinks, ...(roster.runThreads ?? [])].map(({ target }) =>
+      threadKey(target),
+    ),
   ]);
   return input.shells
     .filter(
@@ -327,6 +368,9 @@ function reuseRows<Row extends object>(
   return arrayElementsEqual(previous, rows) ? previous : rows;
 }
 
+const sameRunThread = (left: ThreadRosterRunThread, right: ThreadRosterRunThread) =>
+  sameTarget(left.target, right.target) && sameFields({ ...left, target: right.target }, right);
+
 const sameLink = (left: ThreadRosterLink, right: ThreadRosterLink) =>
   sameTarget(left.target, right.target) && sameFields({ ...left, target: right.target }, right);
 
@@ -341,6 +385,16 @@ function reuseRoster(previous: ThreadRoster | null, next: ThreadRoster): ThreadR
   const roster: ThreadRoster = {
     ...next,
     subagents: reuseRows(previous.subagents, next.subagents, ({ id }) => id, sameFields),
+    ...(next.runThreads === undefined
+      ? {}
+      : {
+          runThreads: reuseRows(
+            previous.runThreads ?? [],
+            next.runThreads,
+            ({ target }) => threadKey(target),
+            sameRunThread,
+          ),
+        }),
     links: reuseRows(previous.links, next.links, linkId, sameLink),
     hiddenLinks: reuseRows(previous.hiddenLinks, next.hiddenLinks, linkId, sameLink),
     launchedFrom: sameOrigin ? previous.launchedFrom : next.launchedFrom,
@@ -351,6 +405,10 @@ function reuseRoster(previous: ThreadRoster | null, next: ThreadRoster): ThreadR
 export function createThreadRosterAtoms(input: {
   readonly threadOutlineAtom: (ref: ScopedThreadRef) => Atom.Atom<EnvironmentThreadOutline | null>;
   readonly quietThreadShellAtom: (ref: ScopedThreadRef) => Atom.Atom<EnvironmentThreadShell | null>;
+  /** Without it a captain's roster leaves out the idle threads it took over. */
+  readonly lineageChildrenAtom?: (
+    ref: ScopedThreadRef,
+  ) => Atom.Atom<ReadonlyArray<EnvironmentThreadShell>>;
   readonly hiddenThreadKeysAtom: Atom.Atom<ReadonlySet<string>>;
   readonly anyEnvironmentHidingAtom: Atom.Atom<boolean>;
   readonly catalogValueAtom: Atom.Atom<EnvironmentCatalogState>;
@@ -378,6 +436,9 @@ export function createThreadRosterAtoms(input: {
           environmentId: ref.environmentId,
           projection: outline.projection,
           shellOf: (target) => get(input.quietThreadShellAtom(target)),
+          ...(outline.projection.thread.captain == null || input.lineageChildrenAtom === undefined
+            ? {}
+            : { children: get(input.lineageChildrenAtom(ref)) }),
           isFiltered: (target, shell) =>
             filteredKeys.has(threadKey(target)) ||
             // An unloaded thread's tags are unknown, so while filtering it may be one to leave out.
